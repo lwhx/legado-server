@@ -51,26 +51,54 @@ class LocalLibraryService(
     val store = LocalLibraryStore(database)
     val epubCacheRoot: Path = dataDirectory.resolve("library_cache").resolve("epub")
 
+    // 测试与诊断观测钩子（声明在 cacheManager 之前以便传参）
+    internal var clock: () -> Long = { System.currentTimeMillis() }
+    val cacheManager = LocalLibraryCacheManager(
+        epubCacheRootDir = epubCacheRoot,
+        dataDirectory = dataDirectory,
+        booksRootDirectory = booksRootDirectory,
+        clock = { clock() },
+    )
+
+    internal var cacheQuotaBytesOverride: Long?
+        get() = cacheManager.cacheQuotaBytesOverride
+        set(value) { cacheManager.cacheQuotaBytesOverride = value }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val paused = AtomicBoolean(false)
     private val scanCanceled = AtomicBoolean(false)
+    private val lowDiskSpacePaused = AtomicBoolean(false)
     private val scanLock = Mutex()
     private val activeScanTaskId = AtomicReference<String?>(null)
+    private val activeReaderCount = AtomicInteger(0)
 
-    // 解析任务并发调度（无竞态）
+    // 解析任务并发调度（无竞态 + P0-3 协作取消纪元）
     private val parseDispatchMutex = Mutex()
     private val activeParseJobs = LinkedHashMap<String, Job>() // taskId -> Job
     private val activeParseSlots = AtomicInteger(0)
     private val parseSlotMutex = Mutex()
+    private val parseCancelEpoch = AtomicLong(0L)
+    private val canceledTaskIds = ConcurrentHashMap<String, Boolean>()
     private val inFlightParses = ConcurrentHashMap<String, CompletableDeferred<LocalLibraryBookItem>>() // bookId -> Deferred
     private val parseBookLocks = ConcurrentHashMap<String, Mutex>()
 
     private val scanSignal = Channel<Unit>(Channel.CONFLATED)
     private val parseSignal = Channel<Unit>(Channel.CONFLATED)
 
-    // 上传稳定性跟踪（必须在一个完整稳定等待周期内 size 和 mtime 均未变化）
-    private data class StabilitySnapshot(val size: Long, val mtime: Long, val firstObservedAt: Long)
-    private val unstableFileTracker = ConcurrentHashMap<String, StabilitySnapshot>()
+    // P1-7：独立上传稳定性等待队列（每 15 秒检查一次，满稳定等待期自动入库，绝不仅凭旧 mtime 放行）
+    internal data class StabilityWatchEntry(
+        val relativePath: String,
+        val diskPath: Path,
+        val fileName: String,
+        val folderPath: String,
+        val format: String,
+        @Volatile var lastSize: Long,
+        @Volatile var lastMtime: Long,
+        @Volatile var firstObservedAt: Long,
+        @Volatile var lastCheckedAt: Long,
+    )
+    internal val pendingStableFiles = ConcurrentHashMap<String, StabilityWatchEntry>()
+    internal var stabilityCheckIntervalMs: Long = 15_000L
 
     // 后台定时统计缓存（避免每次前端轮询都递归遍历磁盘）
     private data class CachedStorageMetrics(
@@ -99,14 +127,15 @@ class LocalLibraryService(
     @Volatile private var scanWorkerJob: Job? = null
     @Volatile private var parseWorkerJob: Job? = null
     @Volatile private var autoScanJob: Job? = null
+    @Volatile private var stabilityWatcherJob: Job? = null
     @Volatile private var maintenanceJob: Job? = null
     @Volatile private var currentScanJob: Job? = null
     @Volatile private var started = false
 
-    // 测试与诊断观测钩子（不影响业务语义）
-    internal var clock: () -> Long = { System.currentTimeMillis() }
-    internal var cacheQuotaBytesOverride: Long? = null
+    // 诊断与测试钩子（不影响正常业务语义）
     internal var storageMetricsTtlMs: Long = 60_000L
+    internal var systemLoadProvider: () -> SystemLoadSnapshot = { sampleSystemLoad() }
+    internal var parseMidpointHook: (suspend (String) -> Unit)? = null
     internal val storageWalkCount = AtomicLong(0)
     internal val sha256ComputeCount = AtomicLong(0)
     internal val parseExecutionCount = AtomicLong(0)
@@ -115,8 +144,9 @@ class LocalLibraryService(
     fun start() {
         if (started) return
         started = true
-        runCatching { Files.createDirectories(epubCacheRoot) }
+        cacheManager.ensureDirectories()
         store.initializeFts()
+        runCatching { migrateLegacyRelativePaths() }
         val recovered = runCatching { store.recoverRunningTasksOnStartup() }.getOrDefault(0)
         if (recovered > 0) {
             store.appendLog(null, "info", "服务启动恢复了 $recovered 个未完成的扫描/解析任务")
@@ -127,14 +157,16 @@ class LocalLibraryService(
         scanWorkerJob = scope.launch { scanWorkerLoop() }
         // 2. 启动后台解析队列消费协程
         parseWorkerJob = scope.launch { parseWorkerLoop() }
-        // 3. 启动后台定时统计缓存 + LRU 缓存配额巡检协程
+        // 3. 启动独立上传稳定性等待队列巡检协程（每 15 秒检查，稳定 60 秒自动入库）
+        stabilityWatcherJob = scope.launch { stabilityWatcherLoop() }
+        // 4. 启动后台定时统计缓存 + 增量缓存校准 + LRU 淘汰 + 磁盘空间保护巡检协程
         maintenanceJob = scope.launch { maintenanceLoop() }
 
         // 唤醒可能已恢复的扫描/解析任务
         scanSignal.trySend(Unit)
         parseSignal.trySend(Unit)
 
-        // 4. 启动时扫描 + 定时自动扫描循环
+        // 5. 启动时扫描 + 定时自动扫描循环
         autoScanJob = scope.launch {
             val settings = getSettings()
             if (settings.enabled && settings.scanOnStartup && isRootAccessible(resolveAuthorizedScanRoot(settings.scanRootDir))) {
@@ -165,6 +197,7 @@ class LocalLibraryService(
         scanWorkerJob?.cancel()
         parseWorkerJob?.cancel()
         autoScanJob?.cancel()
+        stabilityWatcherJob?.cancel()
         maintenanceJob?.cancel()
         currentScanJob?.cancel()
         scope.cancel()
@@ -182,7 +215,8 @@ class LocalLibraryService(
             .getOrDefault(authorizedRoot)
         val safeRoot = if (requested.startsWith(authorizedRoot)) requested else authorizedRoot
         val saved = store.saveSettings(req.copy(scanRootDir = safeRoot.toString(), keepOriginalFiles = true))
-        store.appendLog(null, "info", "已更新本地书库配置（并发=${saved.parseConcurrency}，模式=${saved.parseMode}，单文件上限=${saved.maxFileSizeMb}MB，缓存上限=${saved.cacheQuotaGb}GB）")
+        store.appendLog(null, "info", "已更新本地书库配置（模式=${saved.parseMode}，并发=${saved.parseConcurrency}，单文件上限=${saved.maxFileSizeMb}MB，缓存上限=${saved.cacheQuotaGb}GB，最低剩余空间=${saved.minFreeDiskGb}GB）")
+        checkDiskSpaceTransition()
         if (started) {
             scope.launch {
                 runCatching { enforceCacheQuota() }
@@ -209,8 +243,8 @@ class LocalLibraryService(
     }
 
     /**
-     * 解析相对于授权挂载根目录 [booksRootDirectory] 的文件绝对路径，严格防止路径穿越与符号链接越界。
-     * 同时向后兼容旧库中可能相对子目录存储的历史路径。
+     * P1-9：严格仅从固定授权根目录 [booksRootDirectory] 解析相对路径，
+     * 彻底移除不安全的 `scanRootDir` 兜底，防止旧文件缺失时错误关联到其它子目录下的同名小说！
      */
     fun resolveSafeBookFile(relativePath: String): Path? {
         val cleanRel = relativePath.replace('\\', '/').trimStart('/')
@@ -220,7 +254,6 @@ class LocalLibraryService(
         if (!isRootAccessible(authRoot)) return null
         val realAuthRoot = authorizedRealRoot()
 
-        // 优先从固定授权根目录解析
         val direct = authRoot.resolve(cleanRel).normalize()
         if (direct.startsWith(authRoot) && Files.exists(direct, LinkOption.NOFOLLOW_LINKS)) {
             val realTarget = runCatching { direct.toRealPath() }.getOrNull()
@@ -228,19 +261,76 @@ class LocalLibraryService(
                 return realTarget
             }
         }
+        return null
+    }
 
-        // 兼容旧数据：若历史记录按旧 scanRootDir 子目录存储且尚未重扫迁移，兜底在当前 scanRootDir 内解析
-        val scanRoot = resolveAuthorizedScanRoot(getSettings().scanRootDir)
-        if (scanRoot != authRoot && isRootAccessible(scanRoot)) {
-            val fallback = scanRoot.resolve(cleanRel).normalize()
-            if (fallback.startsWith(scanRoot) && Files.exists(fallback, LinkOption.NOFOLLOW_LINKS)) {
-                val realTarget = runCatching { fallback.toRealPath() }.getOrNull()
-                if (realTarget != null && realTarget.startsWith(realAuthRoot) && Files.isRegularFile(realTarget)) {
-                    return realTarget
+    /**
+     * P1-9：显式历史相对路径迁移。
+     * 仅针对相对授权根目录不存在且具有有效 SHA256 哈希的历史记录，在授权根目录内查找同名同大小候选文件，
+     * 仅当实际 SHA256 与数据库记录完全一致时才转换路径；绝不仅凭文件名错误关联其他子目录的同名小说。
+     */
+    fun migrateLegacyRelativePaths(): Int {
+        val authRoot = booksRootDirectory.toAbsolutePath().normalize()
+        if (!isRootAccessible(authRoot)) return 0
+        val realAuthRoot = authorizedRealRoot()
+
+        val allFiles = store.listAllFileRecords()
+        val legacyCandidates = allFiles.filter { rec ->
+            rec.status != "missing" &&
+                !rec.sha256.isNullOrBlank() &&
+                resolveSafeBookFile(rec.relativePath) == null
+        }
+        if (legacyCandidates.isEmpty()) return 0
+
+        // 按文件名建立磁盘真实文件索引（单次只读遍历，忽略越界符号链接）
+        val diskByFileName = HashMap<String, MutableList<Pair<Path, String>>>()
+        runCatching {
+            Files.walkFileTree(realAuthRoot, object : SimpleFileVisitor<Path>() {
+                override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                    if (dir != realAuthRoot && isIgnoredName(dir.fileName?.toString().orEmpty())) {
+                        return FileVisitResult.SKIP_SUBTREE
+                    }
+                    val realDir = runCatching { dir.toRealPath() }.getOrNull()
+                    return if (realDir != null && realDir.startsWith(realAuthRoot)) FileVisitResult.CONTINUE else FileVisitResult.SKIP_SUBTREE
+                }
+
+                override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                    if (!attrs.isRegularFile) return FileVisitResult.CONTINUE
+                    val realFile = runCatching { file.toRealPath() }.getOrNull() ?: return FileVisitResult.CONTINUE
+                    if (!realFile.startsWith(realAuthRoot)) return FileVisitResult.CONTINUE
+                    val name = file.fileName?.toString().orEmpty()
+                    if (isIgnoredName(name) || !LocalBookParser.isSupported(name)) return FileVisitResult.CONTINUE
+                    val rel = realAuthRoot.relativize(file).toString().replace('\\', '/')
+                    diskByFileName.computeIfAbsent(name) { mutableListOf() }.add(realFile to rel)
+                    return FileVisitResult.CONTINUE
+                }
+            })
+        }
+
+        var migrated = 0
+        for (rec in legacyCandidates) {
+            val expectedSha = rec.sha256 ?: continue
+            val suffix = "/" + rec.relativePath.replace('\\', '/').trimStart('/')
+            val candidates = diskByFileName[rec.fileName].orEmpty()
+                .filter { (_, rel) -> rel == rec.relativePath || ("/$rel").endsWith(suffix) }
+            for ((diskPath, canonicalRel) in candidates) {
+                val diskSize = runCatching { Files.size(diskPath) }.getOrDefault(-1L)
+                if (rec.fileSize > 0L && diskSize != rec.fileSize) continue
+                val actualSha = runCatching { computeSha256Tracked(diskPath) }.getOrNull() ?: continue
+                if (actualSha == expectedSha) {
+                    val newFolder = if (canonicalRel.contains('/')) canonicalRel.substringBeforeLast('/') else ""
+                    if (store.updateLegacyFileCanonicalPath(rec.id, canonicalRel, newFolder)) {
+                        migrated++
+                        store.appendLog(null, "info", "已通过 SHA256 校验迁移历史路径：${rec.relativePath} -> $canonicalRel")
+                        break
+                    }
                 }
             }
         }
-        return null
+        if (migrated > 0) {
+            runCatching { store.rebuildCategories() }
+        }
+        return migrated
     }
 
     fun isRootAccessible(root: Path): Boolean {
@@ -285,9 +375,12 @@ class LocalLibraryService(
     fun getCurrentProgress(): LocalLibraryScanProgress {
         val (pending, running) = store.countParseTasksByStatus()
         val cur = progressState.get()
+        val settings = getSettings()
+        val lowDisk = lowDiskSpacePaused.get()
         val state = when {
             paused.get() -> "paused"
             cur.state == "scanning" -> "scanning"
+            lowDisk && (pending > 0 || running > 0) -> "disk_low"
             pending > 0 || running > 0 -> "parsing"
             else -> "idle"
         }
@@ -295,6 +388,9 @@ class LocalLibraryService(
             state = state,
             pendingParseTasks = pending,
             runningParseTasks = running,
+            pendingUploadFiles = pendingStableFiles.size,
+            lowDiskSpacePaused = lowDisk,
+            effectiveConcurrency = if (lowDisk) 0 else effectiveBackgroundConcurrency(settings),
             updatedAt = clock(),
         )
     }
@@ -343,7 +439,6 @@ class LocalLibraryService(
         if (started) {
             scanSignal.trySend(Unit)
         } else {
-            // 未调用 start() 时的直接触发兜底（如单独调用 triggerScan 的测试场景）
             currentScanJob = scope.launch {
                 val claimed = store.claimNextScanTask()
                 if (claimed != null) {
@@ -377,34 +472,52 @@ class LocalLibraryService(
         return LocalLibrarySimpleResponse(ok = true, message = "已暂停任务")
     }
 
+    /** P1-10：继续已暂停任务，并在非按需模式下自动补全缺失解析任务的 pending 书籍。 */
     fun resumeTasks(): LocalLibrarySimpleResponse {
         paused.set(false)
+        val settings = getSettings()
         val activeScan = activeScanTaskId.get()
-        val count = store.resumeAllPausedTasks(excludeActiveScanTaskId = activeScan)
+        val resumed = store.resumeAllPausedTasks(excludeActiveScanTaskId = activeScan)
+        val backfilled = if (settings.parseMode != "on_demand") {
+            store.enqueuePendingBooksMissingTasks(settings.maxRetries, priority = 50)
+        } else 0
         scanSignal.trySend(Unit)
         parseSignal.trySend(Unit)
-        emitProgress(getCurrentProgress().copy(state = if (count > 0 || activeScan != null) "running" else "idle"))
-        store.appendLog(null, "info", "已继续后台任务（恢复 $count 个任务）")
-        return LocalLibrarySimpleResponse(ok = true, message = "已恢复 $count 个任务")
+        val total = resumed + backfilled
+        emitProgress(getCurrentProgress().copy(state = if (total > 0 || activeScan != null) "parsing" else "idle"))
+        store.appendLog(null, "info", "已继续后台任务（恢复暂停 $resumed 个，补全待解析 $backfilled 本）")
+        return LocalLibrarySimpleResponse(ok = true, message = "已恢复 $resumed 个暂停任务并补全 $backfilled 本待解析书籍")
+    }
+
+    /** P1-10：显式补全所有滞留 `pending` 且无有效解析任务的未解析书籍。 */
+    fun resumePendingParseTasks(): LocalLibrarySimpleResponse {
+        paused.set(false)
+        val settings = getSettings()
+        val resumed = store.resumeAllPausedTasks(excludeActiveScanTaskId = activeScanTaskId.get())
+        val backfilled = store.enqueuePendingBooksMissingTasks(settings.maxRetries, priority = 55)
+        scanSignal.trySend(Unit)
+        parseSignal.trySend(Unit)
+        store.appendLog(null, "info", "补全未完成解析任务：恢复暂停 $resumed 个，新增补全 $backfilled 本待解析书籍")
+        return LocalLibrarySimpleResponse(ok = true, message = "已补全 $backfilled 本待解析书籍并恢复 $resumed 个暂停任务")
     }
 
     fun cancelTasks(): LocalLibrarySimpleResponse {
         scanCanceled.set(true)
         paused.set(false)
+        parseCancelEpoch.incrementAndGet()
         currentScanJob?.cancel()
-        // 真正取消所有正在运行的解析协程
-        val jobsToCancel = synchronized(activeParseJobs) { activeParseJobs.values.toList() }
-        for (job in jobsToCancel) {
+        val entriesToCancel = synchronized(activeParseJobs) { activeParseJobs.entries.map { it.key to it.value } }
+        for ((tid, job) in entriesToCancel) {
+            canceledTaskIds[tid] = true
             job.cancel()
         }
         val count = store.cancelAllActiveTasks()
-        // 通知所有等待中的阅读器挂起调用
         for ((bookId, deferred) in inFlightParses.entries.toList()) {
             if (inFlightParses.remove(bookId, deferred) && !deferred.isCompleted) {
                 deferred.completeExceptionally(CancellationException("后台任务已取消"))
             }
         }
-        emitProgress(LocalLibraryScanProgress(state = "idle", updatedAt = clock()))
+        emitProgress(LocalLibraryScanProgress(state = "idle", pendingUploadFiles = pendingStableFiles.size, updatedAt = clock()))
         store.appendLog(null, "warn", "已取消后台任务（共取消 $count 个任务）")
         return LocalLibrarySimpleResponse(ok = true, message = "已取消 $count 个任务")
     }
@@ -428,7 +541,6 @@ class LocalLibraryService(
             }
             val nextScan = runCatching { store.claimNextScanTask() }.getOrNull()
             if (nextScan == null) {
-                // 等待新扫描信号或轮询保底
                 kotlinx.coroutines.withTimeoutOrNull(1000L) { scanSignal.receive() }
                 continue
             }
@@ -463,7 +575,8 @@ class LocalLibraryService(
             runScanTaskLocked(taskId, mode, subDir, checkStability)
         } finally {
             activeScanTaskId.compareAndSet(taskId, null)
-            // 扫描完成后异步刷新磁盘统计缓存
+            // P1-6：混合模式在扫描索引完成后立即唤醒后台解析队列
+            parseSignal.trySend(Unit)
             if (started) {
                 scope.launch { runCatching { refreshStorageMetrics(force = true) } }
             }
@@ -650,139 +763,38 @@ class LocalLibraryService(
             processed++
             val now = clock()
             try {
-                // P1-13 完整稳定等待周期检查：必须在整个 fileStableWaitSeconds 周期内 size 与 mtime 均无变化
-                if (stableWaitMs > 0 && !isFileStableForIndexing(item.relativePath, item.size, item.mtime, now, stableWaitMs)) {
-                    byRelPath[item.relativePath]?.let { seenFileIds.add(it.id) }
+                val existing = byRelPath[item.relativePath]
+                val alreadyIndexedUnchanged = existing != null &&
+                    existing.status != "missing" &&
+                    existing.fileSize == item.size &&
+                    existing.fileMtime == item.mtime
+
+                // P1-7：仅对新发现或 size/mtime 变动的文件执行完整稳定等待检测（绝不仅凭旧 mtime 直接入库）
+                if (!alreadyIndexedUnchanged && stableWaitMs > 0 &&
+                    !isFileStableForIndexing(item.relativePath, item.size, item.mtime, now, stableWaitMs, item.path, item.fileName, item.folderPath, item.format)
+                ) {
+                    existing?.let { seenFileIds.add(it.id) }
                     continue
                 }
 
-                val existing = byRelPath[item.relativePath]
-                if (existing != null) {
-                    seenFileIds.add(existing.id)
-                    val unchanged = existing.fileSize == item.size && existing.fileMtime == item.mtime
-                    if (unchanged && mode != "rebuild") {
-                        if (existing.status == "missing") {
-                            store.touchFileActive(existing.id, existing.bookId, now, keepDuplicateStatus = !existing.isPrimary)
-                        }
-                        if (mode == "full") {
-                            val b = store.getBook(existing.bookId)
-                            if (b != null && b.parseStatus != "parsed") {
-                                enqueueParseIfAllowed(b.id, b.title, settings, priority = 50)
-                            }
-                        }
-                        succeeded++
-                    } else if (mode == "rebuild") {
-                        val sha = computeSha256Tracked(item.path)
-                        if (existing.sha256 != null && existing.sha256 != sha) {
-                            handleExistingFileContentChanged(existing, item.path, item.relativePath, item.fileName, item.folderPath, item.format, item.size, item.mtime, sha, settings, taskId, maxBytes)
-                        } else if (!existing.isPrimary && store.listNonMissingFilesForBook(existing.bookId).any { it.id != existing.id }) {
-                            store.touchFileActive(existing.id, existing.bookId, now, item.size, item.mtime, keepDuplicateStatus = true)
-                        } else {
-                            deleteDirectoryQuietly(epubCacheRoot.resolve(existing.bookId))
-                            store.markFileModifiedForReparse(existing.id, existing.bookId, item.size, item.mtime, sha)
-                            store.enqueueTask("reparse_book", existing.bookId, item.fileName, priority = 60, maxRetries = settings.maxRetries)
-                            parseSignal.trySend(Unit)
-                        }
-                        succeeded++
-                    } else {
-                        // size 或 mtime 变化 -> 计算 SHA256 判断内容是否真实修改
-                        val sha = computeSha256Tracked(item.path)
-                        if (existing.sha256 != null && existing.sha256 == sha) {
-                            // P1-9 修复：内容哈希未变但 mtime 变化 -> 同步更新 file_mtime & file_size，杜绝后续扫描重复算哈希
-                            store.touchFileActive(
-                                fileId = existing.id,
-                                bookId = existing.bookId,
-                                now = now,
-                                fileSize = item.size,
-                                fileMtime = item.mtime,
-                                keepDuplicateStatus = !existing.isPrimary,
-                            )
-                        } else {
-                            // 内容已真实发生变化！
-                            handleExistingFileContentChanged(existing, item.path, item.relativePath, item.fileName, item.folderPath, item.format, item.size, item.mtime, sha, settings, taskId, maxBytes)
-                        }
-                        succeeded++
-                    }
-                } else {
-                    // 新路径
-                    val sha = if (item.size <= maxBytes) computeSha256Tracked(item.path) else null
-                    val meta = LocalLibraryMetadata.parseFilename(
-                        item.fileName,
-                        if (settings.autoCategorize) item.folderPath else "",
-                    )
-
-                    // 检查是否为「重命名 / 移动」（同 SHA256 且原路径已不存在或状态为 missing）
-                    val sameHashFiles = if (sha != null) store.findFilesBySha256(sha) else emptyList()
-                    val movedCandidate = sameHashFiles.firstOrNull { candidate ->
-                        candidate.status == "missing" || !Files.exists(realAuthRoot.resolve(candidate.relativePath))
-                    }
-
-                    if (movedCandidate != null) {
-                        store.updateFileMovedOrRenamed(
-                            fileId = movedCandidate.id,
-                            bookId = movedCandidate.bookId,
-                            newRelativePath = item.relativePath,
-                            newFileName = item.fileName,
-                            newFolderPath = item.folderPath,
-                            fileSize = item.size,
-                            fileMtime = item.mtime,
-                            sha256 = sha,
-                            newMeta = meta,
-                            autoCategorize = settings.autoCategorize,
-                        )
-                        seenFileIds.add(movedCandidate.id)
-                        store.appendLog(taskId, "info", "检测到文件移动/重命名并已保留阅读记录：${movedCandidate.relativePath} -> ${item.relativePath}")
-                        succeeded++
-                    } else if (sha != null && settings.autoDeduplicate && sameHashFiles.any { it.status != "missing" }) {
-                        // 精确重复：挂到原书籍下，不重复解析
-                        val primary = sameHashFiles.first { it.status != "missing" }
-                        store.attachExactDuplicateFile(
-                            primaryBookId = primary.bookId,
-                            relativePath = item.relativePath,
-                            fileName = item.fileName,
-                            folderPath = item.folderPath,
-                            format = item.format,
-                            fileSize = item.size,
-                            fileMtime = item.mtime,
-                            sha256 = sha,
-                        )
-                        store.appendLog(taskId, "info", "检测到精确重复文件（跳过重复解析）：${item.relativePath}")
-                        succeeded++
-                    } else {
-                        // 全新书籍：建立索引
-                        val bookId = UUID.randomUUID().toString()
-                        val overLimit = item.size > maxBytes
-                        val coverKey = generatePlaceholderCover(bookId, meta, settings)
-
-                        store.insertScannedBook(
-                            bookId = bookId,
-                            title = meta.title,
-                            author = meta.author,
-                            category = meta.category,
-                            versionTag = meta.versionTag,
-                            format = item.format,
-                            fileSize = item.size,
-                            fileMtime = item.mtime,
-                            sha256 = sha,
-                            relativePath = item.relativePath,
-                            fileName = item.fileName,
-                            folderPath = item.folderPath,
-                            coverKey = coverKey,
-                            coverContentType = if (coverKey != null) "image/svg+xml" else null,
-                            parseStatus = if (overLimit) "failed" else "pending",
-                        )
-                        if (overLimit) {
-                            store.updateBookParseStatus(bookId, "failed", "文件大小超过配置上限（${settings.maxFileSizeMb}MB）")
-                            failed++
-                        } else {
-                            if (settings.autoAddToShelf) {
-                                store.addToBookshelf(bookId)
-                            }
-                            enqueueParseIfAllowed(bookId, meta.title, settings, priority = 50)
-                            succeeded++
-                        }
-                    }
-                }
+                val (matchedFileId, ok) = indexSingleFileNow(
+                    existing = existing,
+                    path = item.path,
+                    relativePath = item.relativePath,
+                    fileName = item.fileName,
+                    folderPath = item.folderPath,
+                    format = item.format,
+                    size = item.size,
+                    mtime = item.mtime,
+                    settings = settings,
+                    realAuthRoot = realAuthRoot,
+                    maxBytes = maxBytes,
+                    mode = mode,
+                    taskId = taskId,
+                    now = now,
+                )
+                matchedFileId?.let { seenFileIds.add(it) }
+                if (ok) succeeded++ else failed++
             } catch (t: Throwable) {
                 failed++
                 store.appendLog(taskId, "error", "索引文件失败：${item.relativePath} - ${t.message}")
@@ -845,6 +857,15 @@ class LocalLibraryService(
             runCatching { store.detectSuspectedDuplicates() }
         }
 
+        // 5. P1-10：增量/全量扫描结束后，非按需模式下自动补全历史遗留的 pending 书籍（防止取消任务后长期滞留 pending）
+        if (settings.parseMode != "on_demand" && !scanCanceled.get()) {
+            val backfilled = runCatching { store.enqueuePendingBooksMissingTasks(settings.maxRetries, priority = 50) }.getOrDefault(0)
+            if (backfilled > 0) {
+                store.appendLog(taskId, "info", "已自动补全 $backfilled 本未解析（pending）书籍进入后台解析队列")
+                parseSignal.trySend(Unit)
+            }
+        }
+
         val elapsed = clock() - startTime
         store.updateTaskProgress(
             taskId = taskId,
@@ -857,7 +878,7 @@ class LocalLibraryService(
             finished = true,
             skipIfCanceled = true,
         )
-        store.appendLog(taskId, "info", "扫描完成：共 $total 个文件，成功 $succeeded，失败 $failed，耗时 ${elapsed}ms")
+        store.appendLog(taskId, "info", "扫描完成：共 $total 个文件，成功 $succeeded，失败 $failed，待稳定上传 ${pendingStableFiles.size}，耗时 ${elapsed}ms")
         val (pendingParse, runningParse) = store.countParseTasksByStatus()
         emitProgress(
             LocalLibraryScanProgress(
@@ -870,6 +891,9 @@ class LocalLibraryService(
                 failedFiles = failed,
                 pendingParseTasks = pendingParse,
                 runningParseTasks = runningParse,
+                pendingUploadFiles = pendingStableFiles.size,
+                lowDiskSpacePaused = lowDiskSpacePaused.get(),
+                effectiveConcurrency = effectiveBackgroundConcurrency(settings),
                 elapsedMs = elapsed,
                 updatedAt = clock(),
             )
@@ -881,7 +905,7 @@ class LocalLibraryService(
      * - 若该书籍还有其它未变动的有效副本（无论发生变化的是原主文件还是非主副本）：
      *   先保证原书由完好副本担任主文件，再把“内容已变化”的文件拆分到独立新书（或匹配新哈希的已有书），
      *   **彻底禁止使用发生变化的副本覆盖原书籍信息、章节与阅读进度**！
-     * - 若该文件是此书唯一有效文件：原地失效旧 EPUB 缓存、递增 `content_version`、清空旧章节索引并重析。
+     * - 若该文件是此书唯一有效文件：原地失效旧 EPUB 缓存、递增 `content_version`、清空旧章节索引、重置编码并重析。
      */
     private fun handleExistingFileContentChanged(
         existing: LocalLibraryStore.FileRecord,
@@ -894,7 +918,7 @@ class LocalLibraryService(
         mtime: Long,
         newSha: String,
         settings: LocalLibrarySettings,
-        taskId: String,
+        taskId: String?,
         maxBytes: Long,
     ) {
         val otherCopies = store.listNonMissingFilesForBook(existing.bookId).filter { it.id != existing.id }
@@ -939,17 +963,18 @@ class LocalLibraryService(
             return
         }
 
-        // 单文件书籍内容变化：失效旧 EPUB 缓存 + 递增 content_version + 清空旧章节索引 + 入队重析
-        deleteDirectoryQuietly(epubCacheRoot.resolve(existing.bookId))
+        // 单文件书籍内容变化：安全失效旧 EPUB 缓存 + 递增 content_version + 清空旧章节与旧编码 + 入队重析
+        runCatching { cacheManager.deleteBookCache(existing.bookId, skipIfActive = true) }
         store.markFileModifiedForReparse(existing.id, existing.bookId, size, mtime, newSha)
         enqueueParseIfAllowed(existing.bookId, fileName, settings, priority = 55)
     }
 
     /**
-     * P1-13 完整稳定等待周期判断：
-     * - 若 `(now - mtime) >= stableWaitMs` 且非 0 字节，直接视为已稳定；
-     * - 否则记录首次观察到的 `(size, mtime, firstObservedAt)`；只要 size 或 mtime 发生变化就重置计时，
-     *   必须持续至少 `stableWaitMs` 均无变化才允许进入索引与解析！
+     * P1-7：严格上传稳定性检测（独立等待队列，绝不仅凭旧 mtime 直接认定上传完成！）：
+     * - 任何新发现或大小/mtime 变动的文件，必须经过至少一个完整 `stableWaitMs` 周期的连续观察，
+     *   期间 `size > 0` 且 `size` 与 `mtime` 均未发生任何变化，才允许入库解析。
+     * - 未稳定期间文件进入 [pendingStableFiles] 独立等待队列，由每 15 秒运行一次的 [stabilityWatcherLoop]
+     *   自动复检并在满 60 秒后直接入库，无需等待下一次 30 分钟全目录扫描。
      */
     internal fun isFileStableForIndexing(
         relativePath: String,
@@ -957,27 +982,243 @@ class LocalLibraryService(
         mtime: Long,
         now: Long,
         stableWaitMs: Long,
+        diskPath: Path? = null,
+        fileName: String = relativePath.substringAfterLast('/'),
+        folderPath: String = if (relativePath.contains('/')) relativePath.substringBeforeLast('/') else "",
+        format: String = fileName.substringAfterLast('.', "txt").lowercase().let { if (it == "text") "txt" else it },
     ): Boolean {
         if (stableWaitMs <= 0L) {
-            unstableFileTracker.remove(relativePath)
-            return true
+            pendingStableFiles.remove(relativePath)
+            return size > 0L
         }
-        val mtimeAge = now - mtime
-        if (mtimeAge >= stableWaitMs && size > 0L) {
-            unstableFileTracker.remove(relativePath)
-            return true
-        }
-        val prev = unstableFileTracker[relativePath]
-        if (prev == null || prev.size != size || prev.mtime != mtime) {
-            unstableFileTracker[relativePath] = StabilitySnapshot(size, mtime, now)
+        val prev = pendingStableFiles[relativePath]
+        if (prev == null || size <= 0L || prev.lastSize != size || prev.lastMtime != mtime) {
+            val resolvedPath = diskPath ?: runCatching { authorizedRealRoot().resolve(relativePath).normalize() }.getOrNull()
+            if (resolvedPath != null) {
+                pendingStableFiles[relativePath] = StabilityWatchEntry(
+                    relativePath = relativePath,
+                    diskPath = resolvedPath,
+                    fileName = fileName,
+                    folderPath = folderPath,
+                    format = format,
+                    lastSize = size,
+                    lastMtime = mtime,
+                    firstObservedAt = now,
+                    lastCheckedAt = now,
+                )
+            }
             return false
         }
+        prev.lastCheckedAt = now
         val stableDuration = now - prev.firstObservedAt
         if (stableDuration >= stableWaitMs && size > 0L) {
-            unstableFileTracker.remove(relativePath)
+            pendingStableFiles.remove(relativePath)
             return true
         }
         return false
+    }
+
+    /** P1-7：独立上传稳定性巡检循环（默认每 15 秒检查一次等待队列，稳定满 60 秒自动入库，无需等待 30 分钟全扫描）。 */
+    private suspend fun stabilityWatcherLoop() {
+        while (scope.isActive) {
+            delay(stabilityCheckIntervalMs.coerceAtLeast(50L))
+            if (!paused.get() && pendingStableFiles.isNotEmpty()) {
+                runCatching { processStabilityWatchQueueOnce() }
+            }
+        }
+    }
+
+    /** 检查等待队列中的所有上传中文件，将完整稳定满 `fileStableWaitSeconds` 的文件自动入库并触发解析。 */
+    suspend fun processStabilityWatchQueueOnce(): Int {
+        if (pendingStableFiles.isEmpty()) return 0
+        val settings = getSettings()
+        val stableWaitMs = settings.fileStableWaitSeconds * 1000L
+        val maxBytes = settings.maxFileSizeMb.toLong() * 1024L * 1024L
+        val realAuthRoot = authorizedRealRoot()
+        val now = clock()
+        var ingested = 0
+
+        for (entry in pendingStableFiles.values.toList()) {
+            val targetPath = resolveSafeBookFile(entry.relativePath)
+            if (targetPath == null || !Files.isRegularFile(targetPath)) {
+                pendingStableFiles.remove(entry.relativePath)
+                continue
+            }
+            val liveSize = runCatching { Files.size(targetPath) }.getOrDefault(0L)
+            val liveMtime = runCatching { Files.getLastModifiedTime(targetPath).toMillis() }.getOrDefault(0L)
+            if (!isFileStableForIndexing(entry.relativePath, liveSize, liveMtime, now, stableWaitMs, targetPath, entry.fileName, entry.folderPath, entry.format)) {
+                continue
+            }
+            // 文件已完整稳定，独立入库（无需等待下一次 30 分钟全目录扫描）
+            runCatching {
+                val existing = store.findFileByRelativePath(entry.relativePath)
+                indexSingleFileNow(
+                    existing = existing,
+                    path = targetPath,
+                    relativePath = entry.relativePath,
+                    fileName = entry.fileName,
+                    folderPath = entry.folderPath,
+                    format = entry.format,
+                    size = liveSize,
+                    mtime = liveMtime,
+                    settings = settings,
+                    realAuthRoot = realAuthRoot,
+                    maxBytes = maxBytes,
+                    mode = "incremental",
+                    taskId = null,
+                    now = now,
+                )
+                ingested++
+                store.appendLog(null, "info", "上传文件已稳定满 ${settings.fileStableWaitSeconds} 秒并自动入库：${entry.relativePath}")
+            }.onFailure { err ->
+                store.appendLog(null, "error", "稳定上传文件自动入库失败：${entry.relativePath} - ${err.message}")
+            }
+        }
+
+        if (ingested > 0) {
+            runCatching { store.rebuildCategories() }
+            if (settings.autoDeduplicate) {
+                runCatching { store.detectSuspectedDuplicates() }
+            }
+            parseSignal.trySend(Unit)
+            emitProgress(getCurrentProgress())
+        }
+        return ingested
+    }
+
+    /** 索引单个已稳定文件（供主扫描循环与独立上传稳定队列共用），返回关联的 fileId（若有）。 */
+    private fun indexSingleFileNow(
+        existing: LocalLibraryStore.FileRecord?,
+        path: Path,
+        relativePath: String,
+        fileName: String,
+        folderPath: String,
+        format: String,
+        size: Long,
+        mtime: Long,
+        settings: LocalLibrarySettings,
+        realAuthRoot: Path,
+        maxBytes: Long,
+        mode: String,
+        taskId: String?,
+        now: Long,
+    ): Pair<Long?, Boolean> {
+        if (existing != null) {
+            val unchanged = existing.fileSize == size && existing.fileMtime == mtime
+            if (unchanged && mode != "rebuild") {
+                if (existing.status == "missing") {
+                    store.touchFileActive(existing.id, existing.bookId, now, keepDuplicateStatus = !existing.isPrimary)
+                }
+                if (mode == "full") {
+                    val b = store.getBook(existing.bookId)
+                    if (b != null && b.parseStatus != "parsed") {
+                        enqueueParseIfAllowed(b.id, b.title, settings, priority = 50)
+                    }
+                }
+                return existing.id to true
+            } else if (mode == "rebuild") {
+                val sha = computeSha256Tracked(path)
+                if (existing.sha256 != null && existing.sha256 != sha) {
+                    handleExistingFileContentChanged(existing, path, relativePath, fileName, folderPath, format, size, mtime, sha, settings, taskId, maxBytes)
+                } else if (!existing.isPrimary && store.listNonMissingFilesForBook(existing.bookId).any { it.id != existing.id }) {
+                    store.touchFileActive(existing.id, existing.bookId, now, size, mtime, keepDuplicateStatus = true)
+                } else {
+                    runCatching { cacheManager.deleteBookCache(existing.bookId, skipIfActive = true) }
+                    store.markFileModifiedForReparse(existing.id, existing.bookId, size, mtime, sha)
+                    store.enqueueTask("reparse_book", existing.bookId, fileName, priority = 60, maxRetries = settings.maxRetries)
+                    parseSignal.trySend(Unit)
+                }
+                return existing.id to true
+            } else {
+                val sha = computeSha256Tracked(path)
+                if (existing.sha256 != null && existing.sha256 == sha) {
+                    store.touchFileActive(
+                        fileId = existing.id,
+                        bookId = existing.bookId,
+                        now = now,
+                        fileSize = size,
+                        fileMtime = mtime,
+                        keepDuplicateStatus = !existing.isPrimary,
+                    )
+                } else {
+                    handleExistingFileContentChanged(existing, path, relativePath, fileName, folderPath, format, size, mtime, sha, settings, taskId, maxBytes)
+                }
+                return existing.id to true
+            }
+        }
+
+        // 新路径
+        val sha = if (size <= maxBytes) computeSha256Tracked(path) else null
+        val meta = LocalLibraryMetadata.parseFilename(
+            fileName,
+            if (settings.autoCategorize) folderPath else "",
+        )
+        val sameHashFiles = if (sha != null) store.findFilesBySha256(sha) else emptyList()
+        val movedCandidate = sameHashFiles.firstOrNull { candidate ->
+            candidate.status == "missing" || !Files.exists(realAuthRoot.resolve(candidate.relativePath))
+        }
+
+        if (movedCandidate != null) {
+            store.updateFileMovedOrRenamed(
+                fileId = movedCandidate.id,
+                bookId = movedCandidate.bookId,
+                newRelativePath = relativePath,
+                newFileName = fileName,
+                newFolderPath = folderPath,
+                fileSize = size,
+                fileMtime = mtime,
+                sha256 = sha,
+                newMeta = meta,
+                autoCategorize = settings.autoCategorize,
+            )
+            store.appendLog(taskId, "info", "检测到文件移动/重命名并已保留阅读记录：${movedCandidate.relativePath} -> $relativePath")
+            return movedCandidate.id to true
+        } else if (sha != null && settings.autoDeduplicate && sameHashFiles.any { it.status != "missing" }) {
+            val primary = sameHashFiles.first { it.status != "missing" }
+            store.attachExactDuplicateFile(
+                primaryBookId = primary.bookId,
+                relativePath = relativePath,
+                fileName = fileName,
+                folderPath = folderPath,
+                format = format,
+                fileSize = size,
+                fileMtime = mtime,
+                sha256 = sha,
+            )
+            store.appendLog(taskId, "info", "检测到精确重复文件（跳过重复解析）：$relativePath")
+            return null to true
+        } else {
+            val bookId = UUID.randomUUID().toString()
+            val overLimit = size > maxBytes
+            val coverKey = generatePlaceholderCover(bookId, meta, settings)
+            store.insertScannedBook(
+                bookId = bookId,
+                title = meta.title,
+                author = meta.author,
+                category = meta.category,
+                versionTag = meta.versionTag,
+                format = format,
+                fileSize = size,
+                fileMtime = mtime,
+                sha256 = sha,
+                relativePath = relativePath,
+                fileName = fileName,
+                folderPath = folderPath,
+                coverKey = coverKey,
+                coverContentType = if (coverKey != null) "image/svg+xml" else null,
+                parseStatus = if (overLimit) "failed" else "pending",
+            )
+            return if (overLimit) {
+                store.updateBookParseStatus(bookId, "failed", "文件大小超过配置上限（${settings.maxFileSizeMb}MB）")
+                null to false
+            } else {
+                if (settings.autoAddToShelf) {
+                    store.addToBookshelf(bookId)
+                }
+                enqueueParseIfAllowed(bookId, meta.title, settings, priority = 50)
+                null to true
+            }
+        }
     }
 
     private fun isPathWithinScope(relativePath: String, scopePrefix: String): Boolean {
@@ -1017,11 +1258,52 @@ class LocalLibraryService(
         parseSignal.trySend(Unit)
     }
 
-    // ==================== 后台并发解析 Worker（P1-10 无竞态 & P1-11 共享解析任务） ====================
+    // ==================== 后台并发解析 Worker（P0-1/P0-3/P1-5/P1-6/P1-8/P1-11） ====================
 
-    private suspend fun <T> withParseSlot(block: suspend () -> T): T {
+    data class SystemLoadSnapshot(val normalizedCpuLoad: Double, val heapUsageRatio: Double)
+
+    internal fun sampleSystemLoad(): SystemLoadSnapshot {
+        val osBean = java.lang.management.ManagementFactory.getOperatingSystemMXBean()
+        val cpus = osBean.availableProcessors.coerceAtLeast(1)
+        val sysLoad = osBean.systemLoadAverage
+        val normalizedCpu = if (sysLoad >= 0.0) (sysLoad / cpus.toDouble()).coerceIn(0.0, 2.0) else 0.0
+        val rt = Runtime.getRuntime()
+        val maxMem = rt.maxMemory().coerceAtLeast(1L)
+        val usedMem = (rt.totalMemory() - rt.freeMemory()).coerceAtLeast(0L)
+        val heapRatio = (usedMem.toDouble() / maxMem.toDouble()).coerceIn(0.0, 1.0)
+        return SystemLoadSnapshot(normalizedCpu, heapRatio)
+    }
+
+    /**
+     * P1-6：真正区分 `full` / `hybrid` / `on_demand` 三种解析模式：
+     * - `on_demand`：后台并发为 0（仅响应优先级 >= 90 的用户主动阅读/手动重析）；
+     * - `full`：始终按用户配置并发数（1~4）全力执行；
+     * - `hybrid`：扫描索引进行期间让路（后台并发 0，优先完成全库索引让用户立刻看到全部书籍）；
+     *   有用户正在阅读或系统 CPU/堆内存压力高时自动降并发，保障阅读流畅。
+     */
+    internal fun effectiveBackgroundConcurrency(settings: LocalLibrarySettings = getSettings()): Int {
+        val configured = settings.parseConcurrency.coerceIn(1, 4)
+        return when (settings.parseMode) {
+            "on_demand" -> 0
+            "full" -> configured
+            else -> { // hybrid
+                if (activeScanTaskId.get() != null) return 0
+                if (activeReaderCount.get() > 0) return 1
+                val load = runCatching { systemLoadProvider() }.getOrDefault(SystemLoadSnapshot(0.0, 0.0))
+                when {
+                    load.normalizedCpuLoad >= 0.85 || load.heapUsageRatio >= 0.80 -> 1
+                    load.normalizedCpuLoad >= 0.60 || load.heapUsageRatio >= 0.65 -> maxOf(1, configured - 1)
+                    else -> configured
+                }
+            }
+        }
+    }
+
+    private suspend fun <T> withParseSlot(isHighPriority: Boolean = false, block: suspend () -> T): T {
         while (true) {
-            val allowed = getSettings().parseConcurrency.coerceIn(1, 4)
+            val settings = getSettings()
+            val hardMax = settings.parseConcurrency.coerceIn(1, 4)
+            val allowed = if (isHighPriority) hardMax else effectiveBackgroundConcurrency(settings).coerceIn(1, hardMax)
             val acquired = parseSlotMutex.withLock {
                 val cur = activeParseSlots.get()
                 if (cur < allowed) {
@@ -1049,18 +1331,26 @@ class LocalLibraryService(
                 delay(250)
                 continue
             }
-            val allowedConcurrency = getSettings().parseConcurrency.coerceIn(1, 4)
+            val settings = getSettings()
+            val hardMax = settings.parseConcurrency.coerceIn(1, 4)
+            val lowDisk = checkDiskSpaceTransition()
+            val bgLimit = if (lowDisk) 0 else effectiveBackgroundConcurrency(settings)
+            val minPriority = if (bgLimit > 0) Int.MIN_VALUE else 90
+            val effectiveLimit = if (bgLimit > 0) bgLimit else hardMax
+
             val launched: Boolean = parseDispatchMutex.withLock {
                 val currentActive = synchronized(activeParseJobs) { activeParseJobs.size }
-                if (currentActive >= allowedConcurrency || activeParseSlots.get() >= allowedConcurrency) {
+                if (currentActive >= effectiveLimit || activeParseSlots.get() >= effectiveLimit) {
                     return@withLock false
                 }
-                val nextTask = runCatching { store.claimNextParseTask() }.getOrNull() ?: return@withLock false
-                // 使用 CoroutineStart.LAZY 确保先注册进 activeParseJobs 再启动，彻底消除快速结束时的 Map 泄漏竞态
+                // 磁盘空间不足时，禁止拉取后台新增解析任务（只允许用户显式打开的最高优先级阅读解析 >= 100 且仅限不写盘的 TXT）
+                val claimFloor = if (lowDisk) 100 else minPriority
+                val nextTask = runCatching { store.claimNextParseTask(minPriority = claimFloor) }.getOrNull() ?: return@withLock false
+                val isHighPriority = nextTask.priority >= 90
                 val job = scope.launch(start = CoroutineStart.LAZY) {
                     try {
-                        withParseSlot {
-                            executeParseTask(nextTask)
+                        withParseSlot(isHighPriority = isHighPriority) {
+                            executeParseTask(nextTask, isReaderTriggered = nextTask.priority >= 100)
                         }
                     } finally {
                         synchronized(activeParseJobs) { activeParseJobs.remove(nextTask.id) }
@@ -1077,7 +1367,12 @@ class LocalLibraryService(
         }
     }
 
-    private suspend fun executeParseTask(task: LocalLibraryTaskItem): LocalLibraryBookItem? {
+    internal class StaleParseVersionException(message: String) : IllegalStateException(message)
+
+    private suspend fun executeParseTask(
+        task: LocalLibraryTaskItem,
+        isReaderTriggered: Boolean = false,
+    ): LocalLibraryBookItem? {
         val bookId = task.targetId
         if (bookId.isBlank()) {
             store.updateTaskProgress(task.id, status = "failed", errorMessage = "缺少书籍 ID", finished = true, skipIfCanceled = true)
@@ -1085,10 +1380,16 @@ class LocalLibraryService(
         }
         val deferred = inFlightParses.computeIfAbsent(bookId) { CompletableDeferred() }
         try {
-            if (store.isTaskCanceled(task.id)) {
+            if (store.isTaskCanceled(task.id) || canceledTaskIds.containsKey(task.id)) {
                 throw CancellationException("任务已取消")
             }
-            val parsed = parseBookInternal(bookId, forcedEncoding = null, customTocRegex = null)
+            val parsed = parseBookInternal(
+                bookId = bookId,
+                forcedEncoding = null,
+                customTocRegex = null,
+                taskId = task.id,
+                isReaderTriggered = isReaderTriggered,
+            )
             store.updateTaskProgress(
                 taskId = task.id,
                 status = "completed",
@@ -1101,10 +1402,29 @@ class LocalLibraryService(
             deferred.complete(parsed)
             return parsed
         } catch (t: Throwable) {
+            if (t is StaleParseVersionException) {
+                // P0-1：旧版本解析结果已安全丢弃；标记当前旧任务完成，并保证新版本重新进入解析队列
+                store.updateTaskProgress(
+                    taskId = task.id,
+                    status = "completed",
+                    errorMessage = t.message,
+                    finished = true,
+                    skipIfCanceled = true,
+                )
+                val settings = getSettings()
+                store.enqueueTask("parse_book", bookId, task.targetName, priority = maxOf(task.priority, 60), maxRetries = settings.maxRetries)
+                parseSignal.trySend(Unit)
+                if (!deferred.isCompleted) deferred.completeExceptionally(t)
+                return null
+            }
             if (t is CancellationException) {
-                // 仅当任务未被显式取消时（如进程关闭）才重置回 pending
-                if (!store.isTaskCanceled(task.id)) {
+                // P0-3：任务被取消时绝不写库或标 parsed，保留书籍为 pending 以便后续继续
+                if (!store.isTaskCanceled(task.id) && !canceledTaskIds.containsKey(task.id)) {
                     store.updateTaskProgress(task.id, status = "pending", skipIfCanceled = true)
+                }
+                val curBook = store.getBook(bookId)
+                if (curBook != null && curBook.parseStatus == "parsing") {
+                    store.updateBookParseStatus(bookId, "pending", null)
                 }
                 if (!deferred.isCompleted) deferred.completeExceptionally(t)
                 throw t
@@ -1124,28 +1444,27 @@ class LocalLibraryService(
             if (!deferred.isCompleted) deferred.completeExceptionally(t)
             return null
         } finally {
+            canceledTaskIds.remove(task.id)
             inFlightParses.remove(bookId, deferred)
         }
     }
 
     /**
-     * P1-11 修复：用户主动阅读与后台解析共用同一解析任务与并发配额。
-     * - 若该书已有解析正在执行，直接复用并 await 同一个 `CompletableDeferred`（零重复解析）；
-     * - 否则以最高优先级 100 写入/提权 `library_tasks`，若后台 Worker 在跑则由其按并发配额优先调度执行，
-     *   并通过短间隔状态轮询兜底消除「刚完成/被暂停/被取消」竞态死锁；
-     * - 若后台 Worker 未启动或处于暂停态，则在共享 `withParseSlot` 并发限制下原子认领该任务执行并标记完成。
+     * P1-11 & P1-6：用户主动阅读与后台解析共用同一解析任务与并发配额，用户阅读始终享有最高优先级 100。
      */
     suspend fun ensureBookParsedForReader(bookId: String): LocalLibraryBookItem {
-        // 1. 若已有在飞解析任务，直接复用同一个 Deferred
         inFlightParses[bookId]?.let { existing ->
-            return existing.await()
+            return try {
+                existing.await()
+            } catch (_: StaleParseVersionException) {
+                ensureBookParsedForReader(bookId)
+            }
         }
 
         val book = store.getBook(bookId) ?: throw IllegalArgumentException("本地书籍不存在：$bookId")
         val settings = getSettings()
         val deferred = inFlightParses.computeIfAbsent(bookId) { CompletableDeferred() }
 
-        // 入队或提权至最高优先级 100（去重保证单书最多一条待执行任务）
         val task = store.enqueueTask(
             taskType = "parse_book",
             targetId = bookId,
@@ -1157,9 +1476,19 @@ class LocalLibraryService(
         if (started && !paused.get()) {
             parseSignal.trySend(Unit)
             while (true) {
-                val done = kotlinx.coroutines.withTimeoutOrNull(250L) { deferred.await() }
+                val done = try {
+                    kotlinx.coroutines.withTimeoutOrNull(250L) { deferred.await() }
+                } catch (_: StaleParseVersionException) {
+                    return ensureBookParsedForReader(bookId)
+                }
                 if (done != null) return done
-                if (deferred.isCompleted) return deferred.await()
+                if (deferred.isCompleted) {
+                    return try {
+                        deferred.await()
+                    } catch (_: StaleParseVersionException) {
+                        ensureBookParsedForReader(bookId)
+                    }
+                }
 
                 val curTask = store.getTask(task.id)
                 when (curTask?.status) {
@@ -1181,10 +1510,7 @@ class LocalLibraryService(
                         inFlightParses.remove(bookId, deferred)
                         throw err
                     }
-                    "paused" -> {
-                        // 后台队列被暂停时，允许当前阅读器显式打开的书籍经由共享并发槽直接执行，避免阅读无限挂起
-                        break
-                    }
+                    "paused" -> break
                     else -> {
                         if (paused.get()) break
                         parseSignal.trySend(Unit)
@@ -1193,11 +1519,10 @@ class LocalLibraryService(
             }
         }
 
-        // 后台 Worker 未启动（如单测）或队列处于暂停态：通过同一并发闸门认领并执行持久化任务
         val claimed = store.claimSpecificParseTask(bookId)
         if (claimed != null) {
-            return withParseSlot {
-                executeParseTask(claimed) ?: store.getBook(bookId) ?: book
+            return withParseSlot(isHighPriority = true) {
+                executeParseTask(claimed, isReaderTriggered = true) ?: store.getBook(bookId) ?: book
             }
         }
         val latest = store.getBook(bookId) ?: book
@@ -1211,8 +1536,8 @@ class LocalLibraryService(
         return if (inFlightParses[bookId] != null && inFlightParses[bookId] !== deferred) {
             inFlightParses[bookId]!!.await()
         } else {
-            withParseSlot {
-                executeParseTask(task) ?: store.getBook(bookId) ?: book
+            withParseSlot(isHighPriority = true) {
+                executeParseTask(task, isReaderTriggered = true) ?: store.getBook(bookId) ?: book
             }
         }
     }
@@ -1236,92 +1561,201 @@ class LocalLibraryService(
                 missingIds.add(cand.id)
             }
         }
-        // 所有候选文件都已从磁盘消失
         if (missingIds.isNotEmpty()) {
             store.markFilesMissing(missingIds)
         }
         return null
     }
 
-    /** 解析单本书（单书互斥；记录并发/次数，并在 EPUB 解析完成后执行 LRU 配额检查）。 */
+    /**
+     * 解析单本书（P0-1 版本与文件快照校验 + EPUB 临时目录原子切换；P0-3 协作取消；P1-4 区分自动/手动编码；P1-5 活跃解析锁）。
+     */
     suspend fun parseBookInternal(
         bookId: String,
         forcedEncoding: String? = null,
         customTocRegex: String? = null,
+        taskId: String? = null,
+        isReaderTriggered: Boolean = false,
     ): LocalLibraryBookItem = withContext(Dispatchers.IO) {
         val lock = parseBookLocks.computeIfAbsent(bookId) { Mutex() }
         lock.withLock {
-            val book = store.getBook(bookId) ?: throw IllegalArgumentException("本地书籍不存在：$bookId")
-            val (fileRec, filePath) = resolvePrimaryFileOrPromote(bookId)
-                ?: run {
-                    store.updateBookParseStatus(bookId, "missing", "原始文件不存在或不可访问")
-                    throw IllegalStateException("原始文件不存在或不可访问")
+            val cancelEpochAtStart = parseCancelEpoch.get()
+            fun isTaskOrRunCanceled(): Boolean {
+                if (!coroutineContext.isActive) return true
+                if (!isReaderTriggered && parseCancelEpoch.get() != cancelEpochAtStart) return true
+                if (taskId != null && (canceledTaskIds.containsKey(taskId) || store.isTaskCanceled(taskId))) return true
+                return false
+            }
+            fun checkCancel() {
+                if (isTaskOrRunCanceled()) throw CancellationException("解析任务已取消")
+            }
+
+            checkCancel()
+            cacheManager.acquireParsing(bookId)
+            var stagingDir: Path? = null
+            var stagingSwapped = false
+            try {
+                val book = store.getBook(bookId) ?: throw IllegalArgumentException("本地书籍不存在：$bookId")
+                val (fileRec, filePath) = resolvePrimaryFileOrPromote(bookId)
+                    ?: run {
+                        store.updateBookParseStatus(bookId, "missing", "原始文件不存在或不可访问")
+                        throw IllegalStateException("原始文件不存在或不可访问")
+                    }
+                val settings = getSettings()
+                val maxBytes = settings.maxFileSizeMb.toLong() * 1024L * 1024L
+
+                // P0-1：解析开始前快照预期版本、文件大小与修改时间
+                val expectedContentVersion = store.getBookContentVersion(bookId)
+                val expectedFileSize = Files.size(filePath)
+                val expectedFileMtime = Files.getLastModifiedTime(filePath).toMillis()
+                val expectedSha = fileRec.sha256
+
+                if (expectedFileSize > maxBytes) {
+                    val err = "文件大小 (${expectedFileSize / 1024 / 1024}MB) 超过配置上限 (${settings.maxFileSizeMb}MB)"
+                    store.updateBookParseStatus(bookId, "failed", err)
+                    throw IllegalArgumentException(err)
                 }
-            val settings = getSettings()
-            val maxBytes = settings.maxFileSizeMb.toLong() * 1024L * 1024L
-            val actualSize = Files.size(filePath)
-            if (actualSize > maxBytes) {
-                val err = "文件大小 (${actualSize / 1024 / 1024}MB) 超过配置上限 (${settings.maxFileSizeMb}MB)"
-                store.updateBookParseStatus(bookId, "failed", err)
-                throw IllegalArgumentException(err)
-            }
 
-            parseExecutionCount.incrementAndGet()
-            store.updateBookParseStatus(bookId, "parsing", null)
-            val contentVersion = store.getBookContentVersion(bookId)
-            val useEncoding = forcedEncoding?.takeIf { it.isNotBlank() } ?: book.encoding.takeIf { it.isNotBlank() }
-            val useRegex = customTocRegex?.takeIf { it.isNotBlank() }
-                ?: book.customTocRegex?.takeIf { it.isNotBlank() }
-                ?: settings.customTocRegex.takeIf { it.isNotBlank() }
+                val isEpub = book.format.equals("epub", ignoreCase = true)
+                if (isEpub && !isReaderTriggered && checkDiskSpaceTransition()) {
+                    throw IllegalStateException("磁盘剩余空间不足（阈值 ${settings.minFreeDiskGb}GB），已暂停新建 EPUB 解析缓存")
+                }
 
-            val isEpub = book.format.equals("epub", ignoreCase = true)
-            val result = if (isEpub) {
-                val cacheDir = epubCacheRoot.resolve(bookId)
-                LocalLibraryParser.indexEpubFile(
+                checkCancel()
+                parseExecutionCount.incrementAndGet()
+                store.updateBookParseStatus(bookId, "parsing", null)
+
+                // P1-4：仅使用用户手动指定编码；自动检测的编码不作为强制编码沿用
+                val useEncoding = forcedEncoding?.takeIf { it.isNotBlank() }
+                    ?: if (book.manualEncoding && book.encoding.isNotBlank()) book.encoding else null
+                val useRegex = customTocRegex?.takeIf { it.isNotBlank() }
+                    ?: book.customTocRegex?.takeIf { it.isNotBlank() }
+                    ?: settings.customTocRegex.takeIf { it.isNotBlank() }
+
+                val result = if (isEpub) {
+                    val createdStage = cacheManager.createStagingDir(bookId)
+                    stagingDir = createdStage
+                    LocalLibraryParser.indexEpubFile(
+                        bookId = bookId,
+                        file = filePath,
+                        epubCacheDir = createdStage,
+                        extractCover = settings.autoExtractCover,
+                        contentVersion = expectedContentVersion,
+                        cancelCheck = ::checkCancel,
+                    )
+                } else {
+                    LocalLibraryParser.indexTxtFile(
+                        file = filePath,
+                        forcedEncoding = useEncoding,
+                        customTocRegex = useRegex,
+                        cancelCheck = ::checkCancel,
+                    )
+                }
+
+                // 供回归测试在「解析完成、提交写库前」注入并发文件修改或任务取消
+                parseMidpointHook?.invoke(bookId)
+                checkCancel()
+
+                // P0-1：写入前再次校验磁盘原始文件大小与 mtime 是否在解析期间发生变化
+                if (!Files.isRegularFile(filePath)) {
+                    throw StaleParseVersionException("解析期间原始文件已消失，丢弃旧解析结果")
+                }
+                val liveSize = Files.size(filePath)
+                val liveMtime = Files.getLastModifiedTime(filePath).toMillis()
+                if (liveSize != expectedFileSize || liveMtime != expectedFileMtime) {
+                    val liveSha = computeSha256Tracked(filePath)
+                    if (expectedSha == null || liveSha != expectedSha) {
+                        val dbNowVersion = store.getBookContentVersion(bookId)
+                        if (dbNowVersion == expectedContentVersion) {
+                            store.markFileModifiedForReparse(fileRec.id, bookId, liveSize, liveMtime, liveSha)
+                        }
+                        store.appendLog(taskId, "warn", "解析期间原始文件发生变化，已丢弃旧结果并重新入队：${fileRec.relativePath}")
+                        throw StaleParseVersionException("解析期间文件内容变化（size/mtime/hash 变动），丢弃旧解析结果")
+                    }
+                }
+
+                var coverKey: String? = null
+                var coverType: String? = null
+                if (result.coverBytes != null && result.coverBytes.isNotEmpty()) {
+                    val ct = result.coverContentType ?: "image/jpeg"
+                    val savedCover = runCatching {
+                        coverCache.saveCoverBytes(
+                            bytes = result.coverBytes,
+                            contentType = ct,
+                            book = CoverBookRef(result.title ?: book.title, LocalBookParser.LOC_BOOK_SOURCE_ID, book.bookUrl),
+                        )
+                    }.onFailure { err ->
+                        store.appendLog(taskId, "warn", "保存封面失败（已跳过封面，不影响正文解析）：${fileRec.relativePath} - ${err.message}")
+                    }.getOrNull()
+                    if (savedCover != null) {
+                        coverKey = savedCover
+                        coverType = ct
+                    }
+                }
+
+                // P0-1 & P0-3：在 SQLite 写事务内校验 expectedContentVersion 与取消状态，并在提交前原子切换 EPUB 缓存
+                var swapHandle: LocalLibraryCacheManager.StagedCacheSwapHandle? = null
+                val stageForSwap = stagingDir
+                val outcome = store.saveParseResult(
                     bookId = bookId,
-                    file = filePath,
-                    epubCacheDir = cacheDir,
-                    extractCover = settings.autoExtractCover,
-                    contentVersion = contentVersion,
+                    indexResult = result,
+                    coverKey = coverKey,
+                    coverContentType = coverType,
+                    expectedContentVersion = expectedContentVersion,
+                    taskId = taskId,
+                    isExternalCanceled = ::isTaskOrRunCanceled,
+                    onBeforeCommit = if (isEpub && stageForSwap != null) {
+                        {
+                            swapHandle = cacheManager.swapStagingToLive(bookId, stageForSwap, expectedContentVersion)
+                            stagingSwapped = true
+                        }
+                    } else null,
+                    onAfterRollback = {
+                        swapHandle?.rollbackSwap()
+                        stagingSwapped = false
+                    },
                 )
-            } else {
-                LocalLibraryParser.indexTxtFile(
-                    file = filePath,
-                    forcedEncoding = useEncoding,
-                    customTocRegex = useRegex,
-                )
-            }
 
-            var coverKey: String? = null
-            var coverType: String? = null
-            if (result.coverBytes != null && result.coverBytes.isNotEmpty()) {
-                val ct = result.coverContentType ?: "image/jpeg"
-                coverKey = coverCache.saveCoverBytes(
-                    bytes = result.coverBytes,
-                    contentType = ct,
-                    book = CoverBookRef(result.title ?: book.title, LocalBookParser.LOC_BOOK_SOURCE_ID, book.bookUrl),
-                )
-                coverType = ct
+                when (outcome) {
+                    LocalLibraryStore.SaveParseOutcome.COMMITTED -> {
+                        swapHandle?.commitSwap()
+                        if (isEpub) {
+                            runCatching { enforceCacheQuota(protectBookId = bookId) }
+                        }
+                        store.getBook(bookId) ?: book
+                    }
+                    LocalLibraryStore.SaveParseOutcome.STALE_VERSION -> {
+                        store.appendLog(taskId, "warn", "提交解析结果时检测到版本冲突（期望 v$expectedContentVersion），已丢弃旧结果并安排新版本解析")
+                        throw StaleParseVersionException("数据库 content_version 已变更（期望 v$expectedContentVersion）")
+                    }
+                    LocalLibraryStore.SaveParseOutcome.CANCELED -> {
+                        throw CancellationException("提交前检测到解析任务已取消，已回滚并丢弃结果")
+                    }
+                    LocalLibraryStore.SaveParseOutcome.NOT_FOUND -> {
+                        throw IllegalArgumentException("本地书籍已被移除：$bookId")
+                    }
+                }
+            } finally {
+                if (!stagingSwapped && stagingDir != null) {
+                    cacheManager.cleanupStagingDir(stagingDir)
+                }
+                cacheManager.releaseParsing(bookId)
             }
-
-            store.saveParseResult(bookId, result, coverKey, coverType)
-            if (isEpub) {
-                runCatching { enforceCacheQuota(protectBookId = bookId) }
-            }
-            store.getBook(bookId) ?: book
         }
     }
 
-    /** 重新解析单本书（支持手动指定编码或自定义章节正则）。 */
+    /** 重新解析单本书（支持手动指定编码、自动重新识别编码或自定义章节正则）。 */
     fun requestReparseBook(bookId: String, req: LocalLibraryReparseRequest): LocalLibrarySimpleResponse {
         val book = store.getBook(bookId) ?: return LocalLibrarySimpleResponse(ok = false, message = "书籍不存在")
-        if (!req.encoding.isNullOrBlank() || req.customTocRegex != null) {
-            store.editBook(
-                bookId,
-                LocalLibraryBookEditRequest(encoding = req.encoding, customTocRegex = req.customTocRegex),
-            )
+        if (req.redetectEncoding || req.encoding?.trim()?.equals("auto", ignoreCase = true) == true) {
+            store.setBookEncodingOverride(bookId, null)
+        } else if (!req.encoding.isNullOrBlank()) {
+            store.setBookEncodingOverride(bookId, req.encoding)
         }
-        deleteDirectoryQuietly(epubCacheRoot.resolve(bookId))
+        if (req.customTocRegex != null) {
+            store.editBook(bookId, LocalLibraryBookEditRequest(customTocRegex = req.customTocRegex))
+        }
+        runCatching { cacheManager.deleteBookCache(bookId, skipIfActive = true) }
         store.updateBookParseStatus(bookId, "pending", null)
         val task = store.enqueueTask(
             taskType = "reparse_book",
@@ -1334,7 +1768,7 @@ class LocalLibraryService(
         return LocalLibrarySimpleResponse(ok = true, message = "已加入重新解析队列", taskId = task.id)
     }
 
-    // ==================== 统一阅读器接口（P0-2 版本校验 + P0-3 副本提升 + P1-11 共享解析 + P1-12 零误写进度） ====================
+    // ==================== 统一阅读器接口（P0-2/P0-3/P1-5/P1-8/P1-11/P1-12） ====================
 
     fun extractLibraryBookId(bookUrl: String): String? {
         if (!bookUrl.startsWith("local://lib/")) return null
@@ -1381,129 +1815,169 @@ class LocalLibraryService(
                 return true to intact.second
             }
         }
-        deleteDirectoryQuietly(epubCacheRoot.resolve(bookId))
+        runCatching { cacheManager.deleteBookCache(bookId, skipIfActive = false) }
         store.markFileModifiedForReparse(fileRec.id, bookId, diskSize, diskMtime, sha)
         return false to filePath
     }
 
     /** 获取章节目录：校验 `content_version == file_version` 与磁盘文件新鲜度，不一致或未解析时通过共享解析任务刷新。 */
     suspend fun getBookChaptersForReader(bookId: String): List<Chapter> {
-        var book = store.getBook(bookId) ?: throw IllegalArgumentException("本地书籍不存在")
-        val resolved = resolvePrimaryFileOrPromote(bookId)
-        val fileFresh = if (resolved != null) checkLiveFileFreshness(bookId, resolved.first, resolved.second).first else true
-        if (!fileFresh) {
-            book = store.getBook(bookId) ?: book
-        }
+        activeReaderCount.incrementAndGet()
+        cacheManager.acquireReading(bookId)
+        try {
+            var book = store.getBook(bookId) ?: throw IllegalArgumentException("本地书籍不存在")
+            val resolved = resolvePrimaryFileOrPromote(bookId)
+            val fileFresh = if (resolved != null) checkLiveFileFreshness(bookId, resolved.first, resolved.second).first else true
+            if (!fileFresh) {
+                book = store.getBook(bookId) ?: book
+            }
 
-        val currentVersion = store.getBookContentVersion(bookId)
-        var chapters = store.listChapters(bookId)
-        val versionMismatch = chapters.isNotEmpty() && chapters.any { it.fileVersion != currentVersion }
-        val needsParse = chapters.isEmpty() || versionMismatch || !fileFresh || book.parseStatus == "pending"
+            val currentVersion = store.getBookContentVersion(bookId)
+            var chapters = store.listChapters(bookId)
+            val versionMismatch = chapters.isNotEmpty() && chapters.any { it.fileVersion != currentVersion }
+            val needsParse = chapters.isEmpty() || versionMismatch || !fileFresh || book.parseStatus == "pending"
 
-        if (needsParse && book.parseStatus != "missing") {
-            ensureBookParsedForReader(bookId)
-            chapters = store.listChapters(bookId)
-        }
-        return chapters.map { ch ->
-            Chapter(
-                index = ch.chapterIndex,
-                title = ch.title,
-                url = "local://lib/$bookId/chapter/${ch.chapterIndex}",
-            )
+            if (needsParse && book.parseStatus != "missing") {
+                ensureBookParsedForReader(bookId)
+                chapters = store.listChapters(bookId)
+            }
+            return chapters.map { ch ->
+                Chapter(
+                    index = ch.chapterIndex,
+                    title = ch.title,
+                    url = "local://lib/$bookId/chapter/${ch.chapterIndex}",
+                )
+            }
+        } finally {
+            cacheManager.releaseReading(bookId)
+            activeReaderCount.decrementAndGet()
         }
     }
 
     /**
      * 统一正文读取接口：
-     * - 严格校验 `content_version == chapter.file_version` 与磁盘文件新鲜度，绝不读过期偏移或过期 EPUB 缓存；
-     * - 主文件缺失时自动提升有效副本为主文件；
-     * - **绝不直接更新阅读进度**（P1-12：禁止预加载/缓存/离线下载篡改实际阅读位置，进度仅由 `PUT /api/reading-progress` 提交）。
+     * - P0-2：严格校验 `content_version == chapter.file_version` 与磁盘文件新鲜度；
+     * - P0-3：主文件缺失时自动提升有效副本；
+     * - P1-5：持有活跃阅读锁，防止阅读过程中被并发 LRU 清理；
+     * - P1-8：磁盘剩余空间不足时仍允许 TXT 直接读与 EPUB 内存按需解压阅读（不写新缓存）；
+     * - P1-12：绝不直接更新阅读进度。
      */
     suspend fun readChapterContentForReader(
         bookId: String,
         chapterUrl: String,
         runner: RuleRunner,
     ): ChapterContent {
-        var book = store.getBook(bookId) ?: throw IllegalArgumentException("本地书籍不存在")
-        val chapterIndex = chapterUrl.substringAfterLast('/').toIntOrNull() ?: 0
-        val (fileRec, initialFilePath) = resolvePrimaryFileOrPromote(bookId)
-            ?: throw IllegalStateException("原始小说文件缺失或不可访问")
+        activeReaderCount.incrementAndGet()
+        cacheManager.acquireReading(bookId)
+        try {
+            var book = store.getBook(bookId) ?: throw IllegalArgumentException("本地书籍不存在")
+            val chapterIndex = chapterUrl.substringAfterLast('/').toIntOrNull() ?: 0
+            val (fileRec, initialFilePath) = resolvePrimaryFileOrPromote(bookId)
+                ?: throw IllegalStateException("原始小说文件缺失或不可访问")
 
-        val (fileFresh, activeFilePath) = checkLiveFileFreshness(bookId, fileRec, initialFilePath)
-        if (!fileFresh) {
-            book = store.getBook(bookId) ?: book
-        }
-
-        var currentVersion = store.getBookContentVersion(bookId)
-        var chapter = store.getChapter(bookId, chapterIndex)
-        val staleChapter = chapter == null || chapter.fileVersion != currentVersion || !fileFresh || book.parseStatus == "pending"
-
-        if (staleChapter && book.parseStatus != "missing") {
-            ensureBookParsedForReader(bookId)
-            book = store.getBook(bookId) ?: book
-            currentVersion = store.getBookContentVersion(bookId)
-            chapter = store.getChapter(bookId, chapterIndex)
-        }
-
-        val ch = chapter ?: throw IllegalStateException("本地章节不存在：$chapterIndex")
-        val rawText = if (book.format.equals("epub", ignoreCase = true)) {
-            val cacheDir = epubCacheRoot.resolve(bookId)
-            val cacheValid = LocalLibraryParser.isEpubCacheValid(cacheDir, currentVersion)
-            val cacheFile = cacheDir.resolve("chapters").resolve("${ch.chapterIndex}.txt")
-            if (cacheValid && Files.isRegularFile(cacheFile)) {
-                LocalLibraryParser.touchEpubCacheAccess(cacheDir, clock())
-                Files.readString(cacheFile, StandardCharsets.UTF_8)
-            } else if (!ch.epubHref.isNullOrBlank()) {
-                val text = LocalLibraryParser.readEpubChapterOnDemand(
-                    bookId = bookId,
-                    file = activeFilePath,
-                    chapterIndex = ch.chapterIndex,
-                    epubHref = ch.epubHref,
-                    epubCacheDir = cacheDir,
-                    expectedVersion = currentVersion,
-                )
-                runCatching { enforceCacheQuota(protectBookId = bookId) }
-                text
-            } else {
-                ensureBookParsedForReader(bookId)
-                if (Files.isRegularFile(cacheFile)) Files.readString(cacheFile, StandardCharsets.UTF_8) else ""
+            val (fileFresh, activeFilePath) = checkLiveFileFreshness(bookId, fileRec, initialFilePath)
+            if (!fileFresh) {
+                book = store.getBook(bookId) ?: book
             }
-        } else {
-            LocalLibraryParser.readTxtChapter(
-                file = activeFilePath,
-                startOffset = ch.startOffset,
-                endOffset = ch.endOffset,
-                encoding = ch.encoding ?: book.encoding.ifBlank { "UTF-8" },
-            )
-        }
 
-        // 应用全站替换净化规则（复用现有 ContentProcessor + JsSandbox）
-        val rules = database.getEnabledReplaceRulesForScope(book.title, "local://")
-        return if (rules.isNotEmpty()) {
-            val jsSandbox = JsSandbox(runner)
-            val cleaned = ContentProcessor.processContent(rawText, rules, jsSandbox = jsSandbox, bookName = book.title, chapterTitle = ch.title)
-            val cleanedTitle = ContentProcessor.processTitle(ch.title, rules, jsSandbox = jsSandbox, bookName = book.title)
-            ChapterContent(title = cleanedTitle, content = cleaned)
-        } else {
-            ChapterContent(title = ch.title, content = rawText)
+            var currentVersion = store.getBookContentVersion(bookId)
+            var chapter = store.getChapter(bookId, chapterIndex)
+            val staleChapter = chapter == null || chapter.fileVersion != currentVersion || !fileFresh || book.parseStatus == "pending"
+
+            if (staleChapter && book.parseStatus != "missing") {
+                ensureBookParsedForReader(bookId)
+                book = store.getBook(bookId) ?: book
+                currentVersion = store.getBookContentVersion(bookId)
+                chapter = store.getChapter(bookId, chapterIndex)
+            }
+
+            val ch = chapter ?: throw IllegalStateException("本地章节不存在：$chapterIndex")
+            val rawText = if (book.format.equals("epub", ignoreCase = true)) {
+                val cacheDir = cacheManager.resolveValidatedBookCacheDir(bookId)
+                val cacheValid = LocalLibraryParser.isEpubCacheValid(cacheDir, currentVersion)
+                val cacheFile = cacheDir.resolve("chapters").resolve("${ch.chapterIndex}.txt")
+                if (cacheValid && Files.isRegularFile(cacheFile)) {
+                    cacheManager.touchBookAccess(bookId, clock())
+                    Files.readString(cacheFile, StandardCharsets.UTF_8)
+                } else if (!ch.epubHref.isNullOrBlank()) {
+                    val allowCacheWrite = !checkDiskSpaceTransition()
+                    if (allowCacheWrite && !cacheValid && Files.exists(cacheDir)) {
+                        runCatching { cacheManager.deleteBookCache(bookId, skipIfActive = false) }
+                    }
+                    val text = LocalLibraryParser.readEpubChapterOnDemand(
+                        bookId = bookId,
+                        file = activeFilePath,
+                        chapterIndex = ch.chapterIndex,
+                        epubHref = ch.epubHref,
+                        epubCacheDir = cacheDir,
+                        expectedVersion = currentVersion,
+                        allowCacheWrite = allowCacheWrite,
+                        onBytesWritten = { added -> cacheManager.recordBookCacheDelta(bookId, added, clock()) },
+                    )
+                    if (allowCacheWrite) {
+                        runCatching { enforceCacheQuota(protectBookId = bookId) }
+                    }
+                    text
+                } else {
+                    ensureBookParsedForReader(bookId)
+                    if (Files.isRegularFile(cacheFile)) Files.readString(cacheFile, StandardCharsets.UTF_8) else ""
+                }
+            } else {
+                LocalLibraryParser.readTxtChapter(
+                    file = activeFilePath,
+                    startOffset = ch.startOffset,
+                    endOffset = ch.endOffset,
+                    encoding = ch.encoding ?: book.encoding.ifBlank { "UTF-8" },
+                )
+            }
+
+            val rules = database.getEnabledReplaceRulesForScope(book.title, "local://")
+            return if (rules.isNotEmpty()) {
+                val jsSandbox = JsSandbox(runner)
+                val cleaned = ContentProcessor.processContent(rawText, rules, jsSandbox = jsSandbox, bookName = book.title, chapterTitle = ch.title)
+                val cleanedTitle = ContentProcessor.processTitle(ch.title, rules, jsSandbox = jsSandbox, bookName = book.title)
+                ChapterContent(title = cleanedTitle, content = cleaned)
+            } else {
+                ChapterContent(title = ch.title, content = rawText)
+            }
+        } finally {
+            cacheManager.releaseReading(bookId)
+            activeReaderCount.decrementAndGet()
         }
     }
 
-    /** 读取 EPUB 提取的正文图片资产（防路径穿越 + 更新 LRU 访问时间）。 */
+    /** 读取 EPUB 提取的正文图片资产（防路径穿越 + 活跃阅读保护 + 更新 LRU 访问时间）。 */
     fun resolveEpubAsset(bookId: String, assetName: String): Path? {
-        if (bookId.contains('/') || bookId.contains("..") || assetName.contains('/') || assetName.contains("..")) return null
-        val bookCacheDir = epubCacheRoot.resolve(bookId)
+        if (!cacheManager.isValidBookId(bookId) || assetName.contains('/') || assetName.contains('\\') || assetName.contains("..")) return null
+        val bookCacheDir = runCatching { cacheManager.resolveValidatedBookCacheDir(bookId) }.getOrNull() ?: return null
         val target = bookCacheDir.resolve("assets").resolve(assetName).normalize()
-        if (!target.startsWith(epubCacheRoot)) return null
-        if (!Files.isRegularFile(target)) return null
-        LocalLibraryParser.touchEpubCacheAccess(bookCacheDir, clock())
+        if (!target.startsWith(bookCacheDir) || Files.isSymbolicLink(target) || !Files.isRegularFile(target)) return null
+        cacheManager.touchBookAccess(bookId, clock())
         return target
     }
 
-    // ==================== 批量操作 ====================
+    /** P2-15：小说只读完整性检测（识别缺失章节、重复章节、空章节与疑似乱码，绝不修改原文件）。 */
+    fun checkBookIntegrity(bookId: String): LocalLibraryIntegrityReport? {
+        val book = store.getBook(bookId) ?: return null
+        val chapters = store.listChapters(bookId)
+        val primaryFile = resolvePrimaryFileOrPromote(bookId)?.second
+        val epubDir = if (book.format.equals("epub", ignoreCase = true)) {
+            runCatching { cacheManager.resolveValidatedBookCacheDir(bookId) }.getOrNull()
+        } else null
+        return LocalLibraryIntegrityChecker.inspectBook(
+            book = book,
+            chapters = chapters,
+            sourceFile = primaryFile,
+            epubCacheDir = epubDir,
+            now = clock(),
+        )
+    }
+
+    // ==================== 批量操作（含 P2-14 批量重新识别编码与重析） ====================
 
     fun executeBatch(req: LocalLibraryBatchRequest): LocalLibraryBatchResult {
         var affected = 0
+        var skipped = 0
         val settings = getSettings()
         for (bookId in req.bookIds.distinct()) {
             when (req.action) {
@@ -1516,108 +1990,98 @@ class LocalLibraryService(
                 "reparse" -> {
                     val b = store.getBook(bookId)
                     if (b != null) {
-                        deleteDirectoryQuietly(epubCacheRoot.resolve(bookId))
+                        if (!req.encoding.isNullOrBlank()) {
+                            store.setBookEncodingOverride(bookId, req.encoding)
+                        }
+                        runCatching { cacheManager.deleteBookCache(bookId, skipIfActive = true) }
                         store.updateBookParseStatus(bookId, "pending", null)
                         store.enqueueTask("reparse_book", bookId, b.title, priority = 70, maxRetries = settings.maxRetries)
                         parseSignal.trySend(Unit)
                         affected++
                     }
                 }
+                "redetect_encoding" -> {
+                    // P2-14：批量清空手动/旧编码（或应用指定编码）并重新解析
+                    val b = store.getBook(bookId)
+                    if (b != null) {
+                        store.setBookEncodingOverride(bookId, req.encoding?.takeIf { it.isNotBlank() })
+                        runCatching { cacheManager.deleteBookCache(bookId, skipIfActive = true) }
+                        store.updateBookParseStatus(bookId, "pending", null)
+                        store.enqueueTask("reparse_book", bookId, b.title, priority = 75, maxRetries = settings.maxRetries)
+                        parseSignal.trySend(Unit)
+                        affected++
+                    }
+                }
                 "clear_cache" -> {
-                    val freed = deleteDirectoryQuietly(epubCacheRoot.resolve(bookId))
-                    if (freed >= 0) affected++
+                    if (!cacheManager.isValidBookId(bookId) || store.getBook(bookId) == null) {
+                        skipped++
+                    } else {
+                        val freed = runCatching { cacheManager.deleteBookCache(bookId, skipIfActive = true) }.getOrNull()
+                        if (freed != null) affected++ else skipped++
+                    }
                 }
             }
         }
         if (req.action == "clear_cache" && started) {
             scope.launch { runCatching { refreshStorageMetrics(force = true) } }
         }
-        return LocalLibraryBatchResult(affected = affected, message = "已处理 $affected 本书籍")
+        val extra = if (skipped > 0) "（跳过 $skipped 本无效或活跃书籍）" else ""
+        return LocalLibraryBatchResult(affected = affected, message = "已处理 $affected 本书籍$extra")
     }
 
-    // ==================== P1-7 自动 LRU 缓存配额控制 & P1-8 后台定时统计缓存 ====================
+    // ==================== P1-5 定时缓存校准/LRU & P1-8 磁盘空间保护 & 定时统计 ====================
 
     private suspend fun maintenanceLoop() {
+        runCatching { cacheManager.pruneStaleStagingDirs() }
+        runCatching { cacheManager.calibrateCacheIndex() }
         runCatching { refreshStorageMetrics(force = true) }
         var tick = 0
         while (scope.isActive) {
             delay(60_000L)
             tick++
+            runCatching { checkDiskSpaceTransition() }
             runCatching { refreshStorageMetrics(force = true) }
             if (tick % 5 == 0) {
+                runCatching { cacheManager.pruneStaleStagingDirs() }
+                runCatching { cacheManager.calibrateCacheIndex() }
                 runCatching { enforceCacheQuota() }
             }
         }
     }
 
-    /**
-     * P1-7 修复：真正执行 `cacheQuotaGb` 容量限制与 LRU 淘汰。
-     * 按每本 EPUB 缓存目录的最近访问时间升序淘汰最久未读缓存，绝不删除原始文件/进度/书签/收藏/元数据。
-     */
-    fun enforceCacheQuota(protectBookId: String? = null): LocalLibraryCacheCleanupResult {
-        if (!Files.isDirectory(epubCacheRoot)) {
-            return LocalLibraryCacheCleanupResult(0L, 0, "缓存目录为空")
-        }
+    private fun checkDiskSpaceTransition(): Boolean {
         val settings = getSettings()
-        val quotaBytes = cacheQuotaBytesOverride ?: (settings.cacheQuotaGb * 1024.0 * 1024.0 * 1024.0).toLong()
-        if (quotaBytes <= 0L) {
-            return LocalLibraryCacheCleanupResult(0L, 0, "缓存配额未开启")
+        val low = cacheManager.isLowDiskSpace(settings.minFreeDiskGb)
+        val prev = lowDiskSpacePaused.getAndSet(low)
+        if (low && !prev) {
+            val (_, usable) = cacheManager.getDataDiskSpace()
+            store.appendLog(
+                null,
+                "warn",
+                "数据卷剩余空间不足（当前 ${usable / 1024 / 1024}MB < 阈值 ${settings.minFreeDiskGb}GB），已自动暂停新增后台解析与缓存写入（正常阅读不受影响）",
+            )
+            emitProgress(getCurrentProgress())
+        } else if (!low && prev) {
+            store.appendLog(null, "info", "数据卷剩余空间已恢复至安全阈值以上，自动恢复后台解析任务")
+            parseSignal.trySend(Unit)
+            emitProgress(getCurrentProgress())
         }
-
-        data class CacheDirEntry(val bookId: String, val path: Path, val bytes: Long, val lastAccessAt: Long)
-
-        val entries = mutableListOf<CacheDirEntry>()
-        var totalBytes = 0L
-        runCatching {
-            Files.list(epubCacheRoot).use { stream ->
-                stream.forEach { child ->
-                    if (Files.isDirectory(child)) {
-                        val size = computeDirSizeRaw(child)
-                        totalBytes += size
-                        val bookId = child.fileName.toString()
-                        val lruTs = readCacheLastAccess(child)
-                        entries.add(CacheDirEntry(bookId, child, size, lruTs))
-                    }
-                }
-            }
-        }
-
-        if (totalBytes <= quotaBytes) {
-            return LocalLibraryCacheCleanupResult(0L, 0, "缓存占用未超出配额")
-        }
-
-        val targetBytes = (quotaBytes * 0.85).toLong()
-        entries.sortBy { it.lastAccessAt }
-
-        var freed = 0L
-        var evicted = 0
-        for (entry in entries) {
-            if (totalBytes <= targetBytes) break
-            if (entry.bookId == protectBookId) continue
-            freed += deleteDirectoryQuietly(entry.path)
-            totalBytes = (totalBytes - entry.bytes).coerceAtLeast(0L)
-            evicted++
-        }
-
-        if (evicted > 0) {
-            store.appendLog(null, "info", "触发缓存容量上限自动 LRU 清理：淘汰 $evicted 本最久未访问 EPUB 缓存，释放 ${freed / 1024}KB")
-            cachedStorage.set(null)
-        }
-        return LocalLibraryCacheCleanupResult(
-            freedBytes = freed,
-            affectedBooks = evicted,
-            message = "已自动 LRU 清理 $evicted 本书的可重建缓存",
-        )
+        return low
     }
 
-    private fun readCacheLastAccess(bookCacheDir: Path): Long {
-        val marker = bookCacheDir.resolve(LocalLibraryParser.EPUB_LAST_ACCESS_FILE)
-        if (Files.isRegularFile(marker)) {
-            val parsed = runCatching { Files.readString(marker, StandardCharsets.UTF_8).trim().toLongOrNull() }.getOrNull()
-            if (parsed != null && parsed > 0L) return parsed
-            return runCatching { Files.getLastModifiedTime(marker).toMillis() }.getOrDefault(0L)
+    fun isLowDiskSpace(): Boolean = checkDiskSpaceTransition()
+
+    /**
+     * P1-5：基于增量容量统计的单实例 LRU 缓存配额控制（绝不每解析一本就遍历全部目录，绝不清理正在解析/阅读中的书籍）。
+     */
+    fun enforceCacheQuota(protectBookId: String? = null): LocalLibraryCacheCleanupResult {
+        val settings = getSettings()
+        val res = cacheManager.enforceCacheQuotaIfNeeded(settings.cacheQuotaGb, protectBookId)
+        if (res.affectedBooks > 0) {
+            store.appendLog(null, "info", "触发缓存容量上限自动 LRU 清理：淘汰 ${res.affectedBooks} 本最久未访问 EPUB 缓存，释放 ${res.freedBytes / 1024}KB")
+            cachedStorage.set(null)
         }
-        return runCatching { Files.getLastModifiedTime(bookCacheDir).toMillis() }.getOrDefault(0L)
+        return res
     }
 
     /** 刷新磁盘占用与空间统计并写入内存缓存（防并发重入）。 */
@@ -1638,10 +2102,10 @@ class LocalLibraryService(
         val booksRoot = resolveAuthorizedScanRoot(settings.scanRootDir)
         val booksAccessible = isRootAccessible(booksRoot)
         val dbBytes = computeDatabaseSize()
-        val epubCacheBytes = computeDirSizeRaw(epubCacheRoot)
+        val epubCacheBytes = cacheManager.getTotalEpubCacheBytes()
         val coverCacheBytes = computeDirSizeRaw(dataDirectory.resolve(ServerConfig.COVER_DIR_NAME))
         val (booksTotal, booksUsable) = diskSpace(booksRoot)
-        val (dataTotal, dataUsable) = diskSpace(dataDirectory)
+        val (dataTotal, dataUsable) = cacheManager.getDataDiskSpace()
         return CachedStorageMetrics(
             databaseBytes = dbBytes,
             epubCacheBytes = epubCacheBytes,
@@ -1661,6 +2125,8 @@ class LocalLibraryService(
      */
     fun getStats(): LocalLibraryStatsResponse {
         val dbStats = store.queryDbStats()
+        val settings = getSettings()
+        val lowDisk = checkDiskSpaceTransition()
         val now = clock()
         var storage = cachedStorage.get()
         if (storage == null) {
@@ -1700,45 +2166,90 @@ class LocalLibraryService(
             booksDiskUsableBytes = storage.booksDiskUsableBytes,
             dataDiskTotalBytes = storage.dataDiskTotalBytes,
             dataDiskUsableBytes = storage.dataDiskUsableBytes,
+            minFreeDiskGb = settings.minFreeDiskGb,
+            lowDiskSpacePaused = lowDisk,
+            pendingUploadFiles = pendingStableFiles.size,
             progress = getCurrentProgress(),
         )
     }
 
-    /** 清理可重建缓存（绝不影响原始文件、阅读进度、书签、收藏与手动编辑的书籍信息）。 */
+    /**
+     * P0-2：统一安全缓存清理入口。
+     * 严格校验 bookId、数据库关联、活跃阅读/解析锁与缓存目录边界，返回真实错误反馈，绝不误删缓存根目录、数据库或原文件。
+     */
     fun cleanupCache(req: LocalLibraryCacheCleanupRequest): LocalLibraryCacheCleanupResult {
         var freed = 0L
         var affected = 0
         when (req.mode) {
             "book" -> {
-                val id = req.bookId?.takeIf { it.isNotBlank() && !it.contains("..") && !it.contains('/') }
-                    ?: return LocalLibraryCacheCleanupResult(0L, 0, "缺少书籍 ID")
-                freed = deleteDirectoryQuietly(epubCacheRoot.resolve(id))
+                val id = req.bookId?.trim()
+                if (!cacheManager.isValidBookId(id)) {
+                    return LocalLibraryCacheCleanupResult(
+                        ok = false,
+                        freedBytes = 0L,
+                        affectedBooks = 0,
+                        message = "非法的书籍 ID，拒绝清理缓存",
+                    )
+                }
+                if (store.getBook(id!!) == null) {
+                    return LocalLibraryCacheCleanupResult(
+                        ok = false,
+                        freedBytes = 0L,
+                        affectedBooks = 0,
+                        message = "书籍不存在或无有效数据库关联，拒绝清理缓存：$id",
+                    )
+                }
+                val deleted = try {
+                    cacheManager.deleteBookCache(id, skipIfActive = true)
+                } catch (e: Throwable) {
+                    return LocalLibraryCacheCleanupResult(
+                        ok = false,
+                        freedBytes = 0L,
+                        affectedBooks = 0,
+                        message = "缓存边界校验失败：${e.message}",
+                    )
+                }
+                if (deleted == null) {
+                    return LocalLibraryCacheCleanupResult(
+                        ok = false,
+                        freedBytes = 0L,
+                        affectedBooks = 0,
+                        message = "书籍正在解析或阅读中，为防止并发损坏已跳过清理",
+                    )
+                }
+                freed = deleted
                 affected = 1
             }
             "unused" -> {
                 val ids = store.listUnusedEpubBookIds(req.unusedDays)
                 for (id in ids) {
-                    val dir = epubCacheRoot.resolve(id)
-                    if (Files.exists(dir)) {
-                        freed += deleteDirectoryQuietly(dir)
+                    if (!cacheManager.isValidBookId(id)) continue
+                    val deleted = runCatching { cacheManager.deleteBookCache(id, skipIfActive = true) }.getOrNull()
+                    if (deleted != null && deleted > 0L) {
+                        freed += deleted
                         affected++
                     }
                 }
             }
             "all" -> {
-                if (Files.exists(epubCacheRoot)) {
-                    Files.list(epubCacheRoot).use { stream ->
-                        stream.forEach { child ->
-                            freed += deleteDirectoryQuietly(child)
-                            affected++
-                        }
-                    }
-                }
+                val (clearedBytes, clearedCount) = cacheManager.clearAllInactiveBookCaches()
+                freed = clearedBytes
+                affected = clearedCount
+            }
+            else -> {
+                return LocalLibraryCacheCleanupResult(
+                    ok = false,
+                    freedBytes = 0L,
+                    affectedBooks = 0,
+                    message = "不支持的缓存清理模式：${req.mode}",
+                )
             }
         }
         cachedStorage.set(null)
+        checkDiskSpaceTransition()
         store.appendLog(null, "info", "清理缓存完成（模式=${req.mode}，释放 ${freed / 1024}KB，涉及 $affected 本）")
         return LocalLibraryCacheCleanupResult(
+            ok = true,
             freedBytes = freed,
             affectedBooks = affected,
             message = "已清理 $affected 本书的可重建缓存",
@@ -1750,7 +2261,7 @@ class LocalLibraryService(
         val settings = getSettings()
         val books = store.listAllActiveBookIds()
         for ((id, title) in books) {
-            deleteDirectoryQuietly(epubCacheRoot.resolve(id))
+            runCatching { cacheManager.deleteBookCache(id, skipIfActive = true) }
             store.updateBookParseStatus(id, "pending", null)
             store.enqueueTask("reparse_book", id, title, priority = 55, maxRetries = settings.maxRetries)
         }
@@ -1786,25 +2297,6 @@ class LocalLibraryService(
             })
         }
         return sum
-    }
-
-    private fun deleteDirectoryQuietly(dir: Path): Long {
-        if (!Files.exists(dir)) return 0L
-        var freed = 0L
-        runCatching {
-            Files.walkFileTree(dir, object : SimpleFileVisitor<Path>() {
-                override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
-                    freed += attrs.size()
-                    Files.deleteIfExists(file)
-                    return FileVisitResult.CONTINUE
-                }
-                override fun postVisitDirectory(d: Path, exc: java.io.IOException?): FileVisitResult {
-                    Files.deleteIfExists(d)
-                    return FileVisitResult.CONTINUE
-                }
-            })
-        }
-        return freed
     }
 
     private fun diskSpace(path: Path): Pair<Long, Long> {

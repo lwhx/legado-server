@@ -279,9 +279,12 @@ object LocalLibraryParser {
         forcedEncoding: String? = null,
         customTocRegex: String? = null,
         maxChapterBytes: Long = MAX_INDEXED_CHAPTER_BYTES,
+        cancelCheck: () -> Unit = {},
     ): IndexResult {
+        cancelCheck()
         val fileSize = Files.size(file)
         val detected = detectEncoding(file, forcedEncoding)
+        cancelCheck()
         val chapterRegex = customTocRegex?.takeIf { it.isNotBlank() }?.let {
             runCatching { Regex(it, RegexOption.IGNORE_CASE) }.getOrNull()
         } ?: DEFAULT_CHAPTER_REGEX
@@ -385,7 +388,9 @@ object LocalLibraryParser {
 
             if (isUtf16Le || isUtf16Be) {
                 val pair = ByteArray(2)
+                var utf16Counter = 0
                 while (true) {
+                    if ((utf16Counter++ and 0x7FFF) == 0) cancelCheck()
                     val b0 = input.read()
                     if (b0 == -1) break
                     val b1 = input.read()
@@ -415,6 +420,7 @@ object LocalLibraryParser {
             } else {
                 val chunk = ByteArray(65536)
                 while (true) {
+                    cancelCheck()
                     val n = input.read(chunk)
                     if (n <= 0) break
                     var i = 0
@@ -439,6 +445,7 @@ object LocalLibraryParser {
                 }
             }
         }
+        cancelCheck()
 
         // 收尾最后一章
         val finalTitle = currentTitle
@@ -653,27 +660,11 @@ object LocalLibraryParser {
         }
     }
 
-    private fun clearDirectoryContents(dir: Path) {
-        if (!Files.exists(dir)) return
-        runCatching {
-            Files.walkFileTree(dir, object : SimpleFileVisitor<Path>() {
-                override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
-                    Files.deleteIfExists(file)
-                    return FileVisitResult.CONTINUE
-                }
-                override fun postVisitDirectory(d: Path, exc: java.io.IOException?): FileVisitResult {
-                    if (d != dir) Files.deleteIfExists(d)
-                    return FileVisitResult.CONTINUE
-                }
-            })
-        }
-    }
-
     /**
      * 安全解析 EPUB（防 Zip 炸弹：总容量上限 256MB、条目数上限 5000、单条上限 32MB）。
-     * - 写入前先清空旧缓存目录，防止文件更新后残留旧章节或旧图片。
-     * - 章节缓存落盘至 `epubCacheDir/chapters/<index>.txt`（并记录 `.version` 与 `.last_access`）。
-     * - 正文图片提取至 `epubCacheDir/assets/<name>`，并在正文中保留 `<img src="...">`。
+     * - 调用方传入独立临时构建目录 [epubCacheDir]（由 [LocalLibraryCacheManager] 创建并负责原子切换），
+     *   本方法不自行删除已有缓存目录，彻底消除并发写读污染与误删风险。
+     * - 支持协作式取消检查 [cancelCheck]。
      */
     fun indexEpubFile(
         bookId: String,
@@ -681,13 +672,16 @@ object LocalLibraryParser {
         epubCacheDir: Path,
         extractCover: Boolean = true,
         contentVersion: Int = 1,
+        cancelCheck: () -> Unit = {},
     ): IndexResult {
+        cancelCheck()
         ZipFile(file.toFile(), StandardCharsets.UTF_8).use { zip ->
             val entryMap = LinkedHashMap<String, java.util.zip.ZipEntry>()
             var entryCount = 0
             var totalDeclaredSize = 0L
             val entriesEnum = zip.entries()
             while (entriesEnum.hasMoreElements()) {
+                cancelCheck()
                 val entry = entriesEnum.nextElement()
                 entryCount++
                 if (entryCount > MAX_EPUB_ENTRIES) {
@@ -712,6 +706,7 @@ object LocalLibraryParser {
 
             var totalReadBytes = 0L
             fun readEntryBytes(path: String): ByteArray? {
+                cancelCheck()
                 val norm = normalizeZipPath(path)
                 val entry = entryMap[norm]
                     ?: entryMap.entries.firstOrNull { it.key.equals(norm, ignoreCase = true) }?.value
@@ -826,9 +821,7 @@ object LocalLibraryParser {
                 }
             }
 
-            // 清理旧版本缓存后再写入新章节与图片，防止更新后的 EPUB 残留旧文件
             Files.createDirectories(epubCacheDir)
-            clearDirectoryContents(epubCacheDir)
             val chaptersDir = epubCacheDir.resolve("chapters")
             val assetsDir = epubCacheDir.resolve("assets")
             Files.createDirectories(chaptersDir)
@@ -839,6 +832,7 @@ object LocalLibraryParser {
 
             val seenPaths = mutableSetOf<String>()
             for ((rawLabel, zipPath) in tocEntries) {
+                cancelCheck()
                 if (!seenPaths.add(zipPath)) continue
                 val htmlBytes = readEntryBytes(zipPath) ?: continue
                 val chapterBase = if (zipPath.contains('/')) zipPath.substringBeforeLast('/') + "/" else ""
@@ -850,6 +844,7 @@ object LocalLibraryParser {
                     assetsDir = assetsDir,
                     extractedAssets = extractedAssets,
                     readZipEntry = ::readEntryBytes,
+                    allowAssetWrite = true,
                 )
                 if (content.isBlank()) continue
 
@@ -870,6 +865,7 @@ object LocalLibraryParser {
                 )
             }
 
+            cancelCheck()
             if (indexedChapters.isEmpty()) {
                 val emptyText = "本书正文内容解析为空或为纯图片。"
                 Files.writeString(chaptersDir.resolve("0.txt"), emptyText, StandardCharsets.UTF_8)
@@ -892,7 +888,10 @@ object LocalLibraryParser {
         }
     }
 
-    /** 按需从原始 EPUB 文件重建单章内容（当章节缓存被清理或版本过期时调用）。 */
+    /**
+     * 按需从原始 EPUB 文件读取单章内容：
+     * - 若 [allowCacheWrite] 为 false（如磁盘剩余空间不足），直接在内存解出正文返回，不写新缓存，保障正常阅读！
+     */
     fun readEpubChapterOnDemand(
         bookId: String,
         file: Path,
@@ -900,19 +899,18 @@ object LocalLibraryParser {
         epubHref: String,
         epubCacheDir: Path,
         expectedVersion: Int = 1,
+        allowCacheWrite: Boolean = true,
+        onBytesWritten: (Long) -> Unit = {},
     ): String {
-        if (!isEpubCacheValid(epubCacheDir, expectedVersion)) {
-            Files.createDirectories(epubCacheDir)
-            clearDirectoryContents(epubCacheDir)
-            Files.writeString(epubCacheDir.resolve(EPUB_VERSION_FILE), expectedVersion.toString(), StandardCharsets.UTF_8)
-        }
+        val cacheValid = isEpubCacheValid(epubCacheDir, expectedVersion)
         val cacheFile = epubCacheDir.resolve("chapters").resolve("$chapterIndex.txt")
-        if (Files.isRegularFile(cacheFile)) {
+        if (cacheValid && Files.isRegularFile(cacheFile)) {
             touchEpubCacheAccess(epubCacheDir)
             return Files.readString(cacheFile, StandardCharsets.UTF_8)
         }
         val assetsDir = epubCacheDir.resolve("assets")
         val extractedAssets = mutableMapOf<String, String>()
+        var writtenBytes = 0L
         ZipFile(file.toFile(), StandardCharsets.UTF_8).use { zip ->
             val entryMap = LinkedHashMap<String, java.util.zip.ZipEntry>()
             val entriesEnum = zip.entries()
@@ -938,11 +936,18 @@ object LocalLibraryParser {
                 assetsDir = assetsDir,
                 extractedAssets = extractedAssets,
                 readZipEntry = ::readEntry,
+                allowAssetWrite = allowCacheWrite,
+                onAssetWritten = { bytes -> writtenBytes += bytes },
             )
-            Files.createDirectories(cacheFile.parent)
-            Files.writeString(cacheFile, content, StandardCharsets.UTF_8)
-            Files.writeString(epubCacheDir.resolve(EPUB_VERSION_FILE), expectedVersion.toString(), StandardCharsets.UTF_8)
-            touchEpubCacheAccess(epubCacheDir)
+            if (allowCacheWrite) {
+                Files.createDirectories(cacheFile.parent)
+                val contentBytes = content.toByteArray(StandardCharsets.UTF_8)
+                Files.write(cacheFile, contentBytes)
+                writtenBytes += contentBytes.size.toLong()
+                Files.writeString(epubCacheDir.resolve(EPUB_VERSION_FILE), expectedVersion.toString(), StandardCharsets.UTF_8)
+                touchEpubCacheAccess(epubCacheDir)
+                if (writtenBytes > 0L) onBytesWritten(writtenBytes)
+            }
             return content
         }
     }
@@ -955,6 +960,8 @@ object LocalLibraryParser {
         assetsDir: Path,
         extractedAssets: MutableMap<String, String>,
         readZipEntry: (String) -> ByteArray?,
+        allowAssetWrite: Boolean = true,
+        onAssetWritten: (Long) -> Unit = {},
     ): Pair<String, String> {
         val doc: Document = Jsoup.parse(String(htmlBytes, StandardCharsets.UTF_8))
         val title = fallbackTitle.ifBlank {
@@ -965,33 +972,36 @@ object LocalLibraryParser {
         // 将正文图片提取至独立缓存目录，并用占位符保活过 Jsoup.text()
         val imgPlaceholders = mutableMapOf<String, String>()
         val imgElements = doc.select("img[src], image[xlink:href], image[href]")
-        for (el in imgElements) {
-            val rawSrc = el.attr("src").ifBlank { el.attr("xlink:href") }.ifBlank { el.attr("href") }.trim()
-            if (rawSrc.isBlank() || rawSrc.startsWith("http://", true) || rawSrc.startsWith("https://", true) || rawSrc.startsWith("data:", true)) {
-                continue
-            }
-            val decoded = runCatching { URLDecoder.decode(rawSrc.substringBefore('#').substringBefore('?'), "UTF-8") }
-                .getOrDefault(rawSrc)
-            val fullZipPath = normalizeZipPath(chapterBaseDir + decoded)
-            val assetName = extractedAssets.getOrPut(fullZipPath) {
-                val imgBytes = readEntryBytesSafe(readZipEntry, fullZipPath) ?: return@getOrPut ""
-                if (imgBytes.isEmpty()) return@getOrPut ""
-                val ext = fullZipPath.substringAfterLast('.', "jpg").lowercase()
-                    .takeIf { it in setOf("jpg", "jpeg", "png", "gif", "webp", "svg") } ?: "jpg"
-                val hash = MessageDigest.getInstance("SHA-256").digest(fullZipPath.toByteArray(StandardCharsets.UTF_8))
-                    .take(8).joinToString("") { "%02x".format(it) }
-                val fileName = "$hash.$ext"
-                Files.createDirectories(assetsDir)
-                val target = assetsDir.resolve(fileName)
-                if (!Files.exists(target)) {
-                    Files.write(target, imgBytes)
+        if (allowAssetWrite) {
+            for (el in imgElements) {
+                val rawSrc = el.attr("src").ifBlank { el.attr("xlink:href") }.ifBlank { el.attr("href") }.trim()
+                if (rawSrc.isBlank() || rawSrc.startsWith("http://", true) || rawSrc.startsWith("https://", true) || rawSrc.startsWith("data:", true)) {
+                    continue
                 }
-                fileName
-            }
-            if (assetName.isNotEmpty()) {
-                val token = "[[LEGADO_EPUB_IMG_${imgPlaceholders.size}]]"
-                imgPlaceholders[token] = "<img src=\"/api/local-library/epub-asset/$bookId/$assetName\">"
-                el.after("\\n$token\\n")
+                val decoded = runCatching { URLDecoder.decode(rawSrc.substringBefore('#').substringBefore('?'), "UTF-8") }
+                    .getOrDefault(rawSrc)
+                val fullZipPath = normalizeZipPath(chapterBaseDir + decoded)
+                val assetName = extractedAssets.getOrPut(fullZipPath) {
+                    val imgBytes = readEntryBytesSafe(readZipEntry, fullZipPath) ?: return@getOrPut ""
+                    if (imgBytes.isEmpty()) return@getOrPut ""
+                    val ext = fullZipPath.substringAfterLast('.', "jpg").lowercase()
+                        .takeIf { it in setOf("jpg", "jpeg", "png", "gif", "webp", "svg") } ?: "jpg"
+                    val hash = MessageDigest.getInstance("SHA-256").digest(fullZipPath.toByteArray(StandardCharsets.UTF_8))
+                        .take(8).joinToString("") { "%02x".format(it) }
+                    val fileName = "$hash.$ext"
+                    Files.createDirectories(assetsDir)
+                    val target = assetsDir.resolve(fileName)
+                    if (!Files.exists(target)) {
+                        Files.write(target, imgBytes)
+                        onAssetWritten(imgBytes.size.toLong())
+                    }
+                    fileName
+                }
+                if (assetName.isNotEmpty()) {
+                    val token = "[[LEGADO_EPUB_IMG_${imgPlaceholders.size}]]"
+                    imgPlaceholders[token] = "<img src=\"/api/local-library/epub-asset/$bookId/$assetName\">"
+                    el.after("\\n$token\\n")
+                }
             }
         }
 

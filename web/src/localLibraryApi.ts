@@ -19,6 +19,7 @@ export type LocalLibrarySettings = {
   keepOriginalFiles: boolean
   maxRetries: number
   cacheQuotaGb: number
+  minFreeDiskGb: number
   defaultPageSize: number
   customTocRegex: string
 }
@@ -39,6 +40,7 @@ export type LocalLibraryBookItem = {
   chapterCount: number
   wordCount: number
   encoding: string
+  manualEncoding?: boolean
   parseStatus: string
   parseError?: string | null
   retryCount: number
@@ -55,6 +57,7 @@ export type LocalLibraryBookItem = {
   customTocRegex?: string | null
   fileMtime: number
   contentHash?: string | null
+  contentVersion?: number
   relativePath: string
   addedAt: number
   updatedAt: number
@@ -86,6 +89,7 @@ export type LocalLibraryBookListResponse = {
   page: number
   pageSize: number
   totalPages: number
+  randomSeed?: number | null
 }
 
 export type LocalLibraryCategoryNode = {
@@ -126,6 +130,9 @@ export type LocalLibraryScanProgress = {
   failedFiles: number
   pendingParseTasks: number
   runningParseTasks: number
+  pendingUploadFiles?: number
+  lowDiskSpacePaused?: boolean
+  effectiveConcurrency?: number
   currentFile?: string | null
   filesPerSecond: number
   elapsedMs: number
@@ -166,6 +173,9 @@ export type LocalLibraryStatsResponse = {
   booksDiskUsableBytes: number
   dataDiskTotalBytes: number
   dataDiskUsableBytes: number
+  minFreeDiskGb?: number
+  lowDiskSpacePaused?: boolean
+  pendingUploadFiles?: number
   progress: LocalLibraryScanProgress
 }
 
@@ -195,10 +205,34 @@ export type LocalLibrarySimpleResponse = {
   taskId?: string | null
 }
 
+export type LocalLibraryIntegrityIssue = {
+  type: 'missing_chapter' | 'duplicate_chapter' | 'empty_chapter' | 'garbled_text' | string
+  severity: string
+  chapterIndex?: number | null
+  chapterTitle?: string | null
+  detail: string
+}
+
+export type LocalLibraryIntegrityReport = {
+  bookId: string
+  title: string
+  encoding: string
+  totalChapters: number
+  checkedSampleChapters: number
+  healthy: boolean
+  missingChapterCount: number
+  duplicateChapterCount: number
+  emptyChapterCount: number
+  garbledChapterCount: number
+  issues: LocalLibraryIntegrityIssue[]
+  checkedAt: number
+}
+
 export type LocalLibraryBookQuery = {
   q?: string
   field?: 'all' | 'title' | 'author'
   category?: string
+  folder?: string
   format?: string
   parseStatus?: string
   readStatus?: string
@@ -206,6 +240,7 @@ export type LocalLibraryBookQuery = {
   inShelf?: boolean
   includeHidden?: boolean
   sort?: string
+  randomSeed?: number
   page?: number
   pageSize?: number
 }
@@ -241,6 +276,7 @@ export const localLibraryApi = {
     if (query.q) params.set('q', query.q)
     if (query.field && query.field !== 'all') params.set('field', query.field)
     if (query.category) params.set('category', query.category)
+    if (query.folder) params.set('folder', query.folder)
     if (query.format && query.format !== 'all') params.set('format', query.format)
     if (query.parseStatus && query.parseStatus !== 'all') params.set('parseStatus', query.parseStatus)
     if (query.readStatus && query.readStatus !== 'all') params.set('readStatus', query.readStatus)
@@ -248,6 +284,9 @@ export const localLibraryApi = {
     if (query.inShelf !== undefined) params.set('inShelf', String(query.inShelf))
     if (query.includeHidden) params.set('includeHidden', 'true')
     if (query.sort) params.set('sort', query.sort)
+    if (query.randomSeed !== undefined && Number.isFinite(query.randomSeed)) {
+      params.set('randomSeed', String(Math.trunc(query.randomSeed)))
+    }
     if (query.page) params.set('page', String(query.page))
     if (query.pageSize) params.set('pageSize', String(query.pageSize))
     const qs = params.toString()
@@ -256,6 +295,10 @@ export const localLibraryApi = {
 
   getBookDetail(id: string): Promise<LocalLibraryBookDetail> {
     return req<LocalLibraryBookDetail>(`/api/local-library/books/${encodeURIComponent(id)}`)
+  },
+
+  checkIntegrity(id: string): Promise<LocalLibraryIntegrityReport> {
+    return req<LocalLibraryIntegrityReport>(`/api/local-library/books/${encodeURIComponent(id)}/integrity`)
   },
 
   editBook(
@@ -285,7 +328,10 @@ export const localLibraryApi = {
     })
   },
 
-  reparseBook(id: string, body: { encoding?: string; customTocRegex?: string; priority?: number } = {}): Promise<LocalLibrarySimpleResponse> {
+  reparseBook(
+    id: string,
+    body: { encoding?: string; redetectEncoding?: boolean; customTocRegex?: string; priority?: number } = {},
+  ): Promise<LocalLibrarySimpleResponse> {
     return req<LocalLibrarySimpleResponse>(`/api/local-library/books/${encodeURIComponent(id)}/reparse`, {
       method: 'POST',
       body: JSON.stringify(body),
@@ -314,15 +360,19 @@ export const localLibraryApi = {
     })
   },
 
-  batchAction(bookIds: string[], action: string): Promise<{ affected: number; message: string }> {
+  batchAction(bookIds: string[], action: string, encoding?: string): Promise<{ affected: number; message: string }> {
     return req<{ affected: number; message: string }>('/api/local-library/books/batch', {
       method: 'POST',
-      body: JSON.stringify({ bookIds, action }),
+      body: JSON.stringify({ bookIds, action, encoding: encoding || undefined }),
     })
   },
 
   listCategories(): Promise<LocalLibraryCategoryNode[]> {
     return req<LocalLibraryCategoryNode[]>('/api/local-library/categories')
+  },
+
+  listFolders(): Promise<LocalLibraryCategoryNode[]> {
+    return req<LocalLibraryCategoryNode[]>('/api/local-library/folders')
   },
 
   listSubdirs(): Promise<LocalLibrarySubdirsResponse> {
@@ -367,6 +417,10 @@ export const localLibraryApi = {
     return req<LocalLibrarySimpleResponse>('/api/local-library/tasks/resume', { method: 'POST' })
   },
 
+  resumePendingTasks(): Promise<LocalLibrarySimpleResponse> {
+    return req<LocalLibrarySimpleResponse>('/api/local-library/tasks/resume-pending', { method: 'POST' })
+  },
+
   cancelTasks(): Promise<LocalLibrarySimpleResponse> {
     return req<LocalLibrarySimpleResponse>('/api/local-library/tasks/cancel', { method: 'POST' })
   },
@@ -390,7 +444,11 @@ export const localLibraryApi = {
     })
   },
 
-  cleanupCache(mode: 'all' | 'book' | 'unused', bookId?: string, unusedDays = 30): Promise<{ freedBytes: number; affectedBooks: number; message: string }> {
+  cleanupCache(
+    mode: 'all' | 'book' | 'unused',
+    bookId?: string,
+    unusedDays = 30,
+  ): Promise<{ ok: boolean; freedBytes: number; affectedBooks: number; message: string }> {
     return req('/api/local-library/cache/cleanup', {
       method: 'POST',
       body: JSON.stringify({ mode, bookId, unusedDays }),

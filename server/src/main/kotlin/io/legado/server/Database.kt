@@ -200,6 +200,7 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
         migrateBookContentCache(db)
         migrateMangaImageCache(db)
         migrateCacheFilePaths(db)
+        migrateLocalLibraryTables(db)
         healLocalBookCacheStatus(db)
         // 「目录搜索」的存量回填（新增能力，老库的 book_toc_cache 里已经有几千本的目录）：
         // 限量 50 本/次、幂等、失败静默 —— 启动路径绝不能因为一本书的坏 JSON 起不来。
@@ -4794,6 +4795,21 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
             db.createStatement().use { it.executeUpdate("alter table reading_progress add column position_ms integer") }
         }
     }
+    private fun migrateLocalLibraryTables(db: Connection) {
+        val bookCols = db.createStatement().use { st ->
+            st.executeQuery("pragma table_info(library_books)").use { rs -> buildSet { while (rs.next()) add(rs.getString("name")) } }
+        }
+        if (bookCols.isNotEmpty() && "manual_encoding" !in bookCols) {
+            db.createStatement().use { it.executeUpdate("alter table library_books add column manual_encoding integer not null default 0") }
+        }
+        val dupCols = db.createStatement().use { st ->
+            st.executeQuery("pragma table_info(library_duplicates)").use { rs -> buildSet { while (rs.next()) add(rs.getString("name")) } }
+        }
+        if (dupCols.isNotEmpty() && "is_ignored" !in dupCols) {
+            db.createStatement().use { it.executeUpdate("alter table library_duplicates add column is_ignored integer not null default 0") }
+        }
+    }
+
     private fun migrateBookshelf(db: Connection) {
         val columns = db.createStatement().use { statement -> statement.executeQuery("pragma table_info(book_shelf)").use { rs -> buildSet { while (rs.next()) add(rs.getString("name")) } } }
         if ("completed" !in columns) db.createStatement().use { it.executeUpdate("alter table book_shelf add column completed integer not null default 0") }
