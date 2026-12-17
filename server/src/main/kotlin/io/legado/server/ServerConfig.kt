@@ -10,6 +10,7 @@ data class ServerConfig(
     val coverCacheDirectory: Path,
     val webDavDirectory: Path,
     val localBooksDirectory: Path = coverCacheDirectory.resolveSibling("local_books"),
+    val booksRootDirectory: Path = Path.of("/books"),
     val initialAdminPassword: String?,
     val secureCookies: Boolean,
     /**
@@ -321,6 +322,7 @@ data class ServerConfig(
                 coverCacheDirectory = dataDir.resolve(COVER_DIR_NAME),
                 webDavDirectory = dataDir.resolve("webdav"),
                 localBooksDirectory = dataDir.resolve("local_books"),
+                booksRootDirectory = Path.of(pick("LEGADO_BOOKS_DIR", "books.dir") ?: "/books").toAbsolutePath(),
                 initialAdminPassword = pick("ADMIN_PASSWORD", "auth.password")?.takeIf { it.isNotBlank() },
                 secureCookies = pickBoolean("LEGADO_SECURE_COOKIES", "auth.secure_cookies", true),
                 comicCacheDirectory = dataDir.resolve(COMIC_DIR_NAME),

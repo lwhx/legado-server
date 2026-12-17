@@ -58,6 +58,7 @@
   "header": {
     "shelf": "Bookshelf",
     "library": "Library",
+    "localLibrary": "Local Library",
     "explore": "Explore",
     "sources": "Sources",
     "subscriptions": "Subscriptions",

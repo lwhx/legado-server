@@ -227,9 +227,18 @@ fun Application.legadoApplication(
             },
             log = { message -> log.info(message) },
         )
+        val localLibraryService = LocalLibraryService(
+            database = database,
+            coverCache = coverCache,
+            booksRootDirectory = config.booksRootDirectory,
+            dataDirectory = config.coverCacheDirectory.parent,
+            log = { message -> log.info(message) },
+        )
+        localLibraryService.start()
         autoCacheScheduler.start()
         // 启动顺序：所有后台服务都建好之后才注册停机钩子（照抄 backupExportScheduler 的接法）
         val stopServices = {
+            localLibraryService.stop()
             autoCacheScheduler.stop()
             subscriptions.stop(); bookCache.stop(); backupExportScheduler.stop()
             ttsSessions.close(); database.close()
@@ -254,7 +263,9 @@ fun Application.legadoApplication(
             // 开关关掉时传 null ⇒ 该路由回 503「未启用」，与"不动任何东西"的回滚语义一致。
             coverSelfHeal.takeIf { config.coverSelfHealEnabled },
             autoCacheScheduler,
+            localLibraryService,
         )
+        localLibraryRoutes(auth, localLibraryService, coverCache)
         webDavRoutes(auth, webDavStorage, database, coverCache, runner)
         staticWeb()
     }

@@ -26,6 +26,9 @@ import { BookmarksPage } from './BookmarksPage'
 import { escapeHijackedSimpleEntry } from './simpleEntry'
 import { WebDavSettingsPage } from './WebDavSettingsPage'
 import { ExplorePage } from './ExplorePage'
+import { LocalLibraryPage } from './LocalLibraryPage'
+import type { LocalLibraryBookItem } from './localLibraryApi'
+import './local-library.css'
 import { OfflineCacheModal } from './OfflineCacheModal'
 import { SourceHealthModal } from './SourceHealthModal'
 import { SourceGroupManagerModal } from './SourceGroupManagerModal'
@@ -71,10 +74,10 @@ function resolveShelfCover(item: { coverKey?: string; coverUrl?: string }): stri
 // 「本地导入书」的判定（`loc_book` / `local://`）统一走 `./localBook` 的 `isLocalBook`：
 // 与服务端 `BookKind.isLocalRef` 同源，角标、书籍管理弹窗、阅读器目录抽屉三处共用同一判据。
 
-type Page = 'sources' | 'subscriptions' | 'library' | 'shelf' | 'reader' | 'rules' | 'webdav' | 'explore' | 'bookmarks'
+type Page = 'sources' | 'subscriptions' | 'library' | 'local-library' | 'shelf' | 'reader' | 'rules' | 'webdav' | 'explore' | 'bookmarks'
 /** 从「书签」页跳进阅读器时要落到的位置（章序号 + 章内字符偏移；章名用于换源后重新定位）。 */
 type BookmarkJumpTarget = { chapterIndex: number; chapterPos: number; chapterName?: string | null }
-const pageFromHash = (): Page => location.hash === '#sources' ? 'sources' : location.hash === '#subscriptions' ? 'subscriptions' : location.hash === '#rules' ? 'rules' : location.hash === '#webdav' ? 'webdav' : location.hash === '#shelf' ? 'shelf' : location.hash === '#reader' ? 'reader' : location.hash === '#explore' ? 'explore' : location.hash === '#bookmarks' ? 'bookmarks' : 'library'
+const pageFromHash = (): Page => location.hash === '#sources' ? 'sources' : location.hash === '#subscriptions' ? 'subscriptions' : location.hash === '#rules' ? 'rules' : location.hash === '#webdav' ? 'webdav' : location.hash === '#shelf' ? 'shelf' : location.hash === '#reader' ? 'reader' : location.hash === '#explore' ? 'explore' : location.hash === '#bookmarks' ? 'bookmarks' : location.hash === '#local-library' ? 'local-library' : 'library'
 
 function SourceChoiceList({
   choices,
@@ -3868,6 +3871,36 @@ function App() {
     void api.sources().then(setSources).catch(() => undefined)
   }
 
+  const openLocalLibraryBook = async (book: LocalLibraryBookItem) => {
+    try {
+      const [details, chapters, progress] = await Promise.all([
+        api.details(book.sourceId, book.bookUrl),
+        api.chapters(book.sourceId, book.bookUrl),
+        api.progress(book.sourceId, book.bookUrl).catch(() => null),
+      ])
+      if (!chapters || chapters.length === 0) {
+        toast.error('该书籍暂无可读章节，请尝试重新解析')
+        return
+      }
+      const resumeIndex = progress
+        ? Math.min(Math.max(progress.chapterIndex, 0), chapters.length - 1)
+        : Math.min(Math.max(book.lastChapterIndex || 0, 0), chapters.length - 1)
+      openReader(
+        {
+          bookUrl: book.bookUrl,
+          details,
+          chapters,
+          progress: progress ?? undefined,
+          bookKind: 'local',
+        },
+        resumeIndex,
+        'local-library',
+      )
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '打开本地书籍失败')
+    }
+  }
+
   return (
     <div className={`app-shell theme-${settings.theme}`}>
       <ToastContainer />
@@ -3897,6 +3930,8 @@ function App() {
           <ShelfPage theme={settings.theme} onOpen={(item, jump) => void openShelfItem(item, jump)} />
         ) : page === 'bookmarks' ? (
           <BookmarksPage onOpenBookmark={target => void openBookmarkTarget(target)} />
+        ) : page === 'local-library' ? (
+          <LocalLibraryPage onReadBook={openLocalLibraryBook} />
         ) : (
           <LibraryPage sources={sources} onOpen={(book, index) => openReader(book, index, 'library')} />
         )}

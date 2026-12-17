@@ -300,6 +300,154 @@ internal object DatabaseSchema {
                 );
                 create index if not exists idx_illustration_chapter on illustration_cache(source_id, book_url, chapter_url, segment_index);
                 create index if not exists idx_illustration_book on illustration_cache(source_id, book_url);
+                -- ------------------------------------------------------------------
+                -- 独立本地书库（Local Library）：
+                --   library_books      = 本地书籍元数据（默认不写入 book_shelf）
+                --   library_files      = 原始文件索引（支持多路径关联精确重复文件）
+                --   library_chapters   = 章节位置索引（TXT 字节偏移 / EPUB 缓存路径）
+                --   library_categories = 目录树分类统计
+                --   library_tasks      = 持久化后台扫描与解析任务队列
+                --   library_scan_logs  = 扫描与解析日志
+                --   library_settings   = 书库网页后台配置
+                --   library_duplicates = 精确/疑似重复书籍关联
+                -- ------------------------------------------------------------------
+                create table if not exists library_books (
+                  id text primary key,
+                  book_url text not null unique,
+                  source_type text not null default 'scan',
+                  title text not null,
+                  author text not null default '',
+                  intro text,
+                  category text not null default '',
+                  version_tag text not null default '',
+                  format text not null default 'txt',
+                  cover_key text,
+                  cover_content_type text,
+                  file_size integer not null default 0,
+                  chapter_count integer not null default 0,
+                  word_count integer not null default 0,
+                  encoding text not null default '',
+                  parse_status text not null default 'pending',
+                  parse_error text,
+                  retry_count integer not null default 0,
+                  is_favorite integer not null default 0,
+                  read_status text not null default 'unread',
+                  last_read_at integer not null default 0,
+                  last_chapter_index integer not null default 0,
+                  last_chapter_name text not null default '',
+                  manual_edited integer not null default 0,
+                  hidden_duplicate integer not null default 0,
+                  primary_book_id text,
+                  custom_toc_regex text,
+                  file_mtime integer not null default 0,
+                  content_hash text,
+                  content_version integer not null default 1,
+                  added_at integer not null,
+                  updated_at integer not null
+                );
+                create index if not exists idx_library_books_title on library_books(lower(title));
+                create index if not exists idx_library_books_author on library_books(lower(author));
+                create index if not exists idx_library_books_category on library_books(category);
+                create index if not exists idx_library_books_format on library_books(format);
+                create index if not exists idx_library_books_parse_status on library_books(parse_status);
+                create index if not exists idx_library_books_read_status on library_books(read_status);
+                create index if not exists idx_library_books_favorite on library_books(is_favorite);
+                create index if not exists idx_library_books_added_at on library_books(added_at desc);
+                create index if not exists idx_library_books_last_read on library_books(last_read_at desc);
+                create index if not exists idx_library_books_file_mtime on library_books(file_mtime desc);
+                create index if not exists idx_library_books_file_size on library_books(file_size desc);
+                create index if not exists idx_library_books_word_count on library_books(word_count desc);
+                create index if not exists idx_library_books_hash on library_books(content_hash);
+                create index if not exists idx_library_books_hidden on library_books(hidden_duplicate);
+                create table if not exists library_files (
+                  id integer primary key autoincrement,
+                  book_id text not null,
+                  relative_path text not null unique,
+                  file_name text not null,
+                  folder_path text not null default '',
+                  format text not null default 'txt',
+                  file_size integer not null default 0,
+                  file_mtime integer not null default 0,
+                  sha256 text,
+                  status text not null default 'active',
+                  is_primary integer not null default 1,
+                  last_seen_at integer not null,
+                  created_at integer not null,
+                  updated_at integer not null
+                );
+                create index if not exists idx_library_files_book on library_files(book_id);
+                create index if not exists idx_library_files_sha256 on library_files(sha256);
+                create index if not exists idx_library_files_status on library_files(status);
+                create index if not exists idx_library_files_folder on library_files(folder_path);
+                create table if not exists library_chapters (
+                  book_id text not null,
+                  chapter_index integer not null,
+                  title text not null,
+                  start_offset integer not null default 0,
+                  end_offset integer not null default 0,
+                  word_count integer not null default 0,
+                  epub_href text,
+                  encoding text,
+                  file_version integer not null default 1,
+                  primary key (book_id, chapter_index)
+                );
+                create index if not exists idx_library_chapters_book on library_chapters(book_id, chapter_index asc);
+                create table if not exists library_categories (
+                  path text primary key,
+                  name text not null,
+                  parent_path text,
+                  book_count integer not null default 0,
+                  updated_at integer not null
+                );
+                create table if not exists library_tasks (
+                  id text primary key,
+                  task_type text not null,
+                  target_id text not null default '',
+                  target_name text not null default '',
+                  priority integer not null default 50,
+                  status text not null default 'pending',
+                  retry_count integer not null default 0,
+                  max_retries integer not null default 3,
+                  total_items integer not null default 0,
+                  processed_items integer not null default 0,
+                  succeeded_items integer not null default 0,
+                  failed_items integer not null default 0,
+                  current_item text,
+                  error_message text,
+                  created_at integer not null,
+                  started_at integer,
+                  updated_at integer not null,
+                  finished_at integer
+                );
+                create index if not exists idx_library_tasks_status on library_tasks(status, priority desc, created_at asc);
+                create index if not exists idx_library_tasks_target on library_tasks(task_type, target_id, status);
+                create table if not exists library_scan_logs (
+                  id integer primary key autoincrement,
+                  task_id text,
+                  level text not null default 'info',
+                  message text not null,
+                  created_at integer not null
+                );
+                create index if not exists idx_library_scan_logs_created on library_scan_logs(created_at desc);
+                create table if not exists library_settings (
+                  key text primary key,
+                  value text not null,
+                  updated_at integer not null
+                );
+                create table if not exists library_duplicates (
+                  id integer primary key autoincrement,
+                  group_key text not null,
+                  dup_type text not null default 'exact',
+                  book_id text not null,
+                  is_primary integer not null default 0,
+                  is_hidden integer not null default 0,
+                  similarity real not null default 1.0,
+                  reason text,
+                  created_at integer not null,
+                  unique(group_key, book_id)
+                );
+                create index if not exists idx_library_duplicates_group on library_duplicates(group_key);
+                create index if not exists idx_library_duplicates_book on library_duplicates(book_id);
                 """.trimIndent()
 
     private val CREATE_TABLE_RE = Regex("""(?is)^create\s+table\s+(?:if\s+not\s+exists\s+)?([`"\w.]+)\s*\((.*)\)$""")

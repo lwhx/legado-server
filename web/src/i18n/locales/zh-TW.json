@@ -58,6 +58,7 @@
   "header": {
     "shelf": "書架",
     "library": "書庫",
+    "localLibrary": "本地書庫",
     "explore": "發現",
     "sources": "書源",
     "subscriptions": "訂閱",

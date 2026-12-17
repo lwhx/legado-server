@@ -1,0 +1,1196 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Icon } from './icons'
+import { toast } from './Toast'
+import {
+  formatBytes,
+  formatWords,
+  localLibraryApi,
+  type LocalLibraryBookDetail,
+  type LocalLibraryBookItem,
+  type LocalLibraryCategoryNode,
+  type LocalLibraryDuplicateGroup,
+  type LocalLibraryLogItem,
+  type LocalLibraryScanProgress,
+  type LocalLibrarySettings,
+  type LocalLibraryStatsResponse,
+  type LocalLibrarySubdirsResponse,
+  type LocalLibraryTaskItem,
+} from './localLibraryApi'
+
+export type LocalLibraryPageProps = {
+  onReadBook: (book: LocalLibraryBookItem) => Promise<void> | void
+}
+
+type SubTab = 'books' | 'tasks' | 'duplicates' | 'settings'
+type ViewMode = 'grid' | 'list'
+
+const SORT_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+  { value: 'added_desc', label: '最近添加' },
+  { value: 'last_read_desc', label: '最近阅读' },
+  { value: 'mtime_desc', label: '文件修改时间' },
+  { value: 'size_desc', label: '文件大小' },
+  { value: 'title_asc', label: '书名排序' },
+  { value: 'author_asc', label: '作者排序' },
+  { value: 'words_desc', label: '字数排序' },
+  { value: 'random', label: '随机排序' },
+]
+
+const PAGE_SIZES = [24, 48, 96, 192] as const
+
+const PARSE_STATUS_LABELS: Record<string, string> = {
+  parsed: '已解析',
+  pending: '等待中',
+  parsing: '解析中',
+  paused: '已暂停',
+  failed: '解析失败',
+  canceled: '已取消',
+  missing: '文件缺失',
+  duplicate: '重复文件',
+}
+
+const READ_STATUS_LABELS: Record<string, string> = {
+  unread: '未读',
+  reading: '在读',
+  finished: '已读',
+}
+
+function formatDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '0s'
+  const sec = Math.floor(ms / 1000)
+  if (sec < 60) return `${sec}s`
+  const min = Math.floor(sec / 60)
+  const rem = sec % 60
+  if (min < 60) return `${min}m ${rem}s`
+  const hr = Math.floor(min / 60)
+  return `${hr}h ${min % 60}m`
+}
+
+function formatTime(ts: number): string {
+  if (!ts) return '-'
+  try {
+    return new Date(ts).toLocaleString()
+  } catch {
+    return String(ts)
+  }
+}
+
+export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
+  const [subTab, setSubTab] = useState<SubTab>('books')
+  const [viewMode, setViewMode] = useState<ViewMode>('grid')
+
+  // 查询条件与分页状态
+  const [keyword, setKeyword] = useState('')
+  const [searchInput, setSearchInput] = useState('')
+  const [searchField, setSearchField] = useState<'all' | 'title' | 'author'>('all')
+  const [category, setCategory] = useState('')
+  const [format, setFormat] = useState('all')
+  const [parseStatus, setParseStatus] = useState('all')
+  const [readStatus, setReadStatus] = useState('all')
+  const [favoriteFilter, setFavoriteFilter] = useState<'all' | 'true' | 'false'>('all')
+  const [sort, setSort] = useState('added_desc')
+  const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState<number>(48)
+
+  // 数据状态
+  const [books, setBooks] = useState<LocalLibraryBookItem[]>([])
+  const [total, setTotal] = useState(0)
+  const [totalPages, setTotalPages] = useState(1)
+  const [loadingBooks, setLoadingBooks] = useState(false)
+  const [categories, setCategories] = useState<LocalLibraryCategoryNode[]>([])
+  const [subdirs, setSubdirs] = useState<LocalLibrarySubdirsResponse | null>(null)
+
+  // 批量选择
+  const [selectMode, setSelectMode] = useState(false)
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
+  const [openingId, setOpeningId] = useState<string | null>(null)
+
+  // 任务、进度、统计、日志
+  const [progress, setProgress] = useState<LocalLibraryScanProgress | null>(null)
+  const [stats, setStats] = useState<LocalLibraryStatsResponse | null>(null)
+  const [tasks, setTasks] = useState<LocalLibraryTaskItem[]>([])
+  const [logs, setLogs] = useState<LocalLibraryLogItem[]>([])
+  const [showLogs, setShowLogs] = useState(false)
+  const [scanSubDir, setScanSubDir] = useState('')
+
+  // 重复书籍
+  const [duplicates, setDuplicates] = useState<LocalLibraryDuplicateGroup[]>([])
+  const [loadingDups, setLoadingDups] = useState(false)
+
+  // 设置与缓存
+  const [settings, setSettings] = useState<LocalLibrarySettings | null>(null)
+  const [savingSettings, setSavingSettings] = useState(false)
+  const [unusedDays, setUnusedDays] = useState(30)
+
+  // 书籍详情 / 编辑弹窗
+  const [detailModal, setDetailModal] = useState<LocalLibraryBookDetail | null>(null)
+  const [editTitle, setEditTitle] = useState('')
+  const [editAuthor, setEditAuthor] = useState('')
+  const [editCategory, setEditCategory] = useState('')
+  const [editVersionTag, setEditVersionTag] = useState('')
+  const [editIntro, setEditIntro] = useState('')
+  const [editEncoding, setEditEncoding] = useState('')
+  const [editRegex, setEditRegex] = useState('')
+  const [savingEdit, setSavingEdit] = useState(false)
+  const coverInputRef = useRef<HTMLInputElement | null>(null)
+
+  const loadBooks = useCallback(async () => {
+    setLoadingBooks(true)
+    try {
+      const res = await localLibraryApi.listBooks({
+        q: keyword || undefined,
+        field: searchField,
+        category: category || undefined,
+        format,
+        parseStatus,
+        readStatus,
+        favorite: favoriteFilter === 'all' ? undefined : favoriteFilter === 'true',
+        sort,
+        page,
+        pageSize,
+      })
+      setBooks(res.items)
+      setTotal(res.total)
+      setTotalPages(res.totalPages)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '加载本地书库失败')
+    } finally {
+      setLoadingBooks(false)
+    }
+  }, [keyword, searchField, category, format, parseStatus, readStatus, favoriteFilter, sort, page, pageSize])
+
+  const loadCategoriesAndSubdirs = useCallback(async () => {
+    try {
+      const [cats, subs] = await Promise.all([
+        localLibraryApi.listCategories(),
+        localLibraryApi.listSubdirs(),
+      ])
+      setCategories(cats)
+      setSubdirs(subs)
+    } catch {
+      // ignore
+    }
+  }, [])
+
+  const loadStatsAndTasks = useCallback(async () => {
+    try {
+      const [s, t] = await Promise.all([
+        localLibraryApi.getStats(),
+        localLibraryApi.listTasks(50),
+      ])
+      setStats(s)
+      setProgress(s.progress)
+      setTasks(t)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '加载统计信息失败')
+    }
+  }, [])
+
+  const loadLogs = useCallback(async () => {
+    try {
+      const l = await localLibraryApi.listLogs(120)
+      setLogs(l)
+    } catch {
+      // ignore
+    }
+  }, [])
+
+  const loadDuplicates = useCallback(async () => {
+    setLoadingDups(true)
+    try {
+      const d = await localLibraryApi.listDuplicates()
+      setDuplicates(d)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '加载重复书籍失败')
+    } finally {
+      setLoadingDups(false)
+    }
+  }, [])
+
+  const loadSettings = useCallback(async () => {
+    try {
+      const s = await localLibraryApi.getSettings()
+      setSettings(s)
+      setPageSize(s.defaultPageSize || 48)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '加载书库配置失败')
+    }
+  }, [])
+
+  // 初始加载配置与目录
+  useEffect(() => {
+    void loadSettings()
+    void loadCategoriesAndSubdirs()
+  }, [loadSettings, loadCategoriesAndSubdirs])
+
+  // 订阅 SSE 实时扫描进度
+  useEffect(() => {
+    const unsub = localLibraryApi.subscribeProgress(p => {
+      setProgress(p)
+    })
+    return unsub
+  }, [])
+
+  // 书库列表刷新
+  useEffect(() => {
+    if (subTab === 'books') {
+      void loadBooks()
+    }
+  }, [subTab, loadBooks])
+
+  useEffect(() => {
+    if (subTab === 'tasks') {
+      void loadStatsAndTasks()
+      if (showLogs) void loadLogs()
+      const timer = setInterval(() => {
+        void loadStatsAndTasks()
+        if (showLogs) void loadLogs()
+      }, 4000)
+      return () => clearInterval(timer)
+    }
+    if (subTab === 'duplicates') {
+      void loadDuplicates()
+    }
+    if (subTab === 'settings') {
+      void loadSettings()
+      void loadStatsAndTasks()
+    }
+    return undefined
+  }, [subTab, showLogs, loadStatsAndTasks, loadLogs, loadDuplicates, loadSettings])
+
+  const handleSearchSubmit = (e: React.FormEvent) => {
+    e.preventDefault()
+    setPage(1)
+    setKeyword(searchInput.trim())
+  }
+
+  const handleQuickScan = async (mode: 'incremental' | 'full' | 'subdir' | 'rebuild') => {
+    try {
+      const res = await localLibraryApi.startScan(mode, mode === 'subdir' ? scanSubDir : undefined)
+      if (res.ok) {
+        toast.success(res.message || '已启动扫描')
+        void loadStatsAndTasks()
+      } else {
+        toast.error(res.message || '启动扫描失败')
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '启动扫描失败')
+    }
+  }
+
+  const handleTaskControl = async (action: 'pause' | 'resume' | 'cancel' | 'retry') => {
+    try {
+      const res =
+        action === 'pause'
+          ? await localLibraryApi.pauseTasks()
+          : action === 'resume'
+            ? await localLibraryApi.resumeTasks()
+            : action === 'cancel'
+              ? await localLibraryApi.cancelTasks()
+              : await localLibraryApi.retryFailed()
+      toast.success(res.message || '操作已执行')
+      void loadStatsAndTasks()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '任务控制失败')
+    }
+  }
+
+  const handleOpenBook = async (book: LocalLibraryBookItem) => {
+    if (book.parseStatus === 'missing') {
+      toast.error('原始文件已缺失，无法阅读')
+      return
+    }
+    setOpeningId(book.id)
+    try {
+      await onReadBook(book)
+    } finally {
+      setOpeningId(null)
+    }
+  }
+
+  const handleToggleShelf = async (book: LocalLibraryBookItem) => {
+    try {
+      if (book.inBookshelf) {
+        await localLibraryApi.removeFromShelf(book.id)
+        toast.success('已移出书架（保留本地书库记录）')
+      } else {
+        await localLibraryApi.addToShelf(book.id)
+        toast.success('已加入书架')
+      }
+      setBooks(prev => prev.map(b => (b.id === book.id ? { ...b, inBookshelf: !b.inBookshelf } : b)))
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '操作失败')
+    }
+  }
+
+  const handleToggleFavorite = async (book: LocalLibraryBookItem) => {
+    try {
+      await localLibraryApi.setFavorite(book.id, !book.isFavorite)
+      setBooks(prev => prev.map(b => (b.id === book.id ? { ...b, isFavorite: !b.isFavorite } : b)))
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '收藏操作失败')
+    }
+  }
+
+  const handleBatch = async (action: string) => {
+    const ids = Array.from(selectedIds)
+    if (ids.length === 0) {
+      toast.info('请先选择书籍')
+      return
+    }
+    try {
+      const res = await localLibraryApi.batchAction(ids, action)
+      toast.success(res.message)
+      setSelectedIds(new Set())
+      void loadBooks()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '批量操作失败')
+    }
+  }
+
+  const openDetailModal = async (book: LocalLibraryBookItem) => {
+    try {
+      const detail = await localLibraryApi.getBookDetail(book.id)
+      setDetailModal(detail)
+      setEditTitle(detail.book.title)
+      setEditAuthor(detail.book.author)
+      setEditCategory(detail.book.category)
+      setEditVersionTag(detail.book.versionTag)
+      setEditIntro(detail.book.intro ?? '')
+      setEditEncoding(detail.book.encoding)
+      setEditRegex(detail.book.customTocRegex ?? '')
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '获取详情失败')
+    }
+  }
+
+  const handleSaveEdit = async () => {
+    if (!detailModal) return
+    setSavingEdit(true)
+    try {
+      const updated = await localLibraryApi.editBook(detailModal.book.id, {
+        title: editTitle,
+        author: editAuthor,
+        category: editCategory,
+        versionTag: editVersionTag,
+        intro: editIntro,
+        encoding: editEncoding,
+        customTocRegex: editRegex,
+      })
+      setDetailModal({ ...detailModal, book: updated })
+      setBooks(prev => prev.map(b => (b.id === updated.id ? updated : b)))
+      void loadCategoriesAndSubdirs()
+      toast.success('书籍信息已保存（后续扫描不会覆盖手动修改）')
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '保存失败')
+    } finally {
+      setSavingEdit(false)
+    }
+  }
+
+  const handleReparseFromModal = async () => {
+    if (!detailModal) return
+    try {
+      const res = await localLibraryApi.reparseBook(detailModal.book.id, {
+        encoding: editEncoding || undefined,
+        customTocRegex: editRegex,
+        priority: 95,
+      })
+      toast.success(res.message || '已提交重新解析')
+      void loadBooks()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '提交重解析失败')
+    }
+  }
+
+  const handleUploadCover = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    if (!file || !detailModal) return
+    try {
+      const updated = await localLibraryApi.uploadCover(detailModal.book.id, file)
+      setDetailModal({ ...detailModal, book: updated })
+      setBooks(prev => prev.map(b => (b.id === updated.id ? updated : b)))
+      toast.success('封面已更新')
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '上传封面失败')
+    } finally {
+      e.target.value = ''
+    }
+  }
+
+  const handleDuplicateAction = async (groupKey: string, bookId: string, action: 'set_primary' | 'hide' | 'unhide' | 'unlink') => {
+    try {
+      await localLibraryApi.duplicateAction(groupKey, bookId, action)
+      toast.success('已更新重复关联')
+      void loadDuplicates()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '操作失败')
+    }
+  }
+
+  const handleSaveSettings = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!settings) return
+    setSavingSettings(true)
+    try {
+      const saved = await localLibraryApi.saveSettings(settings)
+      setSettings(saved)
+      setPageSize(saved.defaultPageSize)
+      toast.success('本地书库设置已保存并实时生效')
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '保存设置失败')
+    } finally {
+      setSavingSettings(false)
+    }
+  }
+
+  const handleCleanupCache = async (mode: 'all' | 'unused') => {
+    try {
+      const res = await localLibraryApi.cleanupCache(mode, undefined, unusedDays)
+      toast.success(`${res.message}，释放 ${formatBytes(res.freedBytes)}`)
+      void loadStatsAndTasks()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '清理缓存失败')
+    }
+  }
+
+  const handleRebuildAllIndexes = async () => {
+    try {
+      const res = await localLibraryApi.rebuildIndex()
+      toast.success(res.message)
+      void loadStatsAndTasks()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '重建索引失败')
+    }
+  }
+
+  const toggleSelectId = (id: string) => {
+    setSelectedIds(prev => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  const isScanningOrParsing = useMemo(() => {
+    if (!progress) return false
+    return progress.state === 'scanning' || progress.state === 'parsing' || progress.runningParseTasks > 0 || progress.pendingParseTasks > 0
+  }, [progress])
+
+  return (
+    <section className="local-library-page">
+      {/* 顶部子导航栏 + 快捷扫描按钮 */}
+      <div className="local-lib-topbar">
+        <div className="local-lib-tabs" role="tablist" aria-label="本地书库功能区">
+          <button type="button" role="tab" aria-selected={subTab === 'books'} className={subTab === 'books' ? 'active' : ''} onClick={() => setSubTab('books')}>
+            全部书籍 {total > 0 ? `(${total})` : ''}
+          </button>
+          <button type="button" role="tab" aria-selected={subTab === 'tasks'} className={subTab === 'tasks' ? 'active' : ''} onClick={() => setSubTab('tasks')}>
+            扫描与看板 {isScanningOrParsing ? '●' : ''}
+          </button>
+          <button type="button" role="tab" aria-selected={subTab === 'duplicates'} className={subTab === 'duplicates' ? 'active' : ''} onClick={() => setSubTab('duplicates')}>
+            重复管理
+          </button>
+          <button type="button" role="tab" aria-selected={subTab === 'settings'} className={subTab === 'settings' ? 'active' : ''} onClick={() => setSubTab('settings')}>
+            书库设置
+          </button>
+        </div>
+
+        <div className="local-lib-quick-actions">
+          <button type="button" className="btn-primary-sm" onClick={() => void handleQuickScan('incremental')}>
+            <Icon name="refresh" /> 增量扫描
+          </button>
+          {isScanningOrParsing && (
+            <button type="button" className="btn-ghost-sm" onClick={() => setSubTab('tasks')}>
+              任务进度 ({progress?.processedFiles ?? 0}/{progress?.totalFiles ?? 0})
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* ==================== 1. 书库浏览页 ==================== */}
+      {subTab === 'books' && (
+        <div className="local-lib-books-view">
+          {/* 搜索与多维筛选栏 */}
+          <form className="local-lib-filter-bar" onSubmit={handleSearchSubmit}>
+            <div className="local-lib-search-group">
+              <select
+                aria-label="搜索字段"
+                value={searchField}
+                onChange={e => setSearchField(e.target.value as 'all' | 'title' | 'author')}
+              >
+                <option value="all">全部字段</option>
+                <option value="title">仅书名</option>
+                <option value="author">仅作者</option>
+              </select>
+              <input
+                type="text"
+                value={searchInput}
+                onChange={e => setSearchInput(e.target.value)}
+                placeholder="搜索本地书名、作者或分类..."
+              />
+              <button type="submit" className="btn-primary-sm">搜索</button>
+              {keyword && (
+                <button
+                  type="button"
+                  className="btn-ghost-sm"
+                  onClick={() => {
+                    setSearchInput('')
+                    setKeyword('')
+                    setPage(1)
+                  }}
+                >
+                  清空
+                </button>
+              )}
+            </div>
+
+            <div className="local-lib-filters-row">
+              <select aria-label="文件夹分类" value={category} onChange={e => { setCategory(e.target.value); setPage(1) }}>
+                <option value="">全部分类</option>
+                <option value="__uncategorized__">未分类</option>
+                {categories.map(c => (
+                  <option key={c.path} value={c.path}>
+                    {c.path} ({c.bookCount})
+                  </option>
+                ))}
+              </select>
+
+              <select aria-label="文件格式" value={format} onChange={e => { setFormat(e.target.value); setPage(1) }}>
+                <option value="all">全部格式</option>
+                <option value="txt">TXT</option>
+                <option value="epub">EPUB</option>
+              </select>
+
+              <select aria-label="解析状态" value={parseStatus} onChange={e => { setParseStatus(e.target.value); setPage(1) }}>
+                <option value="all">全部解析状态</option>
+                <option value="parsed">已解析</option>
+                <option value="pending">待解析</option>
+                <option value="parsing">解析中</option>
+                <option value="failed">解析失败</option>
+                <option value="missing">文件缺失</option>
+              </select>
+
+              <select aria-label="阅读状态" value={readStatus} onChange={e => { setReadStatus(e.target.value); setPage(1) }}>
+                <option value="all">全部阅读状态</option>
+                <option value="unread">未读</option>
+                <option value="reading">在读</option>
+                <option value="finished">已读</option>
+              </select>
+
+              <select aria-label="收藏状态" value={favoriteFilter} onChange={e => { setFavoriteFilter(e.target.value as 'all' | 'true' | 'false'); setPage(1) }}>
+                <option value="all">全部收藏</option>
+                <option value="true">仅已收藏</option>
+                <option value="false">未收藏</option>
+              </select>
+
+              <select aria-label="排序方式" value={sort} onChange={e => { setSort(e.target.value); setPage(1) }}>
+                {SORT_OPTIONS.map(opt => (
+                  <option key={opt.value} value={opt.value}>{opt.label}</option>
+                ))}
+              </select>
+
+              <select aria-label="每页数量" value={pageSize} onChange={e => { setPageSize(Number(e.target.value)); setPage(1) }}>
+                {PAGE_SIZES.map(sz => (
+                  <option key={sz} value={sz}>每页 {sz} 本</option>
+                ))}
+              </select>
+
+              <div className="local-lib-view-toggles">
+                <button type="button" className={viewMode === 'grid' ? 'active' : ''} onClick={() => setViewMode('grid')}>网格</button>
+                <button type="button" className={viewMode === 'list' ? 'active' : ''} onClick={() => setViewMode('list')}>列表</button>
+                <button
+                  type="button"
+                  className={selectMode ? 'active' : ''}
+                  onClick={() => {
+                    setSelectMode(prev => !prev)
+                    setSelectedIds(new Set())
+                  }}
+                >
+                  {selectMode ? '退出批量' : '批量操作'}
+                </button>
+              </div>
+            </div>
+          </form>
+
+          {/* 批量操作条 */}
+          {selectMode && (
+            <div className="local-lib-batch-bar">
+              <span>已选 {selectedIds.size} 本</span>
+              <button type="button" onClick={() => setSelectedIds(new Set(books.map(b => b.id)))}>全选本页</button>
+              <button type="button" onClick={() => setSelectedIds(new Set())}>取消全选</button>
+              <button type="button" onClick={() => void handleBatch('add_shelf')}>加入书架</button>
+              <button type="button" onClick={() => void handleBatch('remove_shelf')}>移出书架</button>
+              <button type="button" onClick={() => void handleBatch('favorite')}>收藏</button>
+              <button type="button" onClick={() => void handleBatch('mark_read')}>标记已读</button>
+              <button type="button" onClick={() => void handleBatch('reparse')}>重新解析</button>
+              <button type="button" onClick={() => void handleBatch('clear_cache')}>清理缓存</button>
+            </div>
+          )}
+
+          {/* 书籍内容区 */}
+          {loadingBooks ? (
+            <div className="local-lib-empty">正在加载本地书库...</div>
+          ) : books.length === 0 ? (
+            <div className="local-lib-empty">
+              <p>当前条件下暂无本地小说。</p>
+              <p className="muted-tip">
+                请将 TXT / EPUB 小说文件挂载到容器 <code>/books</code> 目录后点击右上角「增量扫描」。
+              </p>
+            </div>
+          ) : viewMode === 'grid' ? (
+            <div className="local-lib-grid">
+              {books.map(book => (
+                <article key={book.id} className={`local-lib-card ${selectedIds.has(book.id) ? 'selected' : ''}`}>
+                  {selectMode && (
+                    <label className="local-lib-checkbox">
+                      <input
+                        type="checkbox"
+                        checked={selectedIds.has(book.id)}
+                        onChange={() => toggleSelectId(book.id)}
+                      />
+                    </label>
+                  )}
+                  <div className="local-lib-cover" onClick={() => void handleOpenBook(book)}>
+                    {book.coverUrl ? (
+                      <img src={book.coverUrl} alt={book.title} loading="lazy" />
+                    ) : (
+                      <div className="local-lib-cover-placeholder">{book.title.slice(0, 6)}</div>
+                    )}
+                    <span className={`local-lib-badge fmt-${book.format}`}>{book.format.toUpperCase()}</span>
+                    <span className={`local-lib-status status-${book.parseStatus}`}>
+                      {PARSE_STATUS_LABELS[book.parseStatus] || book.parseStatus}
+                    </span>
+                  </div>
+                  <div className="local-lib-card-body">
+                    <h3 className="local-lib-title" title={book.title} onClick={() => void handleOpenBook(book)}>
+                      {book.title}
+                    </h3>
+                    <div className="local-lib-meta-line">
+                      <span>{book.author || '未知作者'}</span>
+                      {book.category && <span className="local-lib-cat-tag">{book.category}</span>}
+                    </div>
+                    <div className="local-lib-stats-line">
+                      <span>{formatBytes(book.fileSize)}</span>
+                      <span>{book.chapterCount > 0 ? `${book.chapterCount}章` : '未分章'}</span>
+                      <span>{book.wordCount > 0 ? formatWords(book.wordCount) : '-'}</span>
+                    </div>
+                    <div className="local-lib-progress-line">
+                      <span>{READ_STATUS_LABELS[book.readStatus] || book.readStatus}</span>
+                      <span>{Math.round(book.readProgress * 100)}%</span>
+                    </div>
+                    <div className="local-lib-card-actions">
+                      <button
+                        type="button"
+                        className="btn-primary-xs"
+                        disabled={openingId === book.id || book.parseStatus === 'missing'}
+                        onClick={() => void handleOpenBook(book)}
+                      >
+                        {openingId === book.id ? '打开中...' : book.readStatus === 'reading' ? '继续阅读' : '阅读'}
+                      </button>
+                      <button type="button" className="btn-ghost-xs" onClick={() => void handleToggleShelf(book)}>
+                        {book.inBookshelf ? '移出书架' : '加书架'}
+                      </button>
+                      <button type="button" className="btn-ghost-xs" onClick={() => void handleToggleFavorite(book)}>
+                        {book.isFavorite ? '★' : '☆'}
+                      </button>
+                      <button type="button" className="btn-ghost-xs" onClick={() => void openDetailModal(book)}>
+                        详情
+                      </button>
+                    </div>
+                  </div>
+                </article>
+              ))}
+            </div>
+          ) : (
+            <div className="local-lib-list-table-wrap">
+              <table className="local-lib-list-table">
+                <thead>
+                  <tr>
+                    {selectMode && <th style={{ width: 32 }}>选</th>}
+                    <th>书名 / 分类</th>
+                    <th>作者</th>
+                    <th>格式</th>
+                    <th>大小</th>
+                    <th>章节 / 字数</th>
+                    <th>进度</th>
+                    <th>解析状态</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {books.map(book => (
+                    <tr key={book.id}>
+                      {selectMode && (
+                        <td>
+                          <input type="checkbox" checked={selectedIds.has(book.id)} onChange={() => toggleSelectId(book.id)} />
+                        </td>
+                      )}
+                      <td>
+                        <button type="button" className="link-btn" onClick={() => void handleOpenBook(book)}>
+                          {book.title}
+                        </button>
+                        {book.category && <span className="local-lib-cat-tag">{book.category}</span>}
+                      </td>
+                      <td>{book.author || '未知作者'}</td>
+                      <td>{book.format.toUpperCase()}</td>
+                      <td>{formatBytes(book.fileSize)}</td>
+                      <td>{book.chapterCount}章 / {formatWords(book.wordCount)}</td>
+                      <td>{READ_STATUS_LABELS[book.readStatus]} ({Math.round(book.readProgress * 100)}%)</td>
+                      <td>
+                        <span className={`local-lib-status-pill status-${book.parseStatus}`}>
+                          {PARSE_STATUS_LABELS[book.parseStatus] || book.parseStatus}
+                        </span>
+                      </td>
+                      <td className="local-lib-row-actions">
+                        <button type="button" className="btn-primary-xs" disabled={openingId === book.id} onClick={() => void handleOpenBook(book)}>
+                          阅读
+                        </button>
+                        <button type="button" className="btn-ghost-xs" onClick={() => void handleToggleShelf(book)}>
+                          {book.inBookshelf ? '移出书架' : '加书架'}
+                        </button>
+                        <button type="button" className="btn-ghost-xs" onClick={() => void openDetailModal(book)}>
+                          编辑
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {/* 服务端分页控件 */}
+          <div className="local-lib-pagination">
+            <span>共 {total} 本 · 第 {page} / {totalPages} 页</span>
+            <div className="pagination-buttons">
+              <button type="button" disabled={page <= 1} onClick={() => setPage(1)}>首页</button>
+              <button type="button" disabled={page <= 1} onClick={() => setPage(p => Math.max(1, p - 1))}>上一页</button>
+              <button type="button" disabled={page >= totalPages} onClick={() => setPage(p => Math.min(totalPages, p + 1))}>下一页</button>
+              <button type="button" disabled={page >= totalPages} onClick={() => setPage(totalPages)}>末页</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== 2. 扫描进度与统计看板 ==================== */}
+      {subTab === 'tasks' && (
+        <div className="local-lib-dashboard">
+          {/* 任务控制面板 */}
+          <div className="local-lib-panel">
+            <h3>扫描与任务控制</h3>
+            <div className="local-lib-control-row">
+              <button type="button" className="btn-primary-sm" onClick={() => void handleQuickScan('incremental')}>增量扫描</button>
+              <button type="button" className="btn-ghost-sm" onClick={() => void handleQuickScan('full')}>全量扫描</button>
+              <button type="button" className="btn-ghost-sm" onClick={() => void handleQuickScan('rebuild')}>全量重建</button>
+              <button type="button" className="btn-ghost-sm" onClick={() => void handleTaskControl('pause')}>暂停任务</button>
+              <button type="button" className="btn-ghost-sm" onClick={() => void handleTaskControl('resume')}>继续任务</button>
+              <button type="button" className="btn-danger-sm" onClick={() => void handleTaskControl('cancel')}>取消任务</button>
+              <button type="button" className="btn-ghost-sm" onClick={() => void handleTaskControl('retry')}>重试失败</button>
+              <button type="button" className="btn-ghost-sm" onClick={() => { setShowLogs(v => !v); void loadLogs() }}>
+                {showLogs ? '隐藏日志' : '查看日志'}
+              </button>
+            </div>
+
+            {subdirs && subdirs.subdirs.length > 0 && (
+              <div className="local-lib-subdir-scan">
+                <select value={scanSubDir} onChange={e => setScanSubDir(e.target.value)} aria-label="选择扫描子目录">
+                  <option value="">选择指定子目录扫描...</option>
+                  {subdirs.subdirs.map(d => (
+                    <option key={d} value={d}>{d}</option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="btn-ghost-sm"
+                  disabled={!scanSubDir}
+                  onClick={() => void handleQuickScan('subdir')}
+                >
+                  扫描此子目录
+                </button>
+              </div>
+            )}
+
+            {/* 实时进度卡片 */}
+            <div className="local-lib-progress-box">
+              <div className="progress-meta">
+                <span>状态：<strong>{progress?.state || 'idle'}</strong></span>
+                <span>文件进度：{progress?.processedFiles ?? 0} / {progress?.totalFiles ?? 0}</span>
+                <span>待解析队列：{progress?.pendingParseTasks ?? 0}（运行中 {progress?.runningParseTasks ?? 0}）</span>
+                <span>速度：{(progress?.filesPerSecond ?? 0).toFixed(1)} 文件/秒</span>
+                <span>耗时：{formatDuration(progress?.elapsedMs ?? 0)}</span>
+                {progress?.etaMs ? <span>预计剩余：{formatDuration(progress.etaMs)}</span> : null}
+              </div>
+              {progress?.currentFile && (
+                <div className="progress-current">当前处理：{progress.currentFile}</div>
+              )}
+              <div className="progress-bar-track">
+                <div
+                  className="progress-bar-fill"
+                  style={{
+                    width: progress && progress.totalFiles > 0
+                      ? `${Math.min(100, Math.round((progress.processedFiles / progress.totalFiles) * 100))}%`
+                      : '0%',
+                  }}
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* 核心统计指标网格 */}
+          {stats && (
+            <div className="local-lib-stats-grid">
+              <div className="stat-card"><label>小说总数</label><strong>{stats.totalBooks}</strong><span>TXT {stats.txtCount} / EPUB {stats.epubCount}</span></div>
+              <div className="stat-card"><label>原始小说容量</label><strong>{formatBytes(stats.totalOriginalBytes)}</strong><span>只读引用零复制</span></div>
+              <div className="stat-card"><label>解析状态</label><strong>已解析 {stats.parsedCount}</strong><span>待解析 {stats.pendingCount} / 失败 {stats.failedCount}</span></div>
+              <div className="stat-card"><label>重复 / 缺失</label><strong>重复 {stats.duplicateCount}</strong><span>文件缺失 {stats.missingCount}</span></div>
+              <div className="stat-card"><label>阅读进度</label><strong>已读/在读 {stats.readCount}</strong><span>未读 {stats.unreadCount} / 书架 {stats.inShelfCount}</span></div>
+              <div className="stat-card"><label>数据库 & 缓存</label><strong>DB {formatBytes(stats.databaseBytes)}</strong><span>EPUB缓存 {formatBytes(stats.epubCacheBytes)} / 封面 {formatBytes(stats.coverCacheBytes)}</span></div>
+              <div className="stat-card">
+                <label>书库卷剩余 ({stats.booksRootPath})</label>
+                <strong>{stats.booksRootAccessible ? formatBytes(stats.booksDiskUsableBytes) : '未挂载/不可访问'}</strong>
+                <span>总容量 {formatBytes(stats.booksDiskTotalBytes)}</span>
+              </div>
+              <div className="stat-card">
+                <label>数据卷剩余 (/data)</label>
+                <strong>{formatBytes(stats.dataDiskUsableBytes)}</strong>
+                <span>总容量 {formatBytes(stats.dataDiskTotalBytes)}</span>
+              </div>
+            </div>
+          )}
+
+          {/* 后台任务列表 */}
+          <div className="local-lib-panel">
+            <h3>近期后台任务</h3>
+            {tasks.length === 0 ? (
+              <p className="muted-tip">暂无后台任务记录</p>
+            ) : (
+              <div className="local-lib-list-table-wrap">
+                <table className="local-lib-list-table">
+                  <thead>
+                    <tr>
+                      <th>类型</th>
+                      <th>目标</th>
+                      <th>状态</th>
+                      <th>进度</th>
+                      <th>重试</th>
+                      <th>更新时间</th>
+                      <th>错误信息</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {tasks.map(t => (
+                      <tr key={t.id}>
+                        <td>{t.taskType}</td>
+                        <td>{t.targetName || t.targetId || '-'}</td>
+                        <td>{t.status}</td>
+                        <td>{t.processedItems}/{t.totalItems || 1} (成 {t.succeededItems} / 败 {t.failedItems})</td>
+                        <td>{t.retryCount}/{t.maxRetries}</td>
+                        <td>{formatTime(t.updatedAt)}</td>
+                        <td className="error-cell">{t.errorMessage || '-'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {/* 扫描日志 */}
+          {showLogs && (
+            <div className="local-lib-panel">
+              <h3>扫描与解析日志</h3>
+              <div className="local-lib-log-list">
+                {logs.map(l => (
+                  <div key={l.id} className={`log-line log-${l.level}`}>
+                    <span className="log-time">{formatTime(l.createdAt)}</span>
+                    <span className="log-level">[{l.level.toUpperCase()}]</span>
+                    <span className="log-msg">{l.message}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ==================== 3. 重复书籍管理 ==================== */}
+      {subTab === 'duplicates' && (
+        <div className="local-lib-panel">
+          <div className="panel-header-row">
+            <h3>重复书籍管理（绝不自动删除原始文件）</h3>
+            <button type="button" className="btn-ghost-sm" onClick={() => void loadDuplicates()}>刷新</button>
+          </div>
+          {loadingDups ? (
+            <div className="local-lib-empty">加载中...</div>
+          ) : duplicates.length === 0 ? (
+            <div className="local-lib-empty">未发现重复书籍。</div>
+          ) : (
+            <div className="local-lib-dup-list">
+              {duplicates.map(group => (
+                <div key={group.groupKey} className="dup-group-card">
+                  <div className="dup-group-header">
+                    <strong>{group.dupType === 'exact' ? '精确重复（内容一致）' : '疑似重复'}</strong>
+                    <span>{group.members.length} 个版本</span>
+                  </div>
+                  <div className="local-lib-list-table-wrap">
+                    <table className="local-lib-list-table">
+                      <thead>
+                        <tr>
+                          <th>书名 / 作者</th>
+                          <th>文件路径</th>
+                          <th>大小</th>
+                          <th>章节 / 字数</th>
+                          <th>原因</th>
+                          <th>操作</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {group.members.map((m, idx) => (
+                          <tr key={`${m.book.id}-${idx}`}>
+                            <td>
+                              {m.book.title} / {m.book.author || '未知作者'}
+                              {m.isPrimary && <span className="local-lib-cat-tag">优先版本</span>}
+                              {m.isHidden && <span className="local-lib-cat-tag">已隐藏</span>}
+                            </td>
+                            <td className="path-cell">{m.book.relativePath || '-'}</td>
+                            <td>{formatBytes(m.book.fileSize)}</td>
+                            <td>{m.book.chapterCount}章 / {formatWords(m.book.wordCount)}</td>
+                            <td>{m.reason || '-'}</td>
+                            <td className="local-lib-row-actions">
+                              {group.dupType === 'suspected' && (
+                                <>
+                                  <button type="button" className="btn-ghost-xs" onClick={() => void handleDuplicateAction(group.groupKey, m.book.id, 'set_primary')}>设为优先</button>
+                                  <button type="button" className="btn-ghost-xs" onClick={() => void handleDuplicateAction(group.groupKey, m.book.id, m.isHidden ? 'unhide' : 'hide')}>
+                                    {m.isHidden ? '取消隐藏' : '隐藏'}
+                                  </button>
+                                  <button type="button" className="btn-ghost-xs" onClick={() => void handleDuplicateAction(group.groupKey, m.book.id, 'unlink')}>取消关联</button>
+                                </>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ==================== 4. 网页后台配置中心 & 缓存管理 ==================== */}
+      {subTab === 'settings' && settings && (
+        <div className="local-lib-settings-wrap">
+          <form className="local-lib-panel local-lib-settings-form" onSubmit={handleSaveSettings}>
+            <h3>设置 → 本地书库（保存后实时生效）</h3>
+            <div className="settings-grid">
+              <label className="setting-check">
+                <input type="checkbox" checked={settings.enabled} onChange={e => setSettings({ ...settings, enabled: e.target.checked })} />
+                <span>开启本地书库</span>
+              </label>
+
+              <label className="setting-check">
+                <input type="checkbox" checked={settings.scanOnStartup} onChange={e => setSettings({ ...settings, scanOnStartup: e.target.checked })} />
+                <span>启动时自动扫描</span>
+              </label>
+
+              <label className="setting-check">
+                <input type="checkbox" checked={settings.autoScanEnabled} onChange={e => setSettings({ ...settings, autoScanEnabled: e.target.checked })} />
+                <span>定时自动扫描</span>
+              </label>
+
+              <label className="setting-check">
+                <input type="checkbox" checked={settings.recursiveScan} onChange={e => setSettings({ ...settings, recursiveScan: e.target.checked })} />
+                <span>递归扫描子目录</span>
+              </label>
+
+              <label className="setting-check">
+                <input type="checkbox" checked={settings.incrementalScan} onChange={e => setSettings({ ...settings, incrementalScan: e.target.checked })} />
+                <span>增量扫描（跳过未变文件）</span>
+              </label>
+
+              <label className="setting-check">
+                <input type="checkbox" checked={settings.autoDeduplicate} onChange={e => setSettings({ ...settings, autoDeduplicate: e.target.checked })} />
+                <span>自动去重</span>
+              </label>
+
+              <label className="setting-check">
+                <input type="checkbox" checked={settings.autoCategorize} onChange={e => setSettings({ ...settings, autoCategorize: e.target.checked })} />
+                <span>按文件夹自动分类</span>
+              </label>
+
+              <label className="setting-check">
+                <input type="checkbox" checked={settings.autoExtractCover} onChange={e => setSettings({ ...settings, autoExtractCover: e.target.checked })} />
+                <span>自动提取/生成封面</span>
+              </label>
+
+              <label className="setting-check">
+                <input type="checkbox" checked={settings.autoAddToShelf} onChange={e => setSettings({ ...settings, autoAddToShelf: e.target.checked })} />
+                <span>扫描后自动加入书架（建议关闭）</span>
+              </label>
+
+              <label className="setting-check">
+                <input type="checkbox" checked={true} disabled />
+                <span>保留原始文件（强制开启，只读安全）</span>
+              </label>
+
+              <label className="setting-field">
+                <span>扫描根目录（仅限已授权挂载目录）</span>
+                <input type="text" value={settings.scanRootDir} onChange={e => setSettings({ ...settings, scanRootDir: e.target.value })} />
+              </label>
+
+              <label className="setting-field">
+                <span>解析模式</span>
+                <select value={settings.parseMode} onChange={e => setSettings({ ...settings, parseMode: e.target.value as LocalLibrarySettings['parseMode'] })}>
+                  <option value="hybrid">混合模式（推荐：先索引后后台解析，打开即优先）</option>
+                  <option value="full">全量解析（扫描后全部后台解析）</option>
+                  <option value="on_demand">按需解析（首次打开阅读时解析）</option>
+                </select>
+              </label>
+
+              <label className="setting-field">
+                <span>解析并发数 (1 ~ 4)</span>
+                <input type="number" min={1} max={4} value={settings.parseConcurrency} onChange={e => setSettings({ ...settings, parseConcurrency: Number(e.target.value) })} />
+              </label>
+
+              <label className="setting-field">
+                <span>单本文件大小上限 (MB)</span>
+                <input type="number" min={1} max={2048} value={settings.maxFileSizeMb} onChange={e => setSettings({ ...settings, maxFileSizeMb: Number(e.target.value) })} />
+              </label>
+
+              <label className="setting-field">
+                <span>自动扫描间隔 (分钟)</span>
+                <input type="number" min={1} max={1440} value={settings.autoScanIntervalMinutes} onChange={e => setSettings({ ...settings, autoScanIntervalMinutes: Number(e.target.value) })} />
+              </label>
+
+              <label className="setting-field">
+                <span>文件上传稳定等待时间 (秒)</span>
+                <input type="number" min={0} max={600} value={settings.fileStableWaitSeconds} onChange={e => setSettings({ ...settings, fileStableWaitSeconds: Number(e.target.value) })} />
+              </label>
+
+              <label className="setting-field">
+                <span>解析失败重试次数</span>
+                <input type="number" min={0} max={10} value={settings.maxRetries} onChange={e => setSettings({ ...settings, maxRetries: Number(e.target.value) })} />
+              </label>
+
+              <label className="setting-field">
+                <span>缓存容量上限 (GB)</span>
+                <input type="number" min={0.5} max={500} step={0.5} value={settings.cacheQuotaGb} onChange={e => setSettings({ ...settings, cacheQuotaGb: Number(e.target.value) })} />
+              </label>
+
+              <label className="setting-field">
+                <span>默认每页显示数量</span>
+                <select value={settings.defaultPageSize} onChange={e => setSettings({ ...settings, defaultPageSize: Number(e.target.value) })}>
+                  {PAGE_SIZES.map(sz => (
+                    <option key={sz} value={sz}>{sz} 本/页</option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="setting-field setting-field-wide">
+                <span>默认自定义章节正则（留空使用内置智能规则）</span>
+                <input type="text" value={settings.customTocRegex} onChange={e => setSettings({ ...settings, customTocRegex: e.target.value })} placeholder="例如：^第[0-9一二三四五六七八九十百千万]+[章回].*" />
+              </label>
+            </div>
+
+            <div className="settings-footer">
+              <button type="submit" className="btn-primary-sm" disabled={savingSettings}>
+                {savingSettings ? '保存中...' : '保存配置'}
+              </button>
+            </div>
+          </form>
+
+          {/* 缓存管理面板 */}
+          <div className="local-lib-panel">
+            <h3>存储与缓存管理（清理缓存不影响原始小说、进度、书签和收藏）</h3>
+            {stats && (
+              <div className="cache-summary-row">
+                <span>原始小说容量：<strong>{formatBytes(stats.totalOriginalBytes)}</strong></span>
+                <span>数据库大小：<strong>{formatBytes(stats.databaseBytes)}</strong></span>
+                <span>EPUB 缓存：<strong>{formatBytes(stats.epubCacheBytes)}</strong></span>
+                <span>封面占用：<strong>{formatBytes(stats.coverCacheBytes)}</strong></span>
+              </div>
+            )}
+            <div className="local-lib-control-row">
+              <label className="inline-input-label">
+                清理超过
+                <input type="number" min={1} max={365} value={unusedDays} onChange={e => setUnusedDays(Number(e.target.value))} style={{ width: 64 }} />
+                天未阅读的缓存
+              </label>
+              <button type="button" className="btn-ghost-sm" onClick={() => void handleCleanupCache('unused')}>清理长期未读缓存</button>
+              <button type="button" className="btn-ghost-sm" onClick={() => void handleCleanupCache('all')}>清理全部可重建缓存</button>
+              <button type="button" className="btn-primary-sm" onClick={() => void handleRebuildAllIndexes()}>一键重建章节索引</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== 单书详情 / 编辑 / 重析弹窗 ==================== */}
+      {detailModal && (
+        <div className="local-lib-modal-backdrop" onClick={() => setDetailModal(null)}>
+          <div className="local-lib-modal" onClick={e => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3>{detailModal.book.title}</h3>
+              <button type="button" className="btn-ghost-xs" onClick={() => setDetailModal(null)}>关闭</button>
+            </div>
+            <div className="modal-body">
+              <div className="modal-top-meta">
+                <div className="modal-cover-col">
+                  {detailModal.book.coverUrl ? (
+                    <img src={detailModal.book.coverUrl} alt={detailModal.book.title} />
+                  ) : (
+                    <div className="local-lib-cover-placeholder">{detailModal.book.title.slice(0, 6)}</div>
+                  )}
+                  <input ref={coverInputRef} type="file" accept="image/*" style={{ display: 'none' }} onChange={e => void handleUploadCover(e)} />
+                  <button type="button" className="btn-ghost-xs" onClick={() => coverInputRef.current?.click()}>修改封面</button>
+                </div>
+                <div className="modal-form-col">
+                  <label>书名 <input type="text" value={editTitle} onChange={e => setEditTitle(e.target.value)} /></label>
+                  <label>作者 <input type="text" value={editAuthor} onChange={e => setEditAuthor(e.target.value)} placeholder="未知作者" /></label>
+                  <label>分类 <input type="text" value={editCategory} onChange={e => setEditCategory(e.target.value)} /></label>
+                  <label>版本标签 <input type="text" value={editVersionTag} onChange={e => setEditVersionTag(e.target.value)} placeholder="如：精校版" /></label>
+                  <label>
+                    文件编码（手动指定后点重新解析）
+                    <select value={editEncoding} onChange={e => setEditEncoding(e.target.value)}>
+                      <option value="">自动识别</option>
+                      <option value="UTF-8">UTF-8</option>
+                      <option value="GB18030">GB18030 / GBK</option>
+                      <option value="Big5">Big5</option>
+                      <option value="UTF-16LE">UTF-16LE</option>
+                      <option value="UTF-16BE">UTF-16BE</option>
+                    </select>
+                  </label>
+                  <label>自定义章节正则 <input type="text" value={editRegex} onChange={e => setEditRegex(e.target.value)} placeholder="留空使用默认规则" /></label>
+                  <label>简介 <textarea rows={3} value={editIntro} onChange={e => setEditIntro(e.target.value)} /></label>
+                </div>
+              </div>
+
+              <div className="modal-files-info">
+                <h4>关联原始文件（只读）</h4>
+                {detailModal.files.map(f => (
+                  <div key={f.id} className="file-info-row">
+                    <span>{f.relativePath}</span>
+                    <span>{formatBytes(f.fileSize)}</span>
+                    <span>{f.status}</span>
+                  </div>
+                ))}
+                {detailModal.book.parseError && (
+                  <div className="parse-error-banner">最近解析错误：{detailModal.book.parseError}</div>
+                )}
+              </div>
+            </div>
+            <div className="modal-footer">
+              <button type="button" className="btn-primary-sm" disabled={savingEdit} onClick={() => void handleSaveEdit()}>
+                {savingEdit ? '保存中...' : '保存修改'}
+              </button>
+              <button type="button" className="btn-ghost-sm" onClick={() => void handleReparseFromModal()}>重新解析</button>
+              <button type="button" className="btn-ghost-sm" onClick={() => void handleOpenBook(detailModal.book)}>立即阅读</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </section>
+  )
+}
