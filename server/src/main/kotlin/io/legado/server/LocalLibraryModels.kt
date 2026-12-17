@@ -65,6 +65,7 @@ data class LocalLibraryBookItem(
     val customTocRegex: String? = null,
     val fileMtime: Long = 0L,
     val contentHash: String? = null,
+    val contentVersion: Int = 1,
     val relativePath: String = "",
     val addedAt: Long = 0L,
     val updatedAt: Long = 0L,

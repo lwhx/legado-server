@@ -81,7 +81,33 @@ curl -s http://127.0.0.1:8080/healthz
 
 ---
 
-## 三、旧版本无缝升级教程
+## 三、旧版本无缝升级教程（含旧版 Docker 命名卷兼容）
+
+### 情况 A：原部署使用旧版 Docker 命名卷（`legado-data:/data`）
+
+早期版本的 `compose.server.yml` 默认使用命名卷 `legado-data:/data`，如果直接切换为 `./data:/data` 会挂载到一个全新的空目录。提供两种安全升级方案：
+
+- **方案 1（零迁移，直接沿用旧命名卷）**：旧版 `compose.server.yml` 声明了项目作用域命名卷 `legado-data`（Docker 实际卷名为 `<部署目录名>_legado-data`）。在**原部署目录**下直接使用内置的 `compose.legacy-volume.yml` 即可无缝挂载旧卷（若目录曾更名，先执行 `docker volume ls | grep legado-data` 查出原项目名，再加 `-p <原项目名>`）：
+  ```bash
+  docker compose -f compose.server.yml -f compose.legacy-volume.yml pull
+  docker compose -f compose.server.yml -f compose.legacy-volume.yml up -d
+  ```
+- **方案 2（推荐，将命名卷一次性迁移到宿主机 `./data` 目录）**：
+  ```bash
+  # 1. 停止旧容器并查看实际命名卷名称（常见为 <目录名>_legado-data）
+  docker compose stop
+  docker volume ls | grep legado-data
+  # 2. 创建宿主机目录并把命名卷内数据完整拷出（将 LEGACY_VOL 替换为上一步查到的实际卷名）
+  mkdir -p ./data ./books
+  LEGACY_VOL="legado-server_legado-data"
+  docker run --rm -v "${LEGACY_VOL}:/from:ro" -v "$(pwd)/data":/to alpine sh -c "cp -a /from/. /to/"
+  # 3. 确认 legado.sqlite 已存在后再使用新版 compose.server.yml 启动
+  ls -lh ./data/legado.sqlite
+  docker compose -f compose.server.yml pull
+  docker compose -f compose.server.yml up -d
+  ```
+
+### 情况 B：原部署已使用宿主机目录挂载（`./data:/data`）
 
 1. **手动额外备份一次数据目录**（推荐）：
 
@@ -90,11 +116,12 @@ docker compose stop
 cp -a ./data/legado.sqlite ./data/legado.sqlite.manual-$(date +%Y%m%d%H%M%S).bak
 ```
 
-> 说明：程序首次从旧版本数据库启动时，也会通过 SQLite `VACUUM INTO` 自动在 `./data/` 生成一份一致性快照备份 `legado.sqlite.pre-local-library-<timestamp>.bak`。
+> **强安全保障（Fail-Closed 备份）**：程序首次从旧版本 SQLite 数据库启动时，会在建表迁移前自动通过 `VACUUM INTO` 生成一致性快照备份 `legado.sqlite.pre-local-library-<timestamp>.bak`。**若备份因磁盘空间不足、目录只读或权限错误而失败，程序会立即中止自动迁移并退出，绝不破坏原有数据库。**
 
-2. **在 `docker-compose.yml` 中增加 `/books:/books:ro` 挂载并切换镜像**：
+2. **在 `docker-compose.yml` 中增加 `./books:/books:ro` 挂载并切换镜像**：
 
 ```bash
+chmod -R a+rX ./books
 docker compose pull
 docker compose up -d
 docker compose logs -f --tail=100

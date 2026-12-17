@@ -63,4 +63,6 @@ jobs:
 
       - name: Run Web Test Suite
         working-directory: web
-        run: npx tsx test/run-all.ts
+        run: |
+          npx tsx test/run-all.ts
+          npx tsx --test test/local-library.test.ts

@@ -7,26 +7,37 @@ import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.net.URLDecoder
 import java.nio.ByteBuffer
+import java.nio.CharBuffer
 import java.nio.channels.FileChannel
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
+import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 import java.util.zip.ZipFile
 
 /**
  * 本地书库高性能解析器：
- * - TXT：流式扫描建立**字节偏移量索引**（O(1) 内存、零正文写库），支持 UTF-8/BOM/GBK/GB18030/BIG5/UTF-16。
- * - EPUB：防 Zip 炸弹限制（总容量与条目数上限），支持保留正文图片与可重建章节缓存。
+ * - TXT：流式扫描建立**精确字节偏移量索引**（O(1) 内存、零正文写库），支持 UTF-8/BOM/GBK/GB18030/BIG5/UTF-16；
+ *   超长单章（超过 [MAX_INDEXED_CHAPTER_BYTES]）自动沿自然换行/字符边界安全分段，读取时流式解码零截断。
+ * - EPUB：防 Zip 炸弹限制（总容量与条目数上限），支持保留正文图片与带版本标记的可重建章节缓存。
  */
 object LocalLibraryParser {
 
     const val MAX_EPUB_UNCOMPRESSED_BYTES: Long = 256L * 1024 * 1024
     const val MAX_EPUB_ENTRIES: Int = 5000
     const val MAX_EPUB_SINGLE_ENTRY_BYTES: Long = 32L * 1024 * 1024
+    const val MAX_INDEXED_CHAPTER_BYTES: Long = 4L * 1024 * 1024
+    const val EPUB_VERSION_FILE: String = ".version"
+    const val EPUB_LAST_ACCESS_FILE: String = ".last_access"
+    private const val ENCODING_SAMPLE_BYTES: Int = 65536
+    private const val MAX_LINE_BUFFER_BYTES: Int = 256 * 1024
+    private const val READ_CHUNK_BYTES: Int = 1024 * 1024
     private const val FALLBACK_SPLIT_CHARS: Int = 4000
 
     /** 默认中文小说章节标题识别正则，覆盖需求所有示例格式。 */
@@ -75,11 +86,26 @@ object LocalLibraryParser {
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
-    /** 自动探测 TXT 文件编码（仅读取前 64KB 样本，零全文件内存占用）。 */
+    /**
+     * 自动探测 TXT 文件编码（仅读取前 64KB 样本 + 1 字节 EOF 哨兵，零全文件内存占用）。
+     *
+     * 使用流式 [java.nio.charset.CharsetDecoder] 配合 `endOfInput = isEof`，
+     * 当样本未到文件末尾时，末尾不完整的多字节前缀会停留在 `UNDERFLOW` 而不报畸形错误，
+     * 彻底杜绝固定截掉 N 字节导致多字节中文字符在样本边界被截断、进而误判为 GB18030 的问题。
+     */
     fun detectEncoding(file: Path, forcedEncoding: String? = null): DetectedEncoding {
-        val sample = ByteArray(65536)
-        val len = Files.newInputStream(file).use { it.read(sample) }.coerceAtLeast(0)
-        val bomBytes = detectBomLength(sample, len)
+        val probe = ByteArray(ENCODING_SAMPLE_BYTES + 1)
+        var totalRead = 0
+        Files.newInputStream(file).use { input ->
+            while (totalRead < probe.size) {
+                val n = input.read(probe, totalRead, probe.size - totalRead)
+                if (n <= 0) break
+                totalRead += n
+            }
+        }
+        val isEof = totalRead <= ENCODING_SAMPLE_BYTES
+        val len = totalRead.coerceAtMost(ENCODING_SAMPLE_BYTES)
+        val bomBytes = detectBomLength(probe, len)
 
         if (!forcedEncoding.isNullOrBlank()) {
             val cs = resolveCharset(forcedEncoding)
@@ -90,27 +116,25 @@ object LocalLibraryParser {
         }
 
         // 1. BOM 精确判定
-        if (len >= 3 && sample[0] == 0xEF.toByte() && sample[1] == 0xBB.toByte() && sample[2] == 0xBF.toByte()) {
+        if (len >= 3 && probe[0] == 0xEF.toByte() && probe[1] == 0xBB.toByte() && probe[2] == 0xBF.toByte()) {
             return DetectedEncoding(StandardCharsets.UTF_8, "UTF-8", 3)
         }
-        if (len >= 2 && sample[0] == 0xFE.toByte() && sample[1] == 0xFF.toByte()) {
+        if (len >= 2 && probe[0] == 0xFE.toByte() && probe[1] == 0xFF.toByte()) {
             return DetectedEncoding(StandardCharsets.UTF_16BE, "UTF-16BE", 2)
         }
-        if (len >= 2 && sample[0] == 0xFF.toByte() && sample[1] == 0xFE.toByte()) {
+        if (len >= 2 && probe[0] == 0xFF.toByte() && probe[1] == 0xFE.toByte()) {
             return DetectedEncoding(StandardCharsets.UTF_16LE, "UTF-16LE", 2)
         }
 
-        // 截掉末尾可能被截断的多字节尾巴（最多 4 字节）
-        val checkLen = if (len == sample.size) (len - 4).coerceAtLeast(0) else len
-
-        // 2. 无 BOM UTF-16 启发式检测（大量 0x00 字节集中在偶数或奇数位）
-        if (checkLen >= 16) {
+        // 2. 无 BOM UTF-16 启发式检测（仅使用偶数长度，避免跨字节对截断）
+        val evenLen = len - (len % 2)
+        if (evenLen >= 16) {
             var evenZeros = 0
             var oddZeros = 0
-            val pairs = checkLen / 2
+            val pairs = evenLen / 2
             for (i in 0 until pairs) {
-                if (sample[i * 2] == 0.toByte()) evenZeros++
-                if (sample[i * 2 + 1] == 0.toByte()) oddZeros++
+                if (probe[i * 2] == 0.toByte()) evenZeros++
+                if (probe[i * 2 + 1] == 0.toByte()) oddZeros++
             }
             if (oddZeros > pairs / 4 && evenZeros < pairs / 20) {
                 return DetectedEncoding(StandardCharsets.UTF_16LE, "UTF-16LE", 0)
@@ -120,19 +144,18 @@ object LocalLibraryParser {
             }
         }
 
-        // 3. 严格 UTF-8 校验
-        if (canDecodeStrictly(sample, checkLen, StandardCharsets.UTF_8)) {
+        // 3. 严格流式 UTF-8 校验（边界多字节字符自动对齐，绝不误伤中文）
+        if (decodeSampleStrictly(probe, len, StandardCharsets.UTF_8, endOfInput = isEof) != null) {
             return DetectedEncoding(StandardCharsets.UTF_8, "UTF-8", 0)
         }
 
         // 4. 尝试 GB18030（完全向下兼容 GBK / GB2312）
         val gb18030 = runCatching { Charset.forName("GB18030") }.getOrNull()
-        if (gb18030 != null && canDecodeStrictly(sample, checkLen, gb18030)) {
-            // 进一步区分 Big5 与 GB18030：GB18030 覆盖几乎所有字节对，统计常见简体/繁体字符得分
+        val gbText = gb18030?.let { decodeSampleStrictly(probe, len, it, endOfInput = isEof) }
+        if (gb18030 != null && gbText != null) {
             val big5 = runCatching { Charset.forName("Big5") }.getOrNull()
-            if (big5 != null && canDecodeStrictly(sample, checkLen, big5)) {
-                val gbText = String(sample, 0, checkLen, gb18030)
-                val b5Text = String(sample, 0, checkLen, big5)
+            val b5Text = big5?.let { decodeSampleStrictly(probe, len, it, endOfInput = isEof) }
+            if (big5 != null && b5Text != null) {
                 if (scoreChineseText(b5Text) > scoreChineseText(gbText) * 1.35) {
                     return DetectedEncoding(big5, "Big5", 0)
                 }
@@ -142,7 +165,7 @@ object LocalLibraryParser {
 
         // 5. 尝试 Big5
         val big5 = runCatching { Charset.forName("Big5") }.getOrNull()
-        if (big5 != null && canDecodeStrictly(sample, checkLen, big5)) {
+        if (big5 != null && decodeSampleStrictly(probe, len, big5, endOfInput = isEof) != null) {
             return DetectedEncoding(big5, "Big5", 0)
         }
 
@@ -174,17 +197,60 @@ object LocalLibraryParser {
         }
     }
 
-    private fun canDecodeStrictly(bytes: ByteArray, len: Int, charset: Charset): Boolean {
-        if (len <= 0) return true
+    /**
+     * 使用流式 [CharsetDecoder] 严格校验字节样本。
+     * 当 `endOfInput = false` 时，末尾尚未收齐的多字节字符前缀会停留在 `inBuf` 中返回 `UNDERFLOW` 而非报错；
+     * 当 `endOfInput = true` 时，任何截断字节均视为无效输入。
+     */
+    private fun decodeSampleStrictly(bytes: ByteArray, len: Int, charset: Charset, endOfInput: Boolean): String? {
+        if (len <= 0) return ""
         return try {
             val decoder = charset.newDecoder()
                 .onMalformedInput(CodingErrorAction.REPORT)
                 .onUnmappableCharacter(CodingErrorAction.REPORT)
-            decoder.decode(ByteBuffer.wrap(bytes, 0, len))
-            true
+            val inBuf = ByteBuffer.wrap(bytes, 0, len)
+            val outBuf = CharBuffer.allocate(8192)
+            val sb = StringBuilder(len)
+            while (true) {
+                val res = decoder.decode(inBuf, outBuf, endOfInput)
+                if (res.isError) return null
+                outBuf.flip()
+                sb.append(outBuf)
+                outBuf.clear()
+                if (res.isUnderflow) break
+            }
+            if (endOfInput) {
+                val flushRes = decoder.flush(outBuf)
+                if (flushRes.isError) return null
+                outBuf.flip()
+                sb.append(outBuf)
+            } else if (inBuf.remaining() > 4) {
+                // 正常多字节编码（UTF-8/GB18030/Big5）未完结前缀最多 3 字节
+                return null
+            }
+            sb.toString()
         } catch (_: Throwable) {
-            false
+            null
         }
+    }
+
+    /**
+     * 找到字节数组末尾**完整字符边界**的长度，避免在无换行超大行强制切块时截断多字节字符。
+     */
+    private fun safeBoundaryLength(bytes: ByteArray, len: Int, charset: Charset): Int {
+        if (len <= 4) return len
+        val decoder = charset.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPLACE)
+            .onUnmappableCharacter(CodingErrorAction.REPLACE)
+        val inBuf = ByteBuffer.wrap(bytes, 0, len)
+        val outBuf = CharBuffer.allocate(4096)
+        while (true) {
+            val res = decoder.decode(inBuf, outBuf, false)
+            outBuf.clear()
+            if (res.isUnderflow) break
+        }
+        val consumed = inBuf.position()
+        return if (consumed > 0) consumed else len
     }
 
     private val COMMON_ZH_CHARS = "的一是不了人我在有他这为之大来以个中上们到说国和地也子时道出而要于就下得可你年生自会那后能对着事其里所去行过家十用发天如然作方成者多日都三小军二无同么经法当起与好看学进种将还分此心前面又定见只主没公从"
@@ -204,12 +270,15 @@ object LocalLibraryParser {
 
     /**
      * 流式扫描 TXT 文件并建立**精确字节偏移量章节索引**。
-     * 不将完整正文写入内存或数据库，支持数十上百 MB 的大 TXT 文件。
+     * - 不将完整正文写入内存或数据库，支持数十上百 MB 的大 TXT 文件。
+     * - 单章字节数超过 [maxChapterBytes]（默认 4MB）时，自动按自然换行（无换行时按字符边界）
+     *   安全切分为 `章节名 (1/N)`、`章节名 (2/N)`…，确保阅读完整且不出现内存峰值或截断。
      */
     fun indexTxtFile(
         file: Path,
         forcedEncoding: String? = null,
         customTocRegex: String? = null,
+        maxChapterBytes: Long = MAX_INDEXED_CHAPTER_BYTES,
     ): IndexResult {
         val fileSize = Files.size(file)
         val detected = detectEncoding(file, forcedEncoding)
@@ -217,19 +286,43 @@ object LocalLibraryParser {
             runCatching { Regex(it, RegexOption.IGNORE_CASE) }.getOrNull()
         } ?: DEFAULT_CHAPTER_REGEX
 
+        val effectiveMaxBytes = maxChapterBytes.coerceAtLeast(64L * 1024L)
         val isUtf16Le = detected.charset == StandardCharsets.UTF_16LE
         val isUtf16Be = detected.charset == StandardCharsets.UTF_16BE
 
         val chapters = mutableListOf<IndexedChapter>()
-        var currentTitle: String? = null
-        var currentStartOffset: Long = detected.bomBytes.toLong()
-        var currentWordCount: Long = 0L
-        var totalWordCount: Long = 0L
+        data class PendingSegment(val startOffset: Long, val endOffset: Long, val wordCount: Long)
 
+        var currentTitle: String? = null
+        var currentSegStart: Long = detected.bomBytes.toLong()
+        var currentSegWordCount: Long = 0L
+        val currentChapterSegments = mutableListOf<PendingSegment>()
+        var totalWordCount: Long = 0L
         val headSample = StringBuilder()
 
-        // 逐行扫描回调：lineStart 为本行首字节偏移，lineEnd 为本行末尾（含换行符）偏移
-        fun handleLine(lineBytes: ByteArray, lineLen: Int, lineStart: Long, lineEnd: Long) {
+        fun flushChapter(title: String, chapterEndOffset: Long) {
+            if (chapterEndOffset > currentSegStart || currentChapterSegments.isEmpty()) {
+                currentChapterSegments.add(PendingSegment(currentSegStart, chapterEndOffset, currentSegWordCount))
+            }
+            val totalParts = currentChapterSegments.size
+            for ((partIdx, seg) in currentChapterSegments.withIndex()) {
+                val segTitle = if (totalParts > 1) "$title (${partIdx + 1}/$totalParts)" else title
+                chapters.add(
+                    IndexedChapter(
+                        index = chapters.size,
+                        title = segTitle,
+                        startOffset = seg.startOffset,
+                        endOffset = seg.endOffset,
+                        wordCount = seg.wordCount,
+                    )
+                )
+            }
+            currentChapterSegments.clear()
+            currentSegWordCount = 0L
+        }
+
+        // 逐行（或超长无换行块）扫描回调：lineStart 为首字节偏移，lineEnd 为末尾偏移
+        fun handleChunk(lineBytes: ByteArray, lineLen: Int, lineStart: Long, lineEnd: Long, isWholeLine: Boolean) {
             val rawLine = String(lineBytes, 0, lineLen, detected.charset)
             val cleanedLine = rawLine.trimEnd('\r', '\n')
             val trimmed = cleanedLine.trim()
@@ -239,39 +332,31 @@ object LocalLibraryParser {
             }
 
             val chars = countVisibleChars(trimmed)
+            val isTitleLine = isWholeLine && trimmed.isNotEmpty() && trimmed.length <= 80 && chapterRegex.matches(trimmed)
 
-            if (trimmed.isNotEmpty() && trimmed.length <= 80 && chapterRegex.matches(trimmed)) {
-                if (currentTitle != null) {
-                    chapters.add(
-                        IndexedChapter(
-                            index = chapters.size,
-                            title = currentTitle!!,
-                            startOffset = currentStartOffset,
-                            endOffset = lineStart,
-                            wordCount = currentWordCount,
-                        )
-                    )
-                } else if (currentWordCount > 0 && lineStart > currentStartOffset) {
-                    chapters.add(
-                        IndexedChapter(
-                            index = chapters.size,
-                            title = "前言",
-                            startOffset = currentStartOffset,
-                            endOffset = lineStart,
-                            wordCount = currentWordCount,
-                        )
-                    )
+            if (isTitleLine) {
+                val prevTitle = currentTitle
+                if (prevTitle != null) {
+                    flushChapter(prevTitle, lineStart)
+                } else if ((currentSegWordCount > 0 || currentChapterSegments.isNotEmpty()) && lineStart > currentSegStart) {
+                    flushChapter("前言", lineStart)
                 }
                 currentTitle = trimmed
-                currentStartOffset = lineEnd
-                currentWordCount = 0L
+                currentSegStart = lineEnd
+                currentSegWordCount = 0L
+                currentChapterSegments.clear()
             } else {
-                currentWordCount += chars
+                // 若当前段累计字节数加上本行会超过单段上限，先在 lineStart 处安全分段
+                if (lineStart > currentSegStart && (lineEnd - currentSegStart) > effectiveMaxBytes) {
+                    currentChapterSegments.add(PendingSegment(currentSegStart, lineStart, currentSegWordCount))
+                    currentSegStart = lineStart
+                    currentSegWordCount = 0L
+                }
+                currentSegWordCount += chars
                 totalWordCount += chars
             }
         }
 
-        // 流式按行读取精确字节位置
         BufferedInputStream(Files.newInputStream(file), 65536).use { input ->
             if (detected.bomBytes > 0) {
                 var skipped = 0
@@ -285,6 +370,18 @@ object LocalLibraryParser {
             val lineBuf = ByteArrayOutputStream(256)
             var offset: Long = detected.bomBytes.toLong()
             var lineStart: Long = offset
+
+            fun flushOversizedLineBuffer() {
+                val bytes = lineBuf.toByteArray()
+                val safeLen = safeBoundaryLength(bytes, bytes.size, detected.charset)
+                val chunkEnd = lineStart + safeLen
+                handleChunk(bytes, safeLen, lineStart, chunkEnd, isWholeLine = false)
+                lineBuf.reset()
+                if (safeLen < bytes.size) {
+                    lineBuf.write(bytes, safeLen, bytes.size - safeLen)
+                }
+                lineStart = chunkEnd
+            }
 
             if (isUtf16Le || isUtf16Be) {
                 val pair = ByteArray(2)
@@ -304,14 +401,16 @@ object LocalLibraryParser {
                     val isLf = if (isUtf16Le) (b0 == 0x0A && b1 == 0x00) else (b0 == 0x00 && b1 == 0x0A)
                     if (isLf) {
                         val bytes = lineBuf.toByteArray()
-                        handleLine(bytes, bytes.size, lineStart, offset)
+                        handleChunk(bytes, bytes.size, lineStart, offset, isWholeLine = true)
                         lineBuf.reset()
                         lineStart = offset
+                    } else if (lineBuf.size() >= MAX_LINE_BUFFER_BYTES) {
+                        flushOversizedLineBuffer()
                     }
                 }
                 if (lineBuf.size() > 0) {
                     val bytes = lineBuf.toByteArray()
-                    handleLine(bytes, bytes.size, lineStart, offset)
+                    handleChunk(bytes, bytes.size, lineStart, offset, isWholeLine = true)
                 }
             } else {
                 val chunk = ByteArray(65536)
@@ -325,34 +424,30 @@ object LocalLibraryParser {
                         offset++
                         if (b == 0x0A.toByte()) {
                             val bytes = lineBuf.toByteArray()
-                            handleLine(bytes, bytes.size, lineStart, offset)
+                            handleChunk(bytes, bytes.size, lineStart, offset, isWholeLine = true)
                             lineBuf.reset()
                             lineStart = offset
+                        } else if (lineBuf.size() >= MAX_LINE_BUFFER_BYTES) {
+                            flushOversizedLineBuffer()
                         }
                         i++
                     }
                 }
                 if (lineBuf.size() > 0) {
                     val bytes = lineBuf.toByteArray()
-                    handleLine(bytes, bytes.size, lineStart, offset)
+                    handleChunk(bytes, bytes.size, lineStart, offset, isWholeLine = true)
                 }
             }
         }
 
         // 收尾最后一章
-        if (currentTitle != null) {
-            chapters.add(
-                IndexedChapter(
-                    index = chapters.size,
-                    title = currentTitle!!,
-                    startOffset = currentStartOffset,
-                    endOffset = fileSize,
-                    wordCount = currentWordCount,
-                )
-            )
+        val finalTitle = currentTitle
+        if (finalTitle != null) {
+            flushChapter(finalTitle, fileSize)
         } else if (chapters.isEmpty()) {
-            // 无章节标题：流式按合理长度在换行处切分字节偏移
-            chapters.addAll(splitTxtByLength(file, detected, fileSize))
+            // 无章节标题：流式按合理长度切分字节偏移
+            currentChapterSegments.clear()
+            chapters.addAll(splitTxtByLength(file, detected, fileSize, effectiveMaxBytes))
             if (totalWordCount == 0L) {
                 totalWordCount = chapters.sumOf { it.wordCount }
             }
@@ -382,8 +477,13 @@ object LocalLibraryParser {
         )
     }
 
-    /** 无章节标题的 TXT，流式按约 4000 字在自然换行边界切分为多节，记录精确字节偏移。 */
-    private fun splitTxtByLength(file: Path, detected: DetectedEncoding, fileSize: Long): List<IndexedChapter> {
+    /** 无章节标题的 TXT，流式按约 4000 字（或单段字节上限）在自然换行/字符边界切分为多节，记录精确字节偏移。 */
+    private fun splitTxtByLength(
+        file: Path,
+        detected: DetectedEncoding,
+        fileSize: Long,
+        maxSegmentBytes: Long = MAX_INDEXED_CHAPTER_BYTES,
+    ): List<IndexedChapter> {
         val result = mutableListOf<IndexedChapter>()
         val isUtf16Le = detected.charset == StandardCharsets.UTF_16LE
         val isUtf16Be = detected.charset == StandardCharsets.UTF_16BE
@@ -397,6 +497,13 @@ object LocalLibraryParser {
                 while (s < detected.bomBytes && input.read() != -1) s++
             }
             val lineBuf = ByteArrayOutputStream(256)
+            fun maybeCut(atOffset: Long) {
+                if (atOffset > secStart && (secChars >= FALLBACK_SPLIT_CHARS || (atOffset - secStart) >= maxSegmentBytes)) {
+                    result.add(IndexedChapter(result.size, "第 ${result.size + 1} 节", secStart, atOffset, secChars))
+                    secStart = atOffset
+                    secChars = 0L
+                }
+            }
             if (isUtf16Le || isUtf16Be) {
                 while (true) {
                     val b0 = input.read()
@@ -414,11 +521,15 @@ object LocalLibraryParser {
                         val line = String(lineBuf.toByteArray(), detected.charset)
                         secChars += countVisibleChars(line)
                         lineBuf.reset()
-                        if (secChars >= FALLBACK_SPLIT_CHARS) {
-                            result.add(IndexedChapter(result.size, "第 ${result.size + 1} 节", secStart, offset, secChars))
-                            secStart = offset
-                            secChars = 0L
-                        }
+                        maybeCut(offset)
+                    } else if (lineBuf.size() >= MAX_LINE_BUFFER_BYTES) {
+                        val bytes = lineBuf.toByteArray()
+                        val safeLen = safeBoundaryLength(bytes, bytes.size, detected.charset)
+                        secChars += countVisibleChars(String(bytes, 0, safeLen, detected.charset))
+                        val cutOffset = offset - (bytes.size - safeLen)
+                        lineBuf.reset()
+                        if (safeLen < bytes.size) lineBuf.write(bytes, safeLen, bytes.size - safeLen)
+                        maybeCut(cutOffset)
                     }
                 }
             } else {
@@ -434,11 +545,15 @@ object LocalLibraryParser {
                             val line = String(lineBuf.toByteArray(), detected.charset)
                             secChars += countVisibleChars(line)
                             lineBuf.reset()
-                            if (secChars >= FALLBACK_SPLIT_CHARS) {
-                                result.add(IndexedChapter(result.size, "第 ${result.size + 1} 节", secStart, offset, secChars))
-                                secStart = offset
-                                secChars = 0L
-                            }
+                            maybeCut(offset)
+                        } else if (lineBuf.size() >= MAX_LINE_BUFFER_BYTES) {
+                            val bytes = lineBuf.toByteArray()
+                            val safeLen = safeBoundaryLength(bytes, bytes.size, detected.charset)
+                            secChars += countVisibleChars(String(bytes, 0, safeLen, detected.charset))
+                            val cutOffset = offset - (bytes.size - safeLen)
+                            lineBuf.reset()
+                            if (safeLen < bytes.size) lineBuf.write(bytes, safeLen, bytes.size - safeLen)
+                            maybeCut(cutOffset)
                         }
                     }
                 }
@@ -454,32 +569,110 @@ object LocalLibraryParser {
         return result
     }
 
-    /** 根据字节偏移量从原始 TXT 文件 O(1) 读取单章正文。 */
+    /**
+     * 根据字节偏移量从原始 TXT 文件流式分块读取完整章节正文。
+     * 绝不做 16MB 静默截断，使用流式 [CharsetDecoder] 处理任意跨块多字节字符边界，保证正文 100% 完整。
+     */
     fun readTxtChapter(file: Path, startOffset: Long, endOffset: Long, encoding: String): String {
         val fileSize = Files.size(file)
         val safeStart = startOffset.coerceIn(0L, fileSize)
         val safeEnd = endOffset.coerceIn(safeStart, fileSize)
-        val length = (safeEnd - safeStart).coerceAtMost(16L * 1024 * 1024).toInt()
-        if (length <= 0) return ""
+        val totalBytes = safeEnd - safeStart
+        if (totalBytes <= 0L) return ""
 
-        val buffer = ByteBuffer.allocate(length)
+        val charset = resolveCharset(encoding.ifBlank { "UTF-8" })
+        val decoder = charset.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPLACE)
+            .onUnmappableCharacter(CodingErrorAction.REPLACE)
+
+        val bufSize = totalBytes.coerceAtMost(READ_CHUNK_BYTES.toLong()).toInt().coerceAtLeast(4096)
+        val byteBuf = ByteBuffer.allocate(bufSize + 16)
+        val charBuf = CharBuffer.allocate(bufSize.coerceAtMost(262144))
+        val sb = StringBuilder(totalBytes.coerceAtMost(64L * 1024 * 1024).toInt())
+
         FileChannel.open(file, StandardOpenOption.READ).use { channel ->
             channel.position(safeStart)
-            while (buffer.hasRemaining()) {
-                val r = channel.read(buffer)
-                if (r <= 0) break
+            var remaining = totalBytes
+            while (remaining > 0L) {
+                val maxRead = remaining.coerceAtMost(byteBuf.remaining().toLong()).toInt()
+                val oldLimit = byteBuf.limit()
+                byteBuf.limit(byteBuf.position() + maxRead)
+                val read = channel.read(byteBuf)
+                byteBuf.limit(oldLimit)
+                if (read <= 0) break
+                remaining -= read
+
+                byteBuf.flip()
+                val isLast = remaining == 0L
+                while (true) {
+                    val res = decoder.decode(byteBuf, charBuf, isLast)
+                    charBuf.flip()
+                    sb.append(charBuf)
+                    charBuf.clear()
+                    if (res.isUnderflow) break
+                }
+                byteBuf.compact()
+            }
+            // Flush decoder tail
+            byteBuf.flip()
+            if (byteBuf.hasRemaining()) {
+                decoder.decode(byteBuf, charBuf, true)
+                charBuf.flip()
+                sb.append(charBuf)
+                charBuf.clear()
+            }
+            while (true) {
+                val res = decoder.flush(charBuf)
+                charBuf.flip()
+                sb.append(charBuf)
+                charBuf.clear()
+                if (res.isUnderflow) break
             }
         }
-        val bytes = buffer.array()
-        val actualLen = buffer.position()
-        val charset = resolveCharset(encoding.ifBlank { "UTF-8" })
-        val raw = String(bytes, 0, actualLen, charset)
-        return raw.replace("\r\n", "\n").replace("\r", "\n").trim()
+        return sb.toString().replace("\r\n", "\n").replace("\r", "\n").trim()
+    }
+
+    /** 检查 EPUB 缓存目录的版本标记是否与当前书籍 `content_version` 一致。 */
+    fun isEpubCacheValid(epubCacheDir: Path, expectedVersion: Int): Boolean {
+        val vf = epubCacheDir.resolve(EPUB_VERSION_FILE)
+        if (!Files.isRegularFile(vf)) return false
+        return runCatching { Files.readString(vf, StandardCharsets.UTF_8).trim().toIntOrNull() == expectedVersion }
+            .getOrDefault(false)
+    }
+
+    /** 刷新 EPUB 缓存目录的最近访问时间标记（用于 LRU 淘汰，节流避免频繁写盘）。 */
+    fun touchEpubCacheAccess(epubCacheDir: Path, now: Long = System.currentTimeMillis()) {
+        runCatching {
+            if (!Files.isDirectory(epubCacheDir)) return
+            val marker = epubCacheDir.resolve(EPUB_LAST_ACCESS_FILE)
+            if (Files.isRegularFile(marker)) {
+                val prevMtime = Files.getLastModifiedTime(marker).toMillis()
+                if (now - prevMtime < 60_000L) return
+            }
+            Files.writeString(marker, now.toString(), StandardCharsets.UTF_8)
+        }
+    }
+
+    private fun clearDirectoryContents(dir: Path) {
+        if (!Files.exists(dir)) return
+        runCatching {
+            Files.walkFileTree(dir, object : SimpleFileVisitor<Path>() {
+                override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                    Files.deleteIfExists(file)
+                    return FileVisitResult.CONTINUE
+                }
+                override fun postVisitDirectory(d: Path, exc: java.io.IOException?): FileVisitResult {
+                    if (d != dir) Files.deleteIfExists(d)
+                    return FileVisitResult.CONTINUE
+                }
+            })
+        }
     }
 
     /**
      * 安全解析 EPUB（防 Zip 炸弹：总容量上限 256MB、条目数上限 5000、单条上限 32MB）。
-     * - 章节缓存落盘至 `epubCacheDir/chapters/<index>.txt`（可随时清理并重建）。
+     * - 写入前先清空旧缓存目录，防止文件更新后残留旧章节或旧图片。
+     * - 章节缓存落盘至 `epubCacheDir/chapters/<index>.txt`（并记录 `.version` 与 `.last_access`）。
      * - 正文图片提取至 `epubCacheDir/assets/<name>`，并在正文中保留 `<img src="...">`。
      */
     fun indexEpubFile(
@@ -487,6 +680,7 @@ object LocalLibraryParser {
         file: Path,
         epubCacheDir: Path,
         extractCover: Boolean = true,
+        contentVersion: Int = 1,
     ): IndexResult {
         ZipFile(file.toFile(), StandardCharsets.UTF_8).use { zip ->
             val entryMap = LinkedHashMap<String, java.util.zip.ZipEntry>()
@@ -632,7 +826,9 @@ object LocalLibraryParser {
                 }
             }
 
-            // 去重连续指向同一文件的目录条目（保持章节顺序且不丢失）
+            // 清理旧版本缓存后再写入新章节与图片，防止更新后的 EPUB 残留旧文件
+            Files.createDirectories(epubCacheDir)
+            clearDirectoryContents(epubCacheDir)
             val chaptersDir = epubCacheDir.resolve("chapters")
             val assetsDir = epubCacheDir.resolve("assets")
             Files.createDirectories(chaptersDir)
@@ -680,6 +876,9 @@ object LocalLibraryParser {
                 indexedChapters.add(IndexedChapter(0, "正文", 0L, emptyText.length.toLong(), emptyText.length.toLong(), null))
             }
 
+            Files.writeString(epubCacheDir.resolve(EPUB_VERSION_FILE), contentVersion.toString(), StandardCharsets.UTF_8)
+            Files.writeString(epubCacheDir.resolve(EPUB_LAST_ACCESS_FILE), System.currentTimeMillis().toString(), StandardCharsets.UTF_8)
+
             return IndexResult(
                 title = title,
                 author = author,
@@ -693,16 +892,23 @@ object LocalLibraryParser {
         }
     }
 
-    /** 按需从原始 EPUB 文件重建单章内容（当章节缓存被清理时调用）。 */
+    /** 按需从原始 EPUB 文件重建单章内容（当章节缓存被清理或版本过期时调用）。 */
     fun readEpubChapterOnDemand(
         bookId: String,
         file: Path,
         chapterIndex: Int,
         epubHref: String,
         epubCacheDir: Path,
+        expectedVersion: Int = 1,
     ): String {
+        if (!isEpubCacheValid(epubCacheDir, expectedVersion)) {
+            Files.createDirectories(epubCacheDir)
+            clearDirectoryContents(epubCacheDir)
+            Files.writeString(epubCacheDir.resolve(EPUB_VERSION_FILE), expectedVersion.toString(), StandardCharsets.UTF_8)
+        }
         val cacheFile = epubCacheDir.resolve("chapters").resolve("$chapterIndex.txt")
         if (Files.isRegularFile(cacheFile)) {
+            touchEpubCacheAccess(epubCacheDir)
             return Files.readString(cacheFile, StandardCharsets.UTF_8)
         }
         val assetsDir = epubCacheDir.resolve("assets")
@@ -735,6 +941,8 @@ object LocalLibraryParser {
             )
             Files.createDirectories(cacheFile.parent)
             Files.writeString(cacheFile, content, StandardCharsets.UTF_8)
+            Files.writeString(epubCacheDir.resolve(EPUB_VERSION_FILE), expectedVersion.toString(), StandardCharsets.UTF_8)
+            touchEpubCacheAccess(epubCacheDir)
             return content
         }
     }
@@ -766,7 +974,7 @@ object LocalLibraryParser {
                 .getOrDefault(rawSrc)
             val fullZipPath = normalizeZipPath(chapterBaseDir + decoded)
             val assetName = extractedAssets.getOrPut(fullZipPath) {
-                val imgBytes = readZipEntry(fullZipPath) ?: return@getOrPut ""
+                val imgBytes = readEntryBytesSafe(readZipEntry, fullZipPath) ?: return@getOrPut ""
                 if (imgBytes.isEmpty()) return@getOrPut ""
                 val ext = fullZipPath.substringAfterLast('.', "jpg").lowercase()
                     .takeIf { it in setOf("jpg", "jpeg", "png", "gif", "webp", "svg") } ?: "jpg"
@@ -790,7 +998,7 @@ object LocalLibraryParser {
         doc.select("script, style, link, meta, head, title").remove()
         doc.select("br").append("\\n")
         doc.select("p, div, h1, h2, h3, h4, h5, h6, tr, li, blockquote, section, article").prepend("\\n")
-        val raw = doc.body()?.text() ?: doc.text()
+        val raw = doc.body().text()
         var text = raw.replace("\\n", "\n")
             .lines()
             .map { it.trim() }
@@ -801,6 +1009,9 @@ object LocalLibraryParser {
         }
         return title to text
     }
+
+    private fun readEntryBytesSafe(reader: (String) -> ByteArray?, path: String): ByteArray? =
+        runCatching { reader(path) }.getOrNull()
 
     private fun countVisibleChars(text: String): Long {
         var count = 0L
