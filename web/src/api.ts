@@ -1,6 +1,8 @@
 import {
   putOfflineChapter,
   getOfflineChapter,
+  invalidateOfflineBookIfVersionChanged,
+  type ChapterVersionMeta,
   saveShelfSnapshot,
   getShelfSnapshot,
   enqueueOfflineProgress,
@@ -35,7 +37,8 @@ export type LocalSearchResponse = { items: LocalSearchHit[]; total: number; trun
 export type ExploreSourceItem = { id: string; name: string; group?: string | null; enabled: boolean }
 export type ExploreCategory = { title: string; url?: string | null; subCategories: ExploreCategory[] }
 export type BookDetails = { sourceId: string; name: string; author?: string; intro?: string; coverUrl?: string; tocUrl: string; bookKind?: string; alternateSources?: SearchResult[]; variables?: Record<string, string> }
-export type Chapter = { index: number; title: string; url: string }
+export type Chapter = { index: number; title: string; url: string; contentVersion?: number; tocRevision?: string }
+export type ChapterContentResponse = { title?: string; content: string; contentVersion?: number; tocRevision?: string; fromOfflineCache?: boolean }
 export type ReadingProgress = { sourceId: string; bookUrl: string; chapterUrl: string; chapterIndex: number; scrollPosition: number; updatedAt: number; positionMs?: number | null; bookKind?: string }
 /**
  * 一条书签（与备份包 `bookmark.json` 同构）。
@@ -316,8 +319,8 @@ export type NetworkImportPreview = {
 export type LocalBookImportItem = { filename: string; success: boolean; bookUrl?: string; name?: string; author?: string; totalChapters: number; error?: string }
 export type LocalBookImportResponse = { total: number; imported: number; failed: number; results: LocalBookImportItem[] }
 /** 单本本地书的重新解析结果。`status` 取 `reparsed` / `skipped` / `failed`。 */
-export type LocalReparseItem = { bookUrl: string; name: string; chapters: number; status: 'reparsed' | 'skipped' | 'failed'; error?: string | null }
-export type LocalReparseResponse = { total: number; reparsed: number; skipped: number; failed: number; chapters: number; items: LocalReparseItem[] }
+export type LocalReparseItem = { bookUrl: string; name: string; chapters: number; status: 'reparsed' | 'queued' | 'skipped' | 'failed'; error?: string | null; taskId?: string | null }
+export type LocalReparseResponse = { total: number; reparsed: number; skipped: number; failed: number; chapters: number; items: LocalReparseItem[]; queued?: number }
 /** 订阅条目（对齐开源阅读 RuleSub）。type：0 书源 / 1 订阅源 / 2 替换规则；updateInterval 单位小时。 */
 export type SourceSubscription = { id: number; url: string; enabled: boolean; createdAt: number; updatedAt: number; lastSuccessAt?: number; lastAttemptAt?: number; lastError?: string; lastImported: number; contentHash?: string; name?: string; type?: number; autoUpdate?: boolean; updateInterval?: number }
 export type SubscriptionWrite = { url: string; enabled?: boolean; name?: string; type?: number; autoUpdate?: boolean; updateInterval?: number }
@@ -587,6 +590,28 @@ let csrfToken: string | null = null
 export const setCsrfToken = (token: string | null) => { csrfToken = token }
 export const getCsrfToken = (): string | null => csrfToken
 
+export class ApiHttpError extends Error {
+  status: number
+  code?: string
+  constructor(message: string, status: number, code?: string) {
+    super(message)
+    this.name = 'ApiHttpError'
+    this.status = status
+    this.code = code
+  }
+}
+
+function isAbortError(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as { name?: string }).name === 'AbortError')
+}
+
+function isOfflineNetworkError(err: unknown): boolean {
+  if (err instanceof ApiHttpError || isAbortError(err)) return false
+  if (err instanceof TypeError) return true
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return true
+  return false
+}
+
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers)
   if (init.body) headers.set('Content-Type', 'application/json')
@@ -594,8 +619,8 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   headers.set('Accept-Language', getCurrentLocale())
   const response = await fetch(path, { ...init, headers, credentials: 'same-origin' })
   if (!response.ok) {
-    const body = await response.json().catch(() => ({ message: response.statusText })) as { message?: string }
-    throw new Error(body.message ?? i18n.t('toast.requestFailed', '请求失败'))
+    const body = await response.json().catch(() => ({ message: response.statusText })) as { code?: string; message?: string }
+    throw new ApiHttpError(body.message ?? i18n.t('toast.requestFailed', '请求失败'), response.status, body.code)
   }
   return response.status === 204 ? undefined as T : response.json() as Promise<T>
 }
@@ -862,18 +887,58 @@ export const api = {
         : '/api/books/images/cache?all=true',
       { method: 'DELETE' },
     ),
-  content: async (sourceId: string, chapterUrl: string, bookUrl?: string, signal?: AbortSignal) => {
+  content: async (
+    sourceId: string,
+    chapterUrl: string,
+    bookUrl?: string,
+    signal?: AbortSignal,
+    version?: ChapterVersionMeta,
+  ): Promise<ChapterContentResponse> => {
+    if (signal?.aborted) {
+      const abortErr = new Error('The operation was aborted.')
+      abortErr.name = 'AbortError'
+      throw abortErr
+    }
     try {
-      const res = await request<{ title?: string; content: string }>('/api/books/content', { method: 'POST', body: JSON.stringify({ sourceId, chapterUrl, bookUrl }), signal })
+      const res = await request<ChapterContentResponse>('/api/books/content', {
+        method: 'POST',
+        body: JSON.stringify({ sourceId, chapterUrl, bookUrl }),
+        signal,
+      })
+      const effectiveVersion: ChapterVersionMeta | undefined =
+        (res?.contentVersion ?? version?.contentVersion) !== undefined || (res?.tocRevision ?? version?.tocRevision)
+          ? {
+              contentVersion: res?.contentVersion ?? version?.contentVersion,
+              tocRevision: res?.tocRevision ?? version?.tocRevision,
+            }
+          : undefined
       if (res?.content && bookUrl) {
-        void putOfflineChapter(sourceId, bookUrl, chapterUrl, res.title || null, res.content)
+        if (effectiveVersion) {
+          await invalidateOfflineBookIfVersionChanged(sourceId, bookUrl, effectiveVersion).catch(() => 0)
+        }
+        await putOfflineChapter(sourceId, bookUrl, chapterUrl, res.title || null, res.content, effectiveVersion).catch(() => undefined)
       }
-      return res
+      return {
+        ...res,
+        contentVersion: effectiveVersion?.contentVersion,
+        tocRevision: effectiveVersion?.tocRevision,
+        fromOfflineCache: false,
+      }
     } catch (err) {
+      // 主动取消或明确服务端 HTTP 错误绝不静默回退到旧缓存
+      if (signal?.aborted || !isOfflineNetworkError(err)) {
+        throw err
+      }
       if (bookUrl) {
-        const offline = await getOfflineChapter(sourceId, bookUrl, chapterUrl)
+        const offline = await getOfflineChapter(sourceId, bookUrl, chapterUrl, version).catch(() => null)
         if (offline && offline.content) {
-          return { title: offline.title ?? undefined, content: offline.content }
+          return {
+            title: offline.title ?? undefined,
+            content: offline.content,
+            contentVersion: offline.contentVersion,
+            tocRevision: offline.tocRevision,
+            fromOfflineCache: true,
+          }
         }
       }
       throw err

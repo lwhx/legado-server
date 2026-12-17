@@ -6,6 +6,11 @@
 
 import { clearMangaManifests } from './mangaOffline'
 
+export interface ChapterVersionMeta {
+  contentVersion?: number
+  tocRevision?: string
+}
+
 export interface OfflineChapterRecord {
   key: string // `${sourceId}::${bookUrl}::${chapterUrl}`
   sourceId: string
@@ -13,6 +18,8 @@ export interface OfflineChapterRecord {
   chapterUrl: string
   title: string | null
   content: string
+  contentVersion?: number
+  tocRevision?: string
   cachedAt: number
   byteSize: number
 }
@@ -66,19 +73,36 @@ function makeChapterKey(sourceId: string, bookUrl: string, chapterUrl: string): 
   return `${sourceId}::${bookUrl}::${chapterUrl}`
 }
 
+function hasVersionMeta(meta?: ChapterVersionMeta): boolean {
+  return Boolean(meta && (meta.contentVersion !== undefined || Boolean(meta.tocRevision)))
+}
+
+function recordMatchesVersion(record: OfflineChapterRecord, expected?: ChapterVersionMeta): boolean {
+  if (!hasVersionMeta(expected)) return true
+  if (expected?.contentVersion !== undefined && record.contentVersion !== expected.contentVersion) {
+    return false
+  }
+  if (expected?.tocRevision && record.tocRevision !== expected.tocRevision) {
+    return false
+  }
+  return true
+}
+
 /**
- * Saves a chapter to client-side IndexedDB offline pool
+ * Saves a chapter to client-side IndexedDB offline pool (carrying optional contentVersion/tocRevision metadata)
  */
 export async function putOfflineChapter(
   sourceId: string,
   bookUrl: string,
   chapterUrl: string,
   title: string | null,
-  content: string
+  content: string,
+  versionOrLegacy?: ChapterVersionMeta | string
 ): Promise<void> {
   const db = await openDb()
   const key = makeChapterKey(sourceId, bookUrl, chapterUrl)
   const byteSize = new Blob([content]).size
+  const version = versionOrLegacy && typeof versionOrLegacy === 'object' ? versionOrLegacy : undefined
   const record: OfflineChapterRecord = {
     key,
     sourceId,
@@ -86,6 +110,8 @@ export async function putOfflineChapter(
     chapterUrl,
     title,
     content,
+    contentVersion: version?.contentVersion,
+    tocRevision: version?.tocRevision,
     cachedAt: Date.now(),
     byteSize,
   }
@@ -116,13 +142,15 @@ export async function putOfflineChapter(
 }
 
 /**
- * Retrieves a chapter from client-side IndexedDB offline pool
+ * Retrieves a chapter from client-side IndexedDB offline pool.
+ * When expectedVersion is supplied, returns null if cached version/tocRevision does not match.
  */
 export async function getOfflineChapter(
   sourceId: string,
   bookUrl: string,
-  chapterUrl: string
-): Promise<{ title: string | null; content: string } | null> {
+  chapterUrl: string,
+  expectedVersion?: ChapterVersionMeta
+): Promise<{ title: string | null; content: string; contentVersion?: number; tocRevision?: string } | null> {
   const db = await openDb()
   const key = makeChapterKey(sourceId, bookUrl, chapterUrl)
 
@@ -133,8 +161,13 @@ export async function getOfflineChapter(
       const req = store.get(key)
       req.onsuccess = () => {
         const record = req.result as OfflineChapterRecord | undefined
-        if (record && record.content) {
-          resolve({ title: record.title, content: record.content })
+        if (record && record.content && recordMatchesVersion(record, expectedVersion)) {
+          resolve({
+            title: record.title,
+            content: record.content,
+            contentVersion: record.contentVersion,
+            tocRevision: record.tocRevision,
+          })
         } else {
           resolve(null)
         }
@@ -151,7 +184,8 @@ export async function getOfflineChapter(
  */
 export async function getOfflineChaptersSet(
   sourceId: string,
-  bookUrl: string
+  bookUrl: string,
+  expectedVersion?: ChapterVersionMeta
 ): Promise<Set<string>> {
   const db = await openDb()
 
@@ -168,12 +202,54 @@ export async function getOfflineChaptersSet(
         const cursor = req.result
         if (cursor) {
           const record = cursor.value as OfflineChapterRecord
-          if (record && record.chapterUrl) {
+          if (record && record.chapterUrl && recordMatchesVersion(record, expectedVersion)) {
             result.add(record.chapterUrl)
           }
           cursor.continue()
         } else {
           resolve(result)
+        }
+      }
+      req.onerror = () => reject(req.error)
+    } catch (err) {
+      reject(err)
+    }
+  })
+}
+
+/**
+ * Removes cached chapters of a book whose stored contentVersion/tocRevision does not match the active version.
+ */
+export async function invalidateOfflineBookIfVersionChanged(
+  sourceId: string,
+  bookUrl: string,
+  activeVersion?: ChapterVersionMeta
+): Promise<number> {
+  if (!hasVersionMeta(activeVersion)) return 0
+  const db = await openDb()
+
+  return new Promise((resolve, reject) => {
+    try {
+      const tx = db.transaction(STORE_CHAPTERS, 'readwrite')
+      const store = tx.objectStore(STORE_CHAPTERS)
+      const index = store.index('by_book')
+      const range = IDBKeyRange.only([sourceId, bookUrl])
+      const req = index.openCursor(range)
+      const staleKeys: IDBValidKey[] = []
+
+      req.onsuccess = () => {
+        const cursor = req.result
+        if (cursor) {
+          const record = cursor.value as OfflineChapterRecord
+          if (record && !recordMatchesVersion(record, activeVersion)) {
+            staleKeys.push(cursor.primaryKey ?? record.key)
+          }
+          cursor.continue()
+        } else {
+          for (const key of staleKeys) {
+            store.delete(key)
+          }
+          resolve(staleKeys.length)
         }
       }
       req.onerror = () => reject(req.error)
@@ -415,12 +491,18 @@ export async function flushOfflineProgress(
 export async function downloadChaptersToOffline(
   sourceId: string,
   bookUrl: string,
-  chapters: Array<{ index: number; title: string; url: string }>,
-  fetchChapterContent: (chapterUrl: string) => Promise<{ title?: string | null; content: string }>,
+  chapters: Array<{ index: number; title: string; url: string; contentVersion?: number; tocRevision?: string }>,
+  fetchChapterContent: (chapterUrl: string) => Promise<{ title?: string | null; content: string; contentVersion?: number; tocRevision?: string }>,
   onProgress?: (completed: number, total: number) => void,
   signal?: AbortSignal
 ): Promise<{ successful: number; failed: number }> {
-  const existingSet = await getOfflineChaptersSet(sourceId, bookUrl)
+  const firstVer: ChapterVersionMeta | undefined = chapters[0] && (chapters[0].contentVersion !== undefined || chapters[0].tocRevision)
+    ? { contentVersion: chapters[0].contentVersion, tocRevision: chapters[0].tocRevision }
+    : undefined
+  if (firstVer) {
+    await invalidateOfflineBookIfVersionChanged(sourceId, bookUrl, firstVer).catch(() => 0)
+  }
+  const existingSet = await getOfflineChaptersSet(sourceId, bookUrl, firstVer)
   const remaining = chapters.filter((c) => !existingSet.has(c.url))
   const total = remaining.length
 
@@ -444,7 +526,14 @@ export async function downloadChaptersToOffline(
       try {
         const result = await fetchChapterContent(item.url)
         if (result && result.content) {
-          await putOfflineChapter(sourceId, bookUrl, item.url, result.title || item.title, result.content)
+          const ver: ChapterVersionMeta | undefined =
+            (result.contentVersion ?? item.contentVersion) !== undefined || (result.tocRevision ?? item.tocRevision)
+              ? {
+                  contentVersion: result.contentVersion ?? item.contentVersion,
+                  tocRevision: result.tocRevision ?? item.tocRevision,
+                }
+              : undefined
+          await putOfflineChapter(sourceId, bookUrl, item.url, result.title || item.title, result.content, ver)
           successful++
         } else {
           failed++

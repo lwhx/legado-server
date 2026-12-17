@@ -37,7 +37,9 @@ import { READER_STORAGE_KEY } from './readerSnapshot'
 import {
   downloadChaptersToOffline,
   getOfflineChaptersSet,
+  invalidateOfflineBookIfVersionChanged,
   putOfflineChapter,
+  type ChapterVersionMeta,
 } from './offlineStorage'
 import { splitIllustrationSegments, stripIllustrations } from './inlineIllustrations'
 import type { IllustrationContext } from './inlineIllustrations'
@@ -45,6 +47,16 @@ import { IllustrationLightbox, InlineIllustration } from './ReaderIllustration'
 import { isLocalBook } from './localBook'
 
 export type OpenBook = { details: BookDetails; bookUrl: string; chapters: Chapter[]; progress?: ReadingProgress; bookKind?: string }
+
+function chapterVersionMeta(ch?: Chapter): ChapterVersionMeta | undefined {
+  if (!ch || (ch.contentVersion === undefined && !ch.tocRevision)) return undefined
+  return { contentVersion: ch.contentVersion, tocRevision: ch.tocRevision }
+}
+
+function chapterCacheKey(ch: Chapter): string {
+  if (ch.contentVersion === undefined && !ch.tocRevision) return ch.url
+  return `${ch.url}::v${ch.contentVersion ?? ''}::${ch.tocRevision ?? ''}`
+}
 
 /**
  * 滚动排障用的渲染采样开关（localStorage: `legado-scroll-debug` = '1'）。
@@ -412,8 +424,10 @@ export function ReaderScreen({ openBook, startIndex, settings, onSettingsChange,
   const httpAudioEngineRef = useRef<HttpAudioTtsEngine | null>(null)
   const wakeLockRef = useRef<WakeLockSentinel | null>(null)
   const preloadedContentRef = useRef(new Map<string, string>())
-  /** 正在回源的章节正文（url → Promise），用于让并发请求共用同一次加载。 */
+  /** 正在回源的章节正文（versioned key → Promise），用于让并发请求共用同一次加载。 */
   const contentLoadsRef = useRef(new Map<string, Promise<string | null>>())
+  /** 防止离线模式下连续翻章重复弹出「正在阅读已缓存内容」提示。 */
+  const offlineCacheNotifiedRef = useRef(false)
   const lastScrollYRef = useRef(0)
   /** 最近一次非零滚动方向（+1 向下 / -1 向上）；用于判定「向后收敛章节」是否被允许。 */
   const scrollDirectionRef = useRef(0)
@@ -529,7 +543,24 @@ export function ReaderScreen({ openBook, startIndex, settings, onSettingsChange,
     if (currentBook.chapters.length <= 1) {
       void api.chapters(currentBook.details.sourceId, currentBook.bookUrl)
         .then(latestChapters => {
-          if (latestChapters.length > currentBook.chapters.length) {
+          const curFirst = currentBook.chapters[0]
+          const nextFirst = latestChapters[0]
+          const versionChanged = Boolean(
+            nextFirst && (
+              nextFirst.contentVersion !== curFirst?.contentVersion ||
+              nextFirst.tocRevision !== curFirst?.tocRevision
+            )
+          )
+          if (latestChapters.length > currentBook.chapters.length || (latestChapters.length > 0 && versionChanged)) {
+            if (versionChanged) {
+              preloadedContentRef.current.clear()
+              contentLoadsRef.current.clear()
+              void invalidateOfflineBookIfVersionChanged(
+                currentBook.details.sourceId,
+                currentBook.bookUrl,
+                chapterVersionMeta(nextFirst),
+              ).catch(() => 0)
+            }
             setCurrentBook(prev => ({ ...prev, chapters: latestChapters }))
           }
         })
@@ -537,13 +568,31 @@ export function ReaderScreen({ openBook, startIndex, settings, onSettingsChange,
     }
   }, [currentBook.bookUrl, currentBook.chapters.length, currentBook.details.sourceId])
 
+  const activeBookVersion = useMemo(
+    () => chapterVersionMeta(currentBook.chapters[0]),
+    [currentBook.chapters],
+  )
+  const activeBookVersionKey = `${currentBook.details.sourceId}::${currentBook.bookUrl}::v${activeBookVersion?.contentVersion ?? ''}::${activeBookVersion?.tocRevision ?? ''}`
+
+  useEffect(() => {
+    preloadedContentRef.current.clear()
+    contentLoadsRef.current.clear()
+    if (activeBookVersion) {
+      void invalidateOfflineBookIfVersionChanged(
+        currentBook.details.sourceId,
+        currentBook.bookUrl,
+        activeBookVersion,
+      ).catch(() => 0)
+    }
+  }, [activeBookVersionKey, activeBookVersion, currentBook.bookUrl, currentBook.details.sourceId])
+
   // Sync cache status with bookshelf and local IndexedDB
   const syncCacheStatus = useCallback(async () => {
     try {
       const [shelf, cachedUrlsRes, localOfflineSet] = await Promise.all([
         api.bookshelf().catch(() => []),
         api.getCachedChapters(currentBook.details.sourceId, currentBook.bookUrl).catch(() => null),
-        getOfflineChaptersSet(currentBook.details.sourceId, currentBook.bookUrl).catch(() => new Set<string>()),
+        getOfflineChaptersSet(currentBook.details.sourceId, currentBook.bookUrl, activeBookVersion).catch(() => new Set<string>()),
       ])
 
       const mergedSet = new Set<string>(localOfflineSet)
@@ -790,18 +839,19 @@ export function ReaderScreen({ openBook, startIndex, settings, onSettingsChange,
   const loadChapterText = useCallback((index: number): Promise<string | null> => {
     const target = currentBook.chapters[index]
     if (!target) return Promise.resolve(null)
-    const cached = preloadedContentRef.current.get(target.url)
+    const cacheKey = chapterCacheKey(target)
+    const cached = preloadedContentRef.current.get(cacheKey)
     if (cached !== undefined) return Promise.resolve(cached)
-    const inflight = contentLoadsRef.current.get(target.url)
+    const inflight = contentLoadsRef.current.get(cacheKey)
     if (inflight) return inflight
-    const task = api.content(currentBook.details.sourceId, target.url, currentBook.bookUrl)
+    const task = api.content(currentBook.details.sourceId, target.url, currentBook.bookUrl, undefined, chapterVersionMeta(target))
       .then(result => {
-        preloadedContentRef.current.set(target.url, result.content)
+        preloadedContentRef.current.set(cacheKey, result.content)
         return result.content
       })
       .catch(() => null)
-      .finally(() => { contentLoadsRef.current.delete(target.url) })
-    contentLoadsRef.current.set(target.url, task)
+      .finally(() => { contentLoadsRef.current.delete(cacheKey) })
+    contentLoadsRef.current.set(cacheKey, task)
     return task
   }, [currentBook.bookUrl, currentBook.chapters, currentBook.details.sourceId])
 
@@ -1067,7 +1117,7 @@ export function ReaderScreen({ openBook, startIndex, settings, onSettingsChange,
       if (scrollText.has(index)) continue
       const chapter = currentBook.chapters[index]
       if (!chapter) continue
-      const cached = preloadedContentRef.current.get(chapter.url)
+      const cached = preloadedContentRef.current.get(chapterCacheKey(chapter))
       if (cached === undefined) continue
       restore.set(index, splitParagraphs(cached))
     }
@@ -1697,7 +1747,8 @@ export function ReaderScreen({ openBook, startIndex, settings, onSettingsChange,
         currentBook.bookUrl,
         targetChapters,
         async (chUrl) => {
-          return api.content(currentBook.details.sourceId, chUrl, currentBook.bookUrl, controller.signal)
+          const matchedCh = targetChapters.find(c => c.url === chUrl)
+          return api.content(currentBook.details.sourceId, chUrl, currentBook.bookUrl, controller.signal, chapterVersionMeta(matchedCh))
         },
         (comp, tot) => {
           setLocalSyncProgress({ current: comp, total: tot })
@@ -1706,7 +1757,7 @@ export function ReaderScreen({ openBook, startIndex, settings, onSettingsChange,
       )
       if (!controller.signal.aborted) {
         toast.success(t('reader.offlineSyncSuccess', { success: res.successful, skipped: targetChapters.length - res.failed - res.successful, defaultValue: `离线同步完成：成功 ${res.successful} 章，跳过/已缓存 ${targetChapters.length - res.failed - res.successful} 章` }))
-        const offlineSet = await getOfflineChaptersSet(currentBook.details.sourceId, currentBook.bookUrl)
+        const offlineSet = await getOfflineChaptersSet(currentBook.details.sourceId, currentBook.bookUrl, activeBookVersion)
         setCachedChapterUrls(offlineSet)
       }
     } catch (err) {
@@ -1760,6 +1811,7 @@ export function ReaderScreen({ openBook, startIndex, settings, onSettingsChange,
     setCurrentBook(newOpenBook)
     setChapterIndex(chosen.targetChapterIndex)
     preloadedContentRef.current.clear()
+    contentLoadsRef.current.clear()
     // 0 章不写快照：恢复时会被 `isRestorableReaderSnapshot` 拒绝，但留着坏快照没有意义。
     if (newOpenBook.chapters.length > 0) {
       sessionStorage.setItem(READER_STORAGE_KEY, JSON.stringify({ book: newOpenBook, index: chosen.targetChapterIndex }))
@@ -1769,6 +1821,7 @@ export function ReaderScreen({ openBook, startIndex, settings, onSettingsChange,
   // Load chapter content
   useEffect(() => {
     let cancelled = false
+    const controller = new AbortController()
     /**
      * 目录为空时 `chapter` 是 undefined（书源返回 0 章、旧 tocUrl 解析失败、或开书快照里没有章节）。
      *
@@ -1793,7 +1846,8 @@ export function ReaderScreen({ openBook, startIndex, settings, onSettingsChange,
      * 文档高度同步塌陷，浏览器把 `scrollY` 钳到缩小后的高度上（实测一次性位移 −711px）。
      * 预加载缓存命中的章节本来就是「同步可用」的，不该有任何清空中间态。
      */
-    const cachedText = preloadedContentRef.current.get(chapter.url)
+    const cacheKey = chapterCacheKey(chapter)
+    const cachedText = preloadedContentRef.current.get(cacheKey)
     if (typeof localStorage !== 'undefined' && localStorage.getItem(SCROLL_DEBUG_KEY) === '1') {
       // 排障：把「加载 effect 每次运行时的章节 / 是否走清空路径 / 从哪触发」记下来
       const store = ((window as unknown as { __loadDebug?: unknown[] }).__loadDebug ??= [])
@@ -1831,14 +1885,28 @@ export function ReaderScreen({ openBook, startIndex, settings, onSettingsChange,
       initialPagePositionRef.current = seamlessShift ? null : position
       setLoading(false)
     }
-    const preloaded = preloadedContentRef.current.get(chapter.url)
+    const preloaded = preloadedContentRef.current.get(cacheKey)
     if (preloaded) {
       applyContent(preloaded)
     } else {
-      void api.content(currentBook.details.sourceId, chapter.url, currentBook.bookUrl)
-        .then(result => applyContent(result.content))
+      void api.content(currentBook.details.sourceId, chapter.url, currentBook.bookUrl, controller.signal, chapterVersionMeta(chapter))
+        .then(result => {
+          if (cancelled) return
+          if (result.fromOfflineCache) {
+            if (!offlineCacheNotifiedRef.current) {
+              offlineCacheNotifiedRef.current = true
+              toast.info(t('reader.readingOfflineCache', '当前处于离线状态，正在阅读已缓存内容'))
+            }
+          } else {
+            offlineCacheNotifiedRef.current = false
+          }
+          preloadedContentRef.current.set(cacheKey, result.content)
+          applyContent(result.content)
+        })
         .catch(error => {
-          if (!cancelled) setMessage(error instanceof Error ? error.message : t('reader.cannotReadContent', '无法读取正文'))
+          if (!cancelled && error?.name !== 'AbortError') {
+            setMessage(error instanceof Error ? error.message : t('reader.cannotReadContent', '无法读取正文'))
+          }
         })
         .finally(() => {
           if (!cancelled) setLoading(false)
@@ -1846,6 +1914,7 @@ export function ReaderScreen({ openBook, startIndex, settings, onSettingsChange,
     }
     return () => {
       cancelled = true
+      controller.abort()
     }
   }, [chapter, currentBook.bookUrl, currentBook.details.sourceId, currentBook.progress?.scrollPosition, startIndex])
 
@@ -3152,8 +3221,9 @@ export function ReaderScreen({ openBook, startIndex, settings, onSettingsChange,
             setLoadedChapterUrl('')
             setContent('')
             setLoading(true)
-            api.content(currentBook.details.sourceId, chapter.url, currentBook.bookUrl)
+            api.content(currentBook.details.sourceId, chapter.url, currentBook.bookUrl, undefined, chapterVersionMeta(chapter))
               .then(res => {
+                preloadedContentRef.current.set(chapterCacheKey(chapter), res.content)
                 setContent(res.content)
                 setLoadedChapterUrl(chapter.url)
               })

@@ -1753,8 +1753,20 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
             }
         }
     }
-    fun listBookshelf(): List<BookshelfItem> = connect { db -> db.prepareStatement("""select s.source_id,s.book_url,s.name,s.author,s.toc_url,s.cover_key,p.chapter_index,p.scroll_position,s.last_read_at,coalesce(c.cached_chapters,0),coalesce(c.total_chapters,0),coalesce(c.state,'idle'),c.last_error,s.completed,s.alternate_sources,s.group_name,s.cover_url,s.book_kind,s.variable,p.position_ms from book_shelf s left join reading_progress p on p.source_id=s.source_id and p.book_url=s.book_url left join book_cache_status c on c.source_id=s.source_id and c.book_url=s.book_url order by s.last_read_at desc""").use { query -> query.executeQuery().use { rs -> buildList { while (rs.next()) add(rs.toShelf()) } } } }
+    fun listBookshelf(): List<BookshelfItem> {
+        listBookshelfCallCounter.incrementAndGet()
+        return connect { db -> db.prepareStatement("""select s.source_id,s.book_url,s.name,s.author,s.toc_url,s.cover_key,p.chapter_index,p.scroll_position,s.last_read_at,coalesce(c.cached_chapters,0),coalesce(c.total_chapters,0),coalesce(c.state,'idle'),c.last_error,s.completed,s.alternate_sources,s.group_name,s.cover_url,s.book_kind,s.variable,p.position_ms from book_shelf s left join reading_progress p on p.source_id=s.source_id and p.book_url=s.book_url left join book_cache_status c on c.source_id=s.source_id and c.book_url=s.book_url order by s.last_read_at desc""").use { query -> query.executeQuery().use { rs -> buildList { while (rs.next()) add(rs.toShelf()) } } } }
+    }
     fun getShelfBookByUrl(bookUrl: String): BookshelfItem? = connect { db -> db.prepareStatement("""select s.source_id,s.book_url,s.name,s.author,s.toc_url,s.cover_key,p.chapter_index,p.scroll_position,s.last_read_at,coalesce(c.cached_chapters,0),coalesce(c.total_chapters,0),coalesce(c.state,'idle'),c.last_error,s.completed,s.alternate_sources,s.group_name,s.cover_url,s.book_kind,s.variable,p.position_ms from book_shelf s left join reading_progress p on p.source_id=s.source_id and p.book_url=s.book_url left join book_cache_status c on c.source_id=s.source_id and c.book_url=s.book_url where s.book_url=?""").use { it.setString(1, bookUrl); it.executeQuery().use { rs -> if (rs.next()) rs.toShelf() else null } } }
+    fun getBookshelfItem(sourceId: String, bookUrl: String): BookshelfItem? =
+        connect { db -> getBookshelf(db, sourceId, bookUrl) }
+    fun getBookshelfBookName(sourceId: String, bookUrl: String): String? = connect { db ->
+        db.prepareStatement("select name from book_shelf where source_id=? and book_url=?").use { st ->
+            st.setString(1, sourceId)
+            st.setString(2, bookUrl)
+            st.executeQuery().use { rs -> if (rs.next()) rs.getString(1) else null }
+        }
+    }
     fun setBookshelfCompleted(sourceId: String, bookUrl: String, completed: Boolean): BookshelfItem? = write { db ->
         db.prepareStatement("update book_shelf set completed=? where source_id=? and book_url=?").use {
             it.setInt(1, if (completed) 1 else 0); it.setString(2, sourceId); it.setString(3, bookUrl); it.executeUpdate()
@@ -1827,10 +1839,8 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
                 it.executeUpdate()
             }
 
-            val orphan = oldCover.takeIf { value ->
-                value != newCoverKey && db.prepareStatement("select 1 from book_shelf where cover_key=?").use {
-                    it.setString(1, value); !it.executeQuery().next()
-                }
+            val orphan = oldCover?.takeIf { value ->
+                value != newCoverKey && !isCoverKeyInUse(db, value)
             }
             orphan?.let { value -> db.prepareStatement("delete from cover_cache where cache_key=?").use { it.setString(1, value); it.executeUpdate() } }
 
@@ -1860,74 +1870,91 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
             db.autoCommit = true
         }
     }
+
+    private fun isLocalLibraryBook(sourceId: String, bookUrl: String): Boolean =
+        sourceId == LocalBookParser.LOC_BOOK_SOURCE_ID && bookUrl.startsWith("local://lib/")
+
+    private fun isCoverKeyInUse(db: Connection, coverKey: String): Boolean {
+        val usedByShelf = db.prepareStatement("select 1 from book_shelf where cover_key=? limit 1").use {
+            it.setString(1, coverKey); it.executeQuery().use { rs -> rs.next() }
+        }
+        if (usedByShelf) return true
+        val usedByRegister = db.prepareStatement("select 1 from book_cover where cover_key=? limit 1").use {
+            it.setString(1, coverKey); it.executeQuery().use { rs -> rs.next() }
+        }
+        if (usedByRegister) return true
+        return db.prepareStatement("select 1 from library_books where cover_key=? limit 1").use {
+            it.setString(1, coverKey); it.executeQuery().use { rs -> rs.next() }
+        }
+    }
+
+    private fun removeBookshelfInTx(db: Connection, sourceId: String, bookUrl: String): String? {
+        // 独立本地书库（local://lib/）移出书架统一只解除书架关联，绝不清理精确阅读进度、封面或书库记录
+        if (isLocalLibraryBook(sourceId, bookUrl)) {
+            db.prepareStatement("delete from book_shelf where source_id=? and book_url=?").use {
+                it.setString(1, sourceId); it.setString(2, bookUrl); it.executeUpdate()
+            }
+            return null
+        }
+        var name: String? = null
+        var author: String? = null
+        val key = db.prepareStatement("select cover_key, name, author from book_shelf where source_id=? and book_url=?").use {
+            it.setString(1, sourceId); it.setString(2, bookUrl)
+            it.executeQuery().use { rs ->
+                if (rs.next()) {
+                    name = rs.getString(2)
+                    author = rs.getString(3)
+                    rs.getString(1)
+                } else null
+            }
+        }
+        db.prepareStatement("delete from book_shelf where source_id=? and book_url=?").use { it.setString(1, sourceId); it.setString(2, bookUrl); it.executeUpdate() }
+        db.prepareStatement("delete from reading_progress where source_id=? and book_url=?").use { it.setString(1, sourceId); it.setString(2, bookUrl); it.executeUpdate() }
+        db.prepareStatement("delete from book_content_cache where source_id=? and book_url=?").use { it.setString(1, sourceId); it.setString(2, bookUrl); it.executeUpdate() }
+        db.prepareStatement("delete from book_cache_status where source_id=? and book_url=?").use { it.setString(1, sourceId); it.setString(2, bookUrl); it.executeUpdate() }
+        db.prepareStatement("delete from book_toc_cache where source_id=? and (toc_url=? or toc_url like ?)").use { it.setString(1, sourceId); it.setString(2, bookUrl); it.setString(3, "%$bookUrl%"); it.executeUpdate() }
+        // 章节检索索引跟着书架行一起走（否则「目录搜索」会命中已经不在书架上的书）。
+        db.prepareStatement("delete from book_chapter_index where source_id=? and book_url=?").use { it.setString(1, sourceId); it.setString(2, bookUrl); it.executeUpdate() }
+        /*
+         * 封面文件的回收判定：只有同时满足以下所有条件才算孤儿、才允许删文件：
+         * ① 没有别的书架行还在用这个 key；② 这本书已经没有任何书签；③ book_cover 登记表没引用；④ library_books 本地书库没引用。
+         */
+        val bookName = name
+        val normalizedAuthor = author?.trim().orEmpty()
+        val hasMarks = bookName != null && db.prepareStatement(
+            "select 1 from bookmark where book_name=? and coalesce(book_author,'')=? limit 1"
+        ).use { it.setString(1, bookName); it.setString(2, normalizedAuthor); it.executeQuery().next() }
+        if (key != null && hasMarks && bookName != null) {
+            db.prepareStatement(
+                """
+                insert into book_cover(book_name,book_author,cover_key,missing_attempts,last_attempt_at,updated_at)
+                values(?,?,?,0,?,?)
+                on conflict(book_name,book_author) do update set
+                  cover_key = coalesce(book_cover.cover_key, excluded.cover_key),
+                  updated_at = excluded.updated_at
+                """.trimIndent()
+            ).use { stmt ->
+                val now = System.currentTimeMillis()
+                stmt.setString(1, bookName)
+                stmt.setString(2, normalizedAuthor)
+                stmt.setString(3, key)
+                stmt.setLong(4, now)
+                stmt.setLong(5, now)
+                stmt.executeUpdate()
+            }
+        }
+        val orphan = key?.takeIf { value ->
+            if (hasMarks) return@takeIf false
+            !isCoverKeyInUse(db, value)
+        }
+        orphan?.let { value -> db.prepareStatement("delete from cover_cache where cache_key=?").use { it.setString(1, value); it.executeUpdate() } }
+        return orphan
+    }
+
     fun removeBookshelf(sourceId: String, bookUrl: String): String? = write { db ->
         db.autoCommit = false
         try {
-            var name: String? = null
-            var author: String? = null
-            val key = db.prepareStatement("select cover_key, name, author from book_shelf where source_id=? and book_url=?").use {
-                it.setString(1, sourceId); it.setString(2, bookUrl)
-                it.executeQuery().use { rs ->
-                    if (rs.next()) {
-                        name = rs.getString(2)
-                        author = rs.getString(3)
-                        rs.getString(1)
-                    } else null
-                }
-            }
-            db.prepareStatement("delete from book_shelf where source_id=? and book_url=?").use { it.setString(1, sourceId); it.setString(2, bookUrl); it.executeUpdate() }
-            db.prepareStatement("delete from reading_progress where source_id=? and book_url=?").use { it.setString(1, sourceId); it.setString(2, bookUrl); it.executeUpdate() }
-            db.prepareStatement("delete from book_content_cache where source_id=? and book_url=?").use { it.setString(1, sourceId); it.setString(2, bookUrl); it.executeUpdate() }
-            db.prepareStatement("delete from book_cache_status where source_id=? and book_url=?").use { it.setString(1, sourceId); it.setString(2, bookUrl); it.executeUpdate() }
-            db.prepareStatement("delete from book_toc_cache where source_id=? and (toc_url=? or toc_url like ?)").use { it.setString(1, sourceId); it.setString(2, bookUrl); it.setString(3, "%$bookUrl%"); it.executeUpdate() }
-            // 章节检索索引跟着书架行一起走（否则「目录搜索」会命中已经不在书架上的书）。
-            db.prepareStatement("delete from book_chapter_index where source_id=? and book_url=?").use { it.setString(1, sourceId); it.setString(2, bookUrl); it.executeUpdate() }
-            /*
-             * 封面文件的回收判定（用户要求：「只要书架或者书签任何一个或两者存在，那书籍的封面文件就保留」）。
-             *
-             * 只有同时满足下面三条才算孤儿、才允许删文件：
-             * ① 没有别的书架行还在用这个 key；② 这本书已经没有任何书签；③ 封面登记表里也没人引用这个 key。
-             *
-             * ⚠️ 书签**不跟着移出书架一起删**（removeBookshelf 不碰 bookmark 表）：用户要求
-             * 「在书架删除书时不删除书签」——书签是独立的阅读记录，靠「书签」页继续管理。
-             *
-             * ⚠️ ②成立（还有书签）时，必须先把封面 key **转存进 book_cover** 再删书架行：
-             * 否则这本书唯一的封面引用就随书架行一起消失了 —— 书签页会看不到封面，
-             * 而 purgeIfUnused 又只认 book_cover，导致文件永远删不掉（审查复现过）。
-             */
-            val bookName = name
-            val normalizedAuthor = author?.trim().orEmpty()
-            val hasMarks = bookName != null && db.prepareStatement(
-                "select 1 from bookmark where book_name=? and coalesce(book_author,'')=? limit 1"
-            ).use { it.setString(1, bookName); it.setString(2, normalizedAuthor); it.executeQuery().next() }
-            if (key != null && hasMarks && bookName != null) {
-                // 已有登记（比如书签页上传过封面）就不覆盖，保留用户显式设置的优先
-                db.prepareStatement(
-                    """
-                    insert into book_cover(book_name,book_author,cover_key,missing_attempts,last_attempt_at,updated_at)
-                    values(?,?,?,0,?,?)
-                    on conflict(book_name,book_author) do update set
-                      cover_key = coalesce(book_cover.cover_key, excluded.cover_key),
-                      updated_at = excluded.updated_at
-                    """.trimIndent()
-                ).use { stmt ->
-                    val now = System.currentTimeMillis()
-                    stmt.setString(1, bookName)
-                    stmt.setString(2, normalizedAuthor)
-                    stmt.setString(3, key)
-                    stmt.setLong(4, now)
-                    stmt.setLong(5, now)
-                    stmt.executeUpdate()
-                }
-            }
-            val orphan = key?.takeIf { value ->
-                val usedByShelf = db.prepareStatement("select 1 from book_shelf where cover_key=?").use { it.setString(1, value); it.executeQuery().next() }
-                if (usedByShelf) return@takeIf false
-                if (hasMarks) return@takeIf false
-                val usedByRegister = db.prepareStatement("select 1 from book_cover where cover_key=?").use { it.setString(1, value); it.executeQuery().next() }
-                !usedByRegister
-            }
-            orphan?.let { value -> db.prepareStatement("delete from cover_cache where cache_key=?").use { it.setString(1, value); it.executeUpdate() } }
+            val orphan = removeBookshelfInTx(db, sourceId, bookUrl)
             db.commit(); orphan
         } catch (error: Throwable) { db.rollback(); throw error } finally { db.autoCommit = true }
     }
@@ -1972,7 +1999,7 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
                 on conflict(source_id,book_url) do update set name=excluded.name,author=excluded.author,toc_url=excluded.toc_url,cover_url=coalesce(excluded.cover_url,book_shelf.cover_url),cover_key=coalesce(excluded.cover_key,book_shelf.cover_key),last_read_at=excluded.last_read_at,alternate_sources=excluded.alternate_sources,group_name=coalesce(excluded.group_name,book_shelf.group_name),book_kind=coalesce(excluded.book_kind,book_shelf.book_kind)""").use {
                 it.setString(1, request.sourceId); it.setString(2, request.bookUrl); it.setString(3, request.name); it.setString(4, request.author); it.setString(5, request.tocUrl); it.setString(6, request.coverUrl); it.setString(7, newCoverKey); it.setLong(8, now); it.setString(9, altJson); it.setString(10, cleanGroup); it.setString(11, request.bookKind); it.executeUpdate()
             }
-            val orphan = oldCover?.takeIf { value -> value != newCoverKey && db.prepareStatement("select 1 from book_shelf where cover_key=?").use { it.setString(1, value); !it.executeQuery().next() } }
+            val orphan = oldCover?.takeIf { value -> value != newCoverKey && !isCoverKeyInUse(db, value) }
             orphan?.let { value -> db.prepareStatement("delete from cover_cache where cache_key=?").use { it.setString(1, value); it.executeUpdate() } }
             db.commit(); getBookshelf(db, request.sourceId, request.bookUrl)!! to orphan
         } catch (error: Throwable) { db.rollback(); throw error } finally { db.autoCommit = true }
@@ -2199,23 +2226,12 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
                 "delete" -> {
                     val orphanCovers = mutableListOf<String>()
                     for (item in request.items) {
-                        val key = db.prepareStatement("select cover_key from book_shelf where source_id=? and book_url=?").use {
-                            it.setString(1, item.sourceId); it.setString(2, item.bookUrl)
-                            it.executeQuery().use { rs -> if (rs.next()) rs.getString(1) else null }
-                        }
-                        db.prepareStatement("delete from book_shelf where source_id=? and book_url=?").use { it.setString(1, item.sourceId); it.setString(2, item.bookUrl); it.executeUpdate() }
-                        db.prepareStatement("delete from reading_progress where source_id=? and book_url=?").use { it.setString(1, item.sourceId); it.setString(2, item.bookUrl); it.executeUpdate() }
-                        db.prepareStatement("delete from book_content_cache where source_id=? and book_url=?").use { it.setString(1, item.sourceId); it.setString(2, item.bookUrl); it.executeUpdate() }
-                        db.prepareStatement("delete from book_cache_status where source_id=? and book_url=?").use { it.setString(1, item.sourceId); it.setString(2, item.bookUrl); it.executeUpdate() }
-                        db.prepareStatement("delete from book_chapter_index where source_id=? and book_url=?").use { it.setString(1, item.sourceId); it.setString(2, item.bookUrl); it.executeUpdate() }
-                        val orphan = key?.takeIf { value -> db.prepareStatement("select 1 from book_shelf where cover_key=?").use { it.setString(1, value); !it.executeQuery().next() } }
-                        orphan?.let { value ->
-                            db.prepareStatement("delete from cover_cache where cache_key=?").use { it.setString(1, value); it.executeUpdate() }
-                            orphanCovers.add(value)
-                        }
+                        removeBookshelfInTx(db, item.sourceId, item.bookUrl)?.let { orphanCovers.add(it) }
                         affected++
                     }
-                    orphanCovers.forEach(onRemoveCover)
+                    db.commit()
+                    orphanCovers.distinct().forEach(onRemoveCover)
+                    return@write affected
                 }
             }
             db.commit()
@@ -3870,17 +3886,9 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
         }
     }
 
-    /** 同一个封面 key 还有没有别的书在用（书架行或封面登记）。 */
+    /** 同一个封面 key 还有没有别的书在用（书架行、封面登记或本地书库）。 */
     fun isCoverKeyReferenced(coverKey: String): Boolean = connect { db ->
-        db.prepareStatement("select 1 from book_shelf where cover_key=? limit 1").use { stmt ->
-            stmt.setString(1, coverKey)
-            if (stmt.executeQuery().use { it.next() }) return@connect true
-        }
-        db.prepareStatement("select 1 from book_cover where cover_key=? limit 1").use { stmt ->
-            stmt.setString(1, coverKey)
-            if (stmt.executeQuery().use { it.next() }) return@connect true
-        }
-        false
+        isCoverKeyInUse(db, coverKey)
     }
 
     /** 把一本书的本地封面副本同步到它所有书架行（书签页上传后书架也要显示）。 */
@@ -4808,6 +4816,12 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
         if (dupCols.isNotEmpty() && "is_ignored" !in dupCols) {
             db.createStatement().use { it.executeUpdate("alter table library_duplicates add column is_ignored integer not null default 0") }
         }
+        val taskCols = db.createStatement().use { st ->
+            st.executeQuery("pragma table_info(library_tasks)").use { rs -> buildSet { while (rs.next()) add(rs.getString("name")) } }
+        }
+        if (taskCols.isNotEmpty() && "trigger_source" !in taskCols) {
+            db.createStatement().use { it.executeUpdate("alter table library_tasks add column trigger_source text not null default 'auto'") }
+        }
     }
 
     private fun migrateBookshelf(db: Connection) {
@@ -5081,6 +5095,9 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
         return try { SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded } finally { spec.clearPassword() }
     }
     companion object {
+        /** 供性能回归测试观测全书架扫描次数的计数器。 */
+        internal val listBookshelfCallCounter = java.util.concurrent.atomic.AtomicLong(0L)
+
         /**
          * 书籍变量里承载"自定义值"的键名。
          *

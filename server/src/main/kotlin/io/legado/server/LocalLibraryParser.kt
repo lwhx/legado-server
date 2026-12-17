@@ -669,9 +669,10 @@ object LocalLibraryParser {
     fun indexEpubFile(
         bookId: String,
         file: Path,
-        epubCacheDir: Path,
+        epubCacheDir: Path?,
         extractCover: Boolean = true,
         contentVersion: Int = 1,
+        writeChapterCacheToDisk: Boolean = true,
         cancelCheck: () -> Unit = {},
     ): IndexResult {
         cancelCheck()
@@ -821,10 +822,14 @@ object LocalLibraryParser {
                 }
             }
 
-            Files.createDirectories(epubCacheDir)
-            val chaptersDir = epubCacheDir.resolve("chapters")
-            val assetsDir = epubCacheDir.resolve("assets")
-            Files.createDirectories(chaptersDir)
+            val cacheDir = if (writeChapterCacheToDisk) epubCacheDir else null
+            val persistCache = cacheDir != null
+            val chaptersDir = cacheDir?.resolve("chapters")
+            val assetsDir = cacheDir?.resolve("assets")
+            if (cacheDir != null && chaptersDir != null) {
+                Files.createDirectories(cacheDir)
+                Files.createDirectories(chaptersDir)
+            }
 
             val extractedAssets = mutableMapOf<String, String>() // zipPath -> assetFileName
             val indexedChapters = mutableListOf<IndexedChapter>()
@@ -844,15 +849,17 @@ object LocalLibraryParser {
                     assetsDir = assetsDir,
                     extractedAssets = extractedAssets,
                     readZipEntry = ::readEntryBytes,
-                    allowAssetWrite = true,
+                    allowAssetWrite = persistCache,
                 )
                 if (content.isBlank()) continue
 
                 val chIndex = indexedChapters.size
                 val words = countVisibleChars(content)
                 totalWordCount += words
-                val cacheFile = chaptersDir.resolve("$chIndex.txt")
-                Files.writeString(cacheFile, content, StandardCharsets.UTF_8)
+                if (chaptersDir != null) {
+                    val cacheFile = chaptersDir.resolve("$chIndex.txt")
+                    Files.writeString(cacheFile, content, StandardCharsets.UTF_8)
+                }
                 indexedChapters.add(
                     IndexedChapter(
                         index = chIndex,
@@ -868,12 +875,16 @@ object LocalLibraryParser {
             cancelCheck()
             if (indexedChapters.isEmpty()) {
                 val emptyText = "本书正文内容解析为空或为纯图片。"
-                Files.writeString(chaptersDir.resolve("0.txt"), emptyText, StandardCharsets.UTF_8)
+                if (chaptersDir != null) {
+                    Files.writeString(chaptersDir.resolve("0.txt"), emptyText, StandardCharsets.UTF_8)
+                }
                 indexedChapters.add(IndexedChapter(0, "正文", 0L, emptyText.length.toLong(), emptyText.length.toLong(), null))
             }
 
-            Files.writeString(epubCacheDir.resolve(EPUB_VERSION_FILE), contentVersion.toString(), StandardCharsets.UTF_8)
-            Files.writeString(epubCacheDir.resolve(EPUB_LAST_ACCESS_FILE), System.currentTimeMillis().toString(), StandardCharsets.UTF_8)
+            if (cacheDir != null) {
+                Files.writeString(cacheDir.resolve(EPUB_VERSION_FILE), contentVersion.toString(), StandardCharsets.UTF_8)
+                Files.writeString(cacheDir.resolve(EPUB_LAST_ACCESS_FILE), System.currentTimeMillis().toString(), StandardCharsets.UTF_8)
+            }
 
             return IndexResult(
                 title = title,
@@ -908,7 +919,7 @@ object LocalLibraryParser {
             touchEpubCacheAccess(epubCacheDir)
             return Files.readString(cacheFile, StandardCharsets.UTF_8)
         }
-        val assetsDir = epubCacheDir.resolve("assets")
+        val assetsDir = if (allowCacheWrite) epubCacheDir.resolve("assets") else null
         val extractedAssets = mutableMapOf<String, String>()
         var writtenBytes = 0L
         ZipFile(file.toFile(), StandardCharsets.UTF_8).use { zip ->
@@ -957,7 +968,7 @@ object LocalLibraryParser {
         fallbackTitle: String,
         chapterBaseDir: String,
         bookId: String,
-        assetsDir: Path,
+        assetsDir: Path?,
         extractedAssets: MutableMap<String, String>,
         readZipEntry: (String) -> ByteArray?,
         allowAssetWrite: Boolean = true,
@@ -972,7 +983,7 @@ object LocalLibraryParser {
         // 将正文图片提取至独立缓存目录，并用占位符保活过 Jsoup.text()
         val imgPlaceholders = mutableMapOf<String, String>()
         val imgElements = doc.select("img[src], image[xlink:href], image[href]")
-        if (allowAssetWrite) {
+        if (allowAssetWrite && assetsDir != null) {
             for (el in imgElements) {
                 val rawSrc = el.attr("src").ifBlank { el.attr("xlink:href") }.ifBlank { el.attr("href") }.trim()
                 if (rawSrc.isBlank() || rawSrc.startsWith("http://", true) || rawSrc.startsWith("https://", true) || rawSrc.startsWith("data:", true)) {

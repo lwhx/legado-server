@@ -105,6 +105,7 @@ export type LocalLibraryTaskItem = {
   targetId: string
   targetName: string
   priority: number
+  triggerSource?: 'auto' | 'manual' | 'reader' | string
   status: string
   retryCount: number
   maxRetries: number
@@ -137,6 +138,7 @@ export type LocalLibraryScanProgress = {
   filesPerSecond: number
   elapsedMs: number
   etaMs?: number | null
+  libraryRevision?: number
   updatedAt: number
 }
 
@@ -146,6 +148,14 @@ export type LocalLibraryLogItem = {
   level: string
   message: string
   createdAt: number
+}
+
+export type LocalLibraryEmptyFileItem = {
+  bookId: string
+  relativePath: string
+  fileName: string
+  errorMessage: string
+  updatedAt: number
 }
 
 export type LocalLibraryStatsResponse = {
@@ -176,6 +186,8 @@ export type LocalLibraryStatsResponse = {
   minFreeDiskGb?: number
   lowDiskSpacePaused?: boolean
   pendingUploadFiles?: number
+  emptyFileCount?: number
+  emptyFiles?: LocalLibraryEmptyFileItem[]
   progress: LocalLibraryScanProgress
 }
 
@@ -206,7 +218,7 @@ export type LocalLibrarySimpleResponse = {
 }
 
 export type LocalLibraryIntegrityIssue = {
-  type: 'missing_chapter' | 'duplicate_chapter' | 'empty_chapter' | 'garbled_text' | string
+  type: 'missing_chapter' | 'duplicate_chapter' | 'empty_chapter' | 'garbled_text' | 'unparsed' | 'unreadable_sample' | string
   severity: string
   chapterIndex?: number | null
   chapterTitle?: string | null
@@ -219,6 +231,10 @@ export type LocalLibraryIntegrityReport = {
   encoding: string
   totalChapters: number
   checkedSampleChapters: number
+  attemptedSampleChapters?: number
+  unreadableSampleChapters?: number
+  status?: 'healthy' | 'issues' | 'unparsed' | 'uncheckable' | 'partial' | string
+  statusMessage?: string
   healthy: boolean
   missingChapterCount: number
   duplicateChapterCount: number
@@ -360,6 +376,12 @@ export const localLibraryApi = {
     })
   },
 
+  clearProgress(id: string): Promise<LocalLibrarySimpleResponse> {
+    return req<LocalLibrarySimpleResponse>(`/api/local-library/books/${encodeURIComponent(id)}/progress`, {
+      method: 'DELETE',
+    })
+  },
+
   batchAction(bookIds: string[], action: string, encoding?: string): Promise<{ affected: number; message: string }> {
     return req<{ affected: number; message: string }>('/api/local-library/books/batch', {
       method: 'POST',
@@ -392,6 +414,10 @@ export const localLibraryApi = {
 
   getStats(): Promise<LocalLibraryStatsResponse> {
     return req<LocalLibraryStatsResponse>('/api/local-library/stats')
+  },
+
+  listEmptyFiles(limit = 100): Promise<LocalLibraryEmptyFileItem[]> {
+    return req<LocalLibraryEmptyFileItem[]>(`/api/local-library/empty-files?limit=${limit}`)
   },
 
   listTasks(limit = 50): Promise<LocalLibraryTaskItem[]> {

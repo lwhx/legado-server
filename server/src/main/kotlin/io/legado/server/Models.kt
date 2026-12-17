@@ -415,13 +415,21 @@ data class SourceLoginStateRecord(
     /** `novel` / `comic` / `audio`；前端从搜索页直接开书时用于选择阅读器。 */
     val bookKind: String? = null,
 )
-@Serializable data class Chapter(val index: Int, val title: String, val url: String)
+@Serializable data class Chapter(
+    val index: Int,
+    val title: String,
+    val url: String,
+    val contentVersion: Int? = null,
+    val tocRevision: String? = null,
+)
 @Serializable data class ContentRequest(val sourceId: String, val chapterUrl: String = "", val bookUrl: String? = null)
 @Serializable data class ChapterContent(
     val title: String? = null,
     val content: String,
     val rawTitle: String? = null,
     val rawContent: String? = null,
+    val contentVersion: Int? = null,
+    val tocRevision: String? = null,
 )
 @Serializable data class BookRecleanRequest(
     val sourceId: String,
@@ -474,14 +482,15 @@ data class SourceLoginStateRecord(
     val bookUrl: String? = null,
 )
 
-/** 单本本地书的重新解析结果。[status] 取 `reparsed` / `skipped` / `failed`。 */
+/** 单本本地书的重新解析结果。[status] 取 `reparsed` / `queued` / `skipped` / `failed`。 */
 @Serializable data class LocalReparseItem(
     val bookUrl: String,
     val name: String,
     val chapters: Int,
     val status: String,
-    /** 仅 `skipped`（缺原始文件等）与 `failed`（解析/写库异常）时给出原因。 */
+    /** 仅 `skipped`（缺原始文件等）与 `failed`（解析/写库异常）或 `queued` 提示时给出说明。 */
     val error: String? = null,
+    val taskId: String? = null,
 )
 
 @Serializable data class LocalReparseResponse(
@@ -493,6 +502,7 @@ data class SourceLoginStateRecord(
     /** 本次重新写入的章节总数 */
     val chapters: Int,
     val items: List<LocalReparseItem> = emptyList(),
+    val queued: Int = 0,
 )
 @Serializable data class BatchBookRecleanRequest(
     val books: List<BookRecleanRequest>,

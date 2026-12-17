@@ -26,6 +26,11 @@ object LocalLibraryIntegrityChecker {
     private val SEGMENT_SUFFIX_RE = Regex("""\s*\(\d+/\d+\)\s*$""")
     private val MOJIBAKE_SIGNATURES = listOf("锟斤拷", "烫烫烫", "锘", "Ã©", "Ã¨", "â€œ", "â€", "æˆ‘", "çš„")
 
+    private sealed class SampleReadResult {
+        data class Ok(val text: String) : SampleReadResult()
+        data class Unreadable(val reason: String) : SampleReadResult()
+    }
+
     fun inspectBook(
         book: LocalLibraryBookItem,
         chapters: List<LocalLibraryStore.StoredChapter>,
@@ -34,6 +39,36 @@ object LocalLibraryIntegrityChecker {
         now: Long = System.currentTimeMillis(),
     ): LocalLibraryIntegrityReport {
         val issues = mutableListOf<LocalLibraryIntegrityIssue>()
+
+        if (chapters.isEmpty()) {
+            val detail = when (book.parseStatus) {
+                "failed" -> "书籍解析失败且无章节目录，无法确认完整性"
+                "missing" -> "原始文件缺失且无章节目录，无法确认完整性"
+                else -> "书籍尚未解析或目录为空，无法确认完整性"
+            }
+            issues.add(
+                LocalLibraryIntegrityIssue(
+                    type = "unparsed",
+                    severity = "warning",
+                    detail = detail,
+                )
+            )
+            return LocalLibraryIntegrityReport(
+                bookId = book.id,
+                title = book.title,
+                encoding = book.encoding,
+                totalChapters = 0,
+                checkedSampleChapters = 0,
+                attemptedSampleChapters = 0,
+                unreadableSampleChapters = 0,
+                status = "unparsed",
+                statusMessage = detail,
+                healthy = false,
+                issues = issues,
+                checkedAt = now,
+            )
+        }
+
         var missingCount = 0
         var duplicateCount = 0
         var emptyCount = 0
@@ -49,7 +84,7 @@ object LocalLibraryIntegrityChecker {
             val isSegmentedPart = SEGMENT_SUFFIX_RE.containsMatchIn(ch.title)
             val normTitle = ch.title.trim().replace(Regex("\\s+"), " ").lowercase()
 
-            // 空章节检测
+            // 空章节检测（基于已解析目录字数，绝不与样本读不到混淆）
             if (ch.wordCount <= 0L) {
                 emptyCount++
                 if (issues.size < MAX_REPORTED_ISSUES) {
@@ -133,39 +168,85 @@ object LocalLibraryIntegrityChecker {
             }
         }
 
-        // 2. 疑似乱码检测（抽样只读检查，绝不修改原始文件）
+        // 2. 疑似乱码检测（抽样只读检查，区分「读不到」与「空章」，绝不修改原始文件）
         val sampleIndices = pickSampleIndices(chapters.size, MAX_SAMPLE_CHAPTERS)
+        val attemptedSamples = sampleIndices.size
         var checkedSamples = 0
+        var unreadableSamples = 0
         val isEpub = book.format.equals("epub", ignoreCase = true)
         for (idx in sampleIndices) {
             val ch = chapters[idx]
-            val sampleText = readChapterSampleReadOnly(book, ch, sourceFile, epubCacheDir, isEpub) ?: continue
-            checkedSamples++
-            if (sampleText.isBlank()) continue
-            val reason = detectGarbledReason(sampleText)
-            if (reason != null) {
-                garbledCount++
-                if (issues.size < MAX_REPORTED_ISSUES) {
-                    issues.add(
-                        LocalLibraryIntegrityIssue(
-                            type = "garbled_text",
-                            severity = "error",
-                            chapterIndex = ch.chapterIndex,
-                            chapterTitle = ch.title,
-                            detail = "「${ch.title}」疑似乱码（$reason），可尝试切换编码或重新识别编码后重析",
+            when (val sample = readChapterSampleReadOnly(book, ch, sourceFile, epubCacheDir, isEpub)) {
+                is SampleReadResult.Unreadable -> {
+                    unreadableSamples++
+                    if (issues.size < MAX_REPORTED_ISSUES) {
+                        issues.add(
+                            LocalLibraryIntegrityIssue(
+                                type = "unreadable_sample",
+                                severity = "warning",
+                                chapterIndex = ch.chapterIndex,
+                                chapterTitle = ch.title,
+                                detail = "「${ch.title}」无法读取样本（${sample.reason}）",
+                            )
                         )
-                    )
+                    }
+                }
+                is SampleReadResult.Ok -> {
+                    checkedSamples++
+                    if (sample.text.isBlank()) continue
+                    val reason = detectGarbledReason(sample.text)
+                    if (reason != null) {
+                        garbledCount++
+                        if (issues.size < MAX_REPORTED_ISSUES) {
+                            issues.add(
+                                LocalLibraryIntegrityIssue(
+                                    type = "garbled_text",
+                                    severity = "error",
+                                    chapterIndex = ch.chapterIndex,
+                                    chapterTitle = ch.title,
+                                    detail = "「${ch.title}」疑似乱码（$reason），可尝试切换编码或重新识别编码后重析",
+                                )
+                            )
+                        }
+                    }
                 }
             }
         }
 
-        val healthy = missingCount == 0 && duplicateCount == 0 && emptyCount == 0 && garbledCount == 0
+        val hasContentOrStructureIssues = missingCount > 0 || duplicateCount > 0 || emptyCount > 0 || garbledCount > 0
+        val (status, healthy, statusMessage) = when {
+            attemptedSamples > 0 && checkedSamples == 0 -> Triple(
+                "uncheckable",
+                false,
+                "抽检的 $attemptedSamples 章均无法读取，无法确认正文完整性",
+            )
+            unreadableSamples > 0 -> Triple(
+                "partial",
+                false,
+                "仅完成部分抽检（成功 $checkedSamples/$attemptedSamples 章，$unreadableSamples 章无法读取）",
+            )
+            hasContentOrStructureIssues -> Triple(
+                "issues",
+                false,
+                "发现 ${issues.size} 条完整性异常提示",
+            )
+            else -> Triple(
+                "healthy",
+                true,
+                "完整性正常（已抽检 $checkedSamples/$attemptedSamples 章）",
+            )
+        }
+
         return LocalLibraryIntegrityReport(
             bookId = book.id,
             title = book.title,
             encoding = book.encoding,
             totalChapters = chapters.size,
             checkedSampleChapters = checkedSamples,
+            attemptedSampleChapters = attemptedSamples,
+            unreadableSampleChapters = unreadableSamples,
+            status = status,
+            statusMessage = statusMessage,
             healthy = healthy,
             missingChapterCount = missingCount,
             duplicateChapterCount = duplicateCount,
@@ -182,27 +263,32 @@ object LocalLibraryIntegrityChecker {
         sourceFile: Path?,
         epubCacheDir: Path?,
         isEpub: Boolean,
-    ): String? {
-        return runCatching {
+    ): SampleReadResult {
+        return try {
             if (isEpub) {
                 val cached = epubCacheDir?.resolve("chapters")?.resolve("${ch.chapterIndex}.txt")
                 if (cached != null && Files.isRegularFile(cached)) {
-                    Files.readString(cached, StandardCharsets.UTF_8).take(2000)
+                    SampleReadResult.Ok(Files.readString(cached, StandardCharsets.UTF_8).take(2000))
                 } else {
-                    null
+                    SampleReadResult.Unreadable("EPUB 章节缓存不存在或已被清理")
                 }
             } else {
-                if (sourceFile == null || !Files.isRegularFile(sourceFile)) return null
+                if (sourceFile == null || !Files.isRegularFile(sourceFile)) {
+                    return SampleReadResult.Unreadable("原始小说文件缺失或暂不可访问")
+                }
                 val end = minOf(ch.endOffset, ch.startOffset + MAX_SAMPLE_BYTES_PER_CHAPTER)
-                if (end <= ch.startOffset) return ""
-                LocalLibraryParser.readTxtChapter(
+                if (end <= ch.startOffset) return SampleReadResult.Ok("")
+                val text = LocalLibraryParser.readTxtChapter(
                     file = sourceFile,
                     startOffset = ch.startOffset,
                     endOffset = end,
                     encoding = ch.encoding ?: book.encoding.ifBlank { "UTF-8" },
                 )
+                SampleReadResult.Ok(text)
             }
-        }.getOrNull()
+        } catch (e: Throwable) {
+            SampleReadResult.Unreadable(e.message ?: e.javaClass.simpleName)
+        }
     }
 
     internal fun detectGarbledReason(text: String): String? {

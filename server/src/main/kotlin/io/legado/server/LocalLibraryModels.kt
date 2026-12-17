@@ -120,6 +120,8 @@ data class LocalLibraryTaskItem(
     val targetId: String = "",
     val targetName: String = "",
     val priority: Int = 50,
+    /** 任务来源：auto | manual | reader */
+    val triggerSource: String = "auto",
     val status: String = "pending",
     val retryCount: Int = 0,
     val maxRetries: Int = 3,
@@ -153,6 +155,7 @@ data class LocalLibraryScanProgress(
     val filesPerSecond: Double = 0.0,
     val elapsedMs: Long = 0L,
     val etaMs: Long? = null,
+    val libraryRevision: Long = 0L,
     val updatedAt: Long = 0L,
 )
 
@@ -163,6 +166,15 @@ data class LocalLibraryLogItem(
     val level: String = "info",
     val message: String,
     val createdAt: Long,
+)
+
+@Serializable
+data class LocalLibraryEmptyFileItem(
+    val bookId: String,
+    val relativePath: String,
+    val fileName: String,
+    val errorMessage: String = "",
+    val updatedAt: Long = 0L,
 )
 
 @Serializable
@@ -194,6 +206,8 @@ data class LocalLibraryStatsResponse(
     val minFreeDiskGb: Double = 10.0,
     val lowDiskSpacePaused: Boolean = false,
     val pendingUploadFiles: Int = 0,
+    val emptyFileCount: Long = 0L,
+    val emptyFiles: List<LocalLibraryEmptyFileItem> = emptyList(),
     val progress: LocalLibraryScanProgress = LocalLibraryScanProgress(),
 )
 
@@ -242,7 +256,7 @@ data class LocalLibraryReparseRequest(
 @Serializable
 data class LocalLibraryBatchRequest(
     val bookIds: List<String>,
-    /** add_shelf | remove_shelf | favorite | unfavorite | mark_read | mark_unread | reparse | redetect_encoding | clear_cache */
+    /** add_shelf | remove_shelf | favorite | unfavorite | mark_read | mark_unread | clear_progress | reparse | redetect_encoding | clear_cache */
     val action: String,
     /** 可选：用于 redetect_encoding/reparse 批量指定编码，留空表示自动重新识别 */
     val encoding: String? = null,
@@ -280,7 +294,7 @@ data class LocalLibraryCacheCleanupResult(
 
 @Serializable
 data class LocalLibraryIntegrityIssue(
-    /** missing_chapter | duplicate_chapter | empty_chapter | garbled_text */
+    /** missing_chapter | duplicate_chapter | empty_chapter | garbled_text | unparsed | unreadable_sample */
     val type: String,
     val severity: String = "warning",
     val chapterIndex: Int? = null,
@@ -295,6 +309,11 @@ data class LocalLibraryIntegrityReport(
     val encoding: String = "",
     val totalChapters: Int = 0,
     val checkedSampleChapters: Int = 0,
+    val attemptedSampleChapters: Int = 0,
+    val unreadableSampleChapters: Int = 0,
+    /** healthy | issues | unparsed | uncheckable | partial */
+    val status: String = "healthy",
+    val statusMessage: String = "",
     val healthy: Boolean = true,
     val missingChapterCount: Int = 0,
     val duplicateChapterCount: Int = 0,

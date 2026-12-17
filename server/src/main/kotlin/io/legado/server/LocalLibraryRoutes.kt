@@ -166,6 +166,16 @@ fun Route.localLibraryRoutes(
             service.store.setReadStatus(id, req.status)
             call.respond(LocalLibrarySimpleResponse(ok = true, message = "已更新阅读状态"))
         }
+        delete("/books/{id}/progress") {
+            if (auth.requireSession(call, true) == null) return@delete
+            val id = call.parameters["id"].orEmpty()
+            if (service.store.getBook(id) == null) {
+                call.respond(HttpStatusCode.NotFound, ApiError("not_found", "本地书籍不存在"))
+                return@delete
+            }
+            service.store.clearReadingProgress(id)
+            call.respond(LocalLibrarySimpleResponse(ok = true, message = "已清空阅读记录（保留书籍、收藏与原文件）"))
+        }
 
         // 8. 批量操作
         post("/books/batch") {
@@ -199,10 +209,15 @@ fun Route.localLibraryRoutes(
             call.respond(service.updateSettings(req))
         }
 
-        // 11. 统计看板
+        // 11. 统计看板与空文件超时清单
         get("/stats") {
             if (auth.requireSession(call) == null) return@get
             call.respond(service.getStats())
+        }
+        get("/empty-files") {
+            if (auth.requireSession(call) == null) return@get
+            val limit = call.request.queryParameters["limit"]?.toIntOrNull() ?: 100
+            call.respond(service.store.listEmptyFailedFiles(limit))
         }
 
         // 12. 扫描与后台任务管理 + SSE 实时进度

@@ -27,7 +27,7 @@ import { escapeHijackedSimpleEntry } from './simpleEntry'
 import { WebDavSettingsPage } from './WebDavSettingsPage'
 import { ExplorePage } from './ExplorePage'
 import { LocalLibraryPage } from './LocalLibraryPage'
-import type { LocalLibraryBookItem } from './localLibraryApi'
+import { localLibraryApi, type LocalLibraryBookItem } from './localLibraryApi'
 import './local-library.css'
 import { OfflineCacheModal } from './OfflineCacheModal'
 import { SourceHealthModal } from './SourceHealthModal'
@@ -37,6 +37,7 @@ import { removeGroupSourceOverrides, SearchScopeBar } from './SearchScopeBar'
 import { SearchScopePickerModal } from './SearchScopePickerModal'
 import { ShelfKindTag } from './ShelfKindTag'
 import { isLocalBook } from './localBook'
+import { describeShelfRemovePrompt, extractLocalLibraryBookId, isLocalLibraryBook } from './localBook'
 import { PwaManager } from './PwaManager'
 import { ErrorBoundary } from './ErrorBoundary'
 import { clearOfflineBook, flushOfflineProgress } from './offlineStorage'
@@ -2026,6 +2027,7 @@ function BookManageModal({
               线上书源的书走不到这里（它们的正文是即时抓取的，不涉及解析器版本）。 */}
           {isLocalBook(item) && (
             <button
+              type="button"
               className={`manage-action-row ${reparsing ? 'is-loading' : ''}`}
               disabled={reparsing}
               aria-busy={reparsing}
@@ -2033,10 +2035,15 @@ function BookManageModal({
                 setReparsing(true)
                 try {
                   const res = await api.reparseLocalBooks({ sourceId: item.sourceId, bookUrl: item.bookUrl })
-                  if (res.reparsed > 0) {
+                  if ((res.queued ?? 0) > 0 || res.items.some(it => it.status === 'queued')) {
+                    toast.info(t('shelf.reparseLocalQueued', '《{{name}}》已加入本地书库重新解析队列', { name: item.name }))
+                    onUpdateInfo(item)
+                  } else if (res.reparsed > 0) {
                     toast.success(t('shelf.reparseLocalSuccess', '《{{name}}》已重新解析，共 {{count}} 章', { name: item.name, count: res.chapters }))
                     // 复用既有回调：让书架列表重新拉一次服务端状态
                     onUpdateInfo(item)
+                  } else if (res.failed > 0) {
+                    toast.error(res.items[0]?.error ?? t('shelf.reparseLocalFailed', '重新解析失败'))
                   } else {
                     toast.info(res.items[0]?.error ?? t('shelf.reparseLocalSkipped', '《{{name}}》无需重新解析', { name: item.name }))
                   }
@@ -2050,7 +2057,11 @@ function BookManageModal({
               <div className="action-icon"><Icon name="refresh" /></div>
               <div className="action-text">
                 <strong>{reparsing ? t('shelf.reparsingDesc', '正在重新解析本地文件...') : t('shelf.reparseLocalRules', '重新解析本地文件')}</strong>
-                <small>{t('shelf.reparseLocalRulesDesc', '按留存的 TXT / EPUB 原文件重建目录与正文，阅读进度保留')}</small>
+                <small>
+                  {isLocalLibraryBook(item)
+                    ? t('shelf.reparseLocalLibraryDesc', '将本地书库原文件加入后台重新解析队列，阅读进度保留')
+                    : t('shelf.reparseLocalRulesDesc', '按留存的 TXT / EPUB 原文件重建目录与正文，阅读进度保留')}
+                </small>
               </div>
               {reparsing ? <ButtonSpinner size={14} /> : <Icon name="arrowRight" />}
             </button>
@@ -2064,6 +2075,32 @@ function BookManageModal({
             </div>
             <Icon name="arrowRight" />
           </button>
+
+          {isLocalLibraryBook(item) && (
+            <button
+              type="button"
+              className="manage-action-row danger"
+              onClick={async () => {
+                const libId = extractLocalLibraryBookId(item.bookUrl)
+                if (!libId) return
+                if (!confirm(t('shelf.clearReadingProgressConfirm', '确定清空《{{name}}》的阅读记录吗？书籍本身、收藏、封面与原文件将保留。', { name: item.name }))) return
+                try {
+                  await localLibraryApi.clearProgress(libId)
+                  toast.success(t('shelf.clearReadingProgressSuccess', '已清空《{{name}}》的阅读记录', { name: item.name }))
+                  onUpdateInfo({ ...item, chapterIndex: undefined, scrollPosition: undefined })
+                } catch (err) {
+                  toast.error(err instanceof Error ? err.message : t('shelf.clearReadingProgressFailed', '清空阅读记录失败'))
+                }
+              }}
+            >
+              <div className="action-icon"><Icon name="trash" /></div>
+              <div className="action-text">
+                <strong>{t('shelf.clearReadingProgress', '清空阅读记录')}</strong>
+                <small>{t('shelf.clearReadingProgressDesc', '仅重置阅读进度为未读，保留书籍、收藏、封面与原文件')}</small>
+              </div>
+              <Icon name="arrowRight" />
+            </button>
+          )}
 
           {/* 「清除缓存」与「移出书架」同为**危险动作**（都不可逆、都要重新联网下载），
               因此共用 danger 红色配色；但语义严格区分：本行只回收磁盘，书还在书架上、
@@ -2085,7 +2122,11 @@ function BookManageModal({
             <div className="action-icon"><Icon name="close" /></div>
             <div className="action-text">
               <strong>{t('shelf.removeFromShelf', '移出书架')}</strong>
-              <small>{t('shelf.removeFromShelfDesc', '清除阅读进度与离线缓存')}</small>
+              <small>
+                {isLocalLibraryBook(item)
+                  ? t('shelf.removeLocalLibraryDesc', '仅解除书架关联，保留本地书库记录、阅读进度与封面')
+                  : t('shelf.removeFromShelfDesc', '清除阅读进度与离线缓存')}
+              </small>
             </div>
             <Icon name="arrowRight" />
           </button>
@@ -2637,7 +2678,7 @@ function ShelfPage({ onOpen, theme }: { onOpen: (item: BookshelfItem, jump?: Boo
   }, [items])
 
   const remove = async (item: BookshelfItem) => {
-    if (!confirm(t('shelf.removeFromShelfConfirmDetailed', '移出“{{name}}”将清除书架、阅读进度和缓存封面，确定继续吗？', { name: item.name }))) return
+    if (!confirm(describeShelfRemovePrompt([item], t))) return
     try {
       await api.removeFromBookshelf(item.sourceId, item.bookUrl)
       setItems(values => values.filter(value => value.sourceId !== item.sourceId || value.bookUrl !== item.bookUrl))
@@ -2967,7 +3008,7 @@ function ShelfPage({ onOpen, theme }: { onOpen: (item: BookshelfItem, jump?: Boo
   const handleBatchDelete = async () => {
     const keys = getSelectedBookKeys()
     if (keys.length === 0) return
-    if (!confirm(t('shelf.batchDeleteConfirm', '确定将选中的 {{count}} 本书籍移出书架吗？将清除阅读进度与离线缓存。', { count: keys.length }))) return
+    if (!confirm(describeShelfRemovePrompt(keys, t))) return
     try {
       await api.batchBookshelf({
         action: 'delete',

@@ -1252,19 +1252,25 @@ fun Route.apiRoutes(
             val bookUrl = request.bookUrl ?: if (request.chapterUrl.startsWith("local://")) {
                 request.chapterUrl.substringBeforeLast('/')
             } else null
+
+            // R4-Batch3-1：先分流独立本地书库，避免每次请求章节都全量扫描书架与旧正文缓存表
+            if (request.sourceId == LocalBookParser.LOC_BOOK_SOURCE_ID) {
+                val libService = localLibraryService
+                val libBookId = libService?.extractLibraryBookId(bookUrl ?: request.chapterUrl)
+                if (libBookId != null) {
+                    call.respondCatching {
+                        libService.readChapterContentForReader(libBookId, request.chapterUrl, runner)
+                    }
+                    return@post
+                }
+            }
+
             val bookName = bookUrl?.let { url ->
-                database.listBookshelf().firstOrNull { it.sourceId == request.sourceId && it.bookUrl == url }?.name
+                database.getBookshelfBookName(request.sourceId, url)
             }
             val cached = bookUrl?.let { database.cachedContent(request.sourceId, it, request.chapterUrl) }
 
             if (request.sourceId == LocalBookParser.LOC_BOOK_SOURCE_ID) {
-                val libBookId = localLibraryService?.extractLibraryBookId(bookUrl ?: request.chapterUrl)
-                if (libBookId != null && localLibraryService != null) {
-                    call.respondCatching {
-                        localLibraryService.readChapterContentForReader(libBookId, request.chapterUrl, runner)
-                    }
-                    return@post
-                }
                 if (cached != null) {
                     val rules = database.getEnabledReplaceRulesForScope(bookName, "local://")
                     val jsSandbox = JsSandbox(runner)
@@ -2176,7 +2182,7 @@ fun Route.apiRoutes(
         post("/bookshelf/cache") {
             if (auth.requireSession(call, true) == null) return@post
             val request = call.receive<BookCacheRangeRequest>()
-            val item = database.listBookshelf().firstOrNull { it.sourceId == request.sourceId && it.bookUrl == request.bookUrl }
+            val item = database.getBookshelfItem(request.sourceId, request.bookUrl)
                 ?: return@post call.respond(HttpStatusCode.NotFound, ApiError("not_found", "书籍不在书架中"))
             if (item.sourceId == LocalBookParser.LOC_BOOK_SOURCE_ID || item.bookUrl.startsWith("local://")) {
                 database.ensureLocalBookStatusReady(item.sourceId, item.bookUrl)
@@ -2437,6 +2443,35 @@ fun Route.apiRoutes(
             // 并发只会让多本大书同时展开，收益为零、内存风险实打实。
             val items = mutableListOf<LocalReparseItem>()
             for (item in targets) {
+                // R4-6：独立本地书库（local://lib/<id>）与旧版上传本地书（local://<id>）按 URL 明确分流
+                val libService = localLibraryService
+                val libBookId = libService?.extractLibraryBookId(item.bookUrl)
+                if (libBookId != null) {
+                    val res = libService.requestReparseBook(
+                        libBookId,
+                        LocalLibraryReparseRequest(priority = 95),
+                    )
+                    items += if (res.ok) {
+                        LocalReparseItem(
+                            bookUrl = item.bookUrl,
+                            name = item.name,
+                            chapters = 0,
+                            status = "queued",
+                            error = res.message.ifBlank { "已加入本地书库重新解析队列" },
+                            taskId = res.taskId,
+                        )
+                    } else {
+                        LocalReparseItem(
+                            bookUrl = item.bookUrl,
+                            name = item.name,
+                            chapters = 0,
+                            status = "failed",
+                            error = res.message.ifBlank { "本地书库重析入队失败" },
+                        )
+                    }
+                    continue
+                }
+
                 val bookId = item.bookUrl.removePrefix("local://").substringBefore('/')
                 val file = if (Files.isDirectory(localBooksDirectory)) {
                     Files.list(localBooksDirectory).use { stream ->
@@ -2473,6 +2508,7 @@ fun Route.apiRoutes(
                     failed = items.count { it.status == "failed" },
                     chapters = items.sumOf { it.chapters },
                     items = items,
+                    queued = items.count { it.status == "queued" },
                 )
             )
         }
@@ -2633,6 +2669,9 @@ fun Route.apiRoutes(
             // 且必须复用同一个入口（见 [purgeBookMediaCaches]），否则两条路径迟早再次分叉。
             if (request.action == "delete") {
                 request.items.forEach { item ->
+                    if (item.sourceId == LocalBookParser.LOC_BOOK_SOURCE_ID && item.bookUrl.startsWith("local://lib/")) {
+                        return@forEach
+                    }
                     purgeBookMediaCaches(
                         sourceId = item.sourceId,
                         bookUrl = item.bookUrl,
@@ -3306,6 +3345,8 @@ internal fun decodeMangaImageUrls(json: String): List<String>? =
 
 private suspend fun ApplicationCall.respondCatching(block: suspend () -> Any) {
     try { respond(block()) }
+    catch (error: LocalLibraryService.FileUpdatingException) { respond(HttpStatusCode.Conflict, ApiError("file_updating", error.message ?: "文件正在更新，请等待上传完成后重试")) }
+    catch (error: LocalLibraryService.MountUnavailableException) { respond(HttpStatusCode.ServiceUnavailable, ApiError("mount_unavailable", error.message ?: "书库挂载目录暂时不可访问")) }
     catch (error: RuleExecutionException) { respond(HttpStatusCode.BadGateway, ApiError("source_execution_failed", error.message ?: "书源执行失败")) }
     catch (error: Exception) { respond(HttpStatusCode.BadGateway, ApiError("source_execution_failed", error.message ?: "书源执行失败")) }
 }

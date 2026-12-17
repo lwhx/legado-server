@@ -151,9 +151,16 @@ class LocalLibraryReviewRound2Test {
             val oldEpubCh = service.readChapterContentForReader(epubId, "local://lib/$epubId/chapter/0", runner)
             assertTrue(oldEpubCh.content.contains("EPUB旧版正文V1"))
 
-            // 覆盖 EPUB 文件内容（甚至在未运行扫描前直接读取也应检测到新鲜度失效！）
+            // 覆盖 EPUB 文件内容：在默认 60s 稳定等待期内直接读取应拦截提示「文件正在更新」；满稳定期后再读取则自动切换并读到 V2！
+            var fakeNow = System.currentTimeMillis()
+            service.clock = { fakeNow }
             Files.write(epubFile, buildEpub("更新EPUB", "EPUB新版正文V2_已失效旧缓存"))
-            Files.setLastModifiedTime(epubFile, FileTime.fromMillis(System.currentTimeMillis() + 10_000L))
+            Files.setLastModifiedTime(epubFile, FileTime.fromMillis(fakeNow + 10_000L))
+            val updatingErr = runCatching {
+                service.readChapterContentForReader(epubId, "local://lib/$epubId/chapter/0", runner)
+            }.exceptionOrNull()
+            assertTrue("Unstable overwrite must raise FileUpdatingException, got: $updatingErr", updatingErr is LocalLibraryService.FileUpdatingException)
+            fakeNow += 65_000L
             val newEpubCh = service.readChapterContentForReader(epubId, "local://lib/$epubId/chapter/0", runner)
             assertTrue("Expected V2 content, got: ${newEpubCh.content}", newEpubCh.content.contains("EPUB新版正文V2_已失效旧缓存"))
             assertFalse(newEpubCh.content.contains("V1"))

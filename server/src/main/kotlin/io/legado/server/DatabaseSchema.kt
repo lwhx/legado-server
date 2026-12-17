@@ -406,6 +406,7 @@ internal object DatabaseSchema {
                   target_id text not null default '',
                   target_name text not null default '',
                   priority integer not null default 50,
+                  trigger_source text not null default 'auto',
                   status text not null default 'pending',
                   retry_count integer not null default 0,
                   max_retries integer not null default 3,
