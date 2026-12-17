@@ -143,24 +143,39 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
         initializeSchema(initialPassword)
     }
 
+    class DatabaseMigrationBackupException(message: String, cause: Throwable? = null) :
+        IllegalStateException(message, cause)
+
+    @Volatile
+    internal var preMigrationBackupDir: Path? = null
+
     private fun backupBeforeLocalLibraryMigration(db: Connection) {
         if (engine != DatabaseEngine.SQLITE) return
         val dbPathStr = spec.path
         if (dbPathStr.isBlank() || dbPathStr == ":memory:" || dbPathStr.startsWith("file::memory:")) return
-        runCatching {
-            val hasAppUser = db.prepareStatement("select 1 from sqlite_master where type='table' and name='app_user'").use { it.executeQuery().next() }
-            val hasLibraryBooks = db.prepareStatement("select 1 from sqlite_master where type='table' and name='library_books'").use { it.executeQuery().next() }
-            if (hasAppUser && !hasLibraryBooks) {
-                val dbFile = Path.of(dbPathStr).toAbsolutePath()
-                if (Files.exists(dbFile) && Files.size(dbFile) > 0) {
-                    val backupFile = dbFile.resolveSibling("${dbFile.fileName}.pre-local-library-${System.currentTimeMillis()}.bak")
-                    val escaped = backupFile.toAbsolutePath().toString().replace("'", "''")
-                    db.createStatement().use { st -> st.execute("VACUUM INTO '$escaped'") }
-                    println("[db] 数据库升级前已自动生成一致性备份：$backupFile")
-                }
+        val hasAppUser = db.prepareStatement("select 1 from sqlite_master where type='table' and name='app_user'")
+            .use { it.executeQuery().next() }
+        val hasLibraryBooks = db.prepareStatement("select 1 from sqlite_master where type='table' and name='library_books'")
+            .use { it.executeQuery().next() }
+        if (!hasAppUser || hasLibraryBooks) return
+
+        val dbFile = Path.of(dbPathStr).toAbsolutePath()
+        if (!Files.exists(dbFile) || Files.size(dbFile) <= 0L) return
+
+        val backupDir = preMigrationBackupDir ?: dbFile.parent
+        val backupFile = backupDir.resolve("${dbFile.fileName}.pre-local-library-${System.currentTimeMillis()}.bak")
+        try {
+            val escaped = backupFile.toAbsolutePath().toString().replace("'", "''")
+            db.createStatement().use { st -> st.execute("VACUUM INTO '$escaped'") }
+            if (!Files.isRegularFile(backupFile) || Files.size(backupFile) <= 0L) {
+                throw IllegalStateException("生成的备份文件为空或不存在：$backupFile")
             }
-        }.onFailure { error ->
-            println("[db] 数据库升级前自动备份跳过：${error.message}")
+            println("[db] 数据库升级前已自动生成一致性备份：$backupFile")
+        } catch (error: Throwable) {
+            runCatching { Files.deleteIfExists(backupFile) }
+            val msg = "数据库升级前一致性备份失败，已中止自动迁移以保护原有数据（目标：$backupFile）：${error.message}"
+            System.err.println("[db] $msg")
+            throw DatabaseMigrationBackupException(msg, error)
         }
     }
 

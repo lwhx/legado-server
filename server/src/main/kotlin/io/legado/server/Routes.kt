@@ -2718,7 +2718,11 @@ fun Route.apiRoutes(
             val saved = database.saveProgress(progress)
             if (progress.sourceId == LocalBookParser.LOC_BOOK_SOURCE_ID && progress.bookUrl.startsWith("local://lib/")) {
                 localLibraryService?.extractLibraryBookId(progress.bookUrl)?.let { libBookId ->
-                    runCatching { localLibraryService.store.updateReadingProgress(libBookId, progress.chapterIndex, progress.chapterTitle) }
+                    runCatching {
+                        val title = progress.chapterTitle?.takeIf { it.isNotBlank() }
+                            ?: localLibraryService.store.getChapter(libBookId, progress.chapterIndex)?.title
+                        localLibraryService.store.updateReadingProgress(libBookId, progress.chapterIndex, title)
+                    }
                 }
             }
             // 顺带把进度镜像到手机端的 bookProgress 文件（失败静默，绝不影响阅读保存）

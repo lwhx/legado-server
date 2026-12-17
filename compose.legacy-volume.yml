@@ -1,0 +1,13 @@
+# 兼容旧版 Docker 命名卷（legado-data）的 Compose Override 文件。
+# 旧版 compose.server.yml 使用项目作用域命名卷 `legado-data`（实际卷名通常为 `<原目录名>_legado-data`）。
+# 在原有部署目录直接执行即可零拷贝沿用旧数据卷：
+#   docker compose -f compose.server.yml -f compose.legacy-volume.yml up -d
+# 若部署目录已更名，请先执行 `docker volume ls | grep legado-data` 确认旧卷前缀，再指定 `-p <旧项目名>` 启动：
+#   docker compose -p <旧项目名> -f compose.server.yml -f compose.legacy-volume.yml up -d
+services:
+  legado-server:
+    volumes:
+      - legado-data:/data
+
+volumes:
+  legado-data:
