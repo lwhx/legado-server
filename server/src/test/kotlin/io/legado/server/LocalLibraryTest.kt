@@ -401,6 +401,7 @@ class LocalLibraryTest {
         val novel = booksDir.resolve("都市小说/都市测试.txt")
         Files.createDirectories(novel.parent)
         Files.writeString(novel, "第一章 相遇\n故事开始了。\n第二章 相知\n故事继续。\n", StandardCharsets.UTF_8)
+        Files.setLastModifiedTime(novel, java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis() - 120_000L))
 
         val config = ServerConfig(
             host = "127.0.0.1",
