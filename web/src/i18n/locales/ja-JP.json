@@ -58,6 +58,7 @@
   "header": {
     "shelf": "本棚",
     "library": "ライブラリ",
+    "localLibrary": "ローカル書庫",
     "explore": "見つける",
     "sources": "ブックソース",
     "subscriptions": "購読",

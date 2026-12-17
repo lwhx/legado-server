@@ -47,7 +47,6 @@ on:
         type: boolean
         default: true
 
-# release 构建按 tag 分组，避免后续 main push 的构建把正在推版本镜像的任务取消掉
 concurrency:
   group: docker-build-${{ inputs.tag_name || github.ref }}
   cancel-in-progress: true
@@ -57,7 +56,45 @@ permissions:
   packages: write
 
 jobs:
+  test:
+    name: Gate Tests Before Publish
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag_name || github.ref }}
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+
+      - name: Frontend Check & Tests
+        working-directory: web
+        run: |
+          npm ci --ignore-scripts --no-audit --fund=false
+          npm run check
+          npx tsx test/run-all.ts
+          npx tsx --test test/local-library.test.ts
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v3
+
+      - name: Run Backend Tests
+        run: ./gradlew :server:test --no-daemon
+
   docker:
+    name: Build and Push GHCR Image
+    needs: [test]
     runs-on: ubuntu-latest
 
     steps:
@@ -87,8 +124,7 @@ jobs:
           images: |
             ghcr.io/${{ github.repository }}
           tags: |
-            # 滚动 latest 已砍掉：只有 v* 正式版才打 latest，跟随最新 Release
-            type=raw,value=latest,enable=${{ inputs.tag_name != '' || startsWith(github.ref, 'refs/tags/v') }}
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || inputs.tag_name != '' || startsWith(github.ref, 'refs/tags/v') }}
             type=ref,event=branch
             type=semver,pattern={{version}},value=${{ inputs.tag_name || github.ref_name }}
             type=semver,pattern={{major}}.{{minor}},value=${{ inputs.tag_name || github.ref_name }}

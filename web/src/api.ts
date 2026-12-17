@@ -585,6 +585,7 @@ async function webDavWrite(path: string, init: RequestInit): Promise<void> {
 
 let csrfToken: string | null = null
 export const setCsrfToken = (token: string | null) => { csrfToken = token }
+export const getCsrfToken = (): string | null => csrfToken
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers)

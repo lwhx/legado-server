@@ -44,7 +44,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * 与备份条目的 64MiB 上限不同：这里是「一本书」的内容，20MiB 足够覆盖
  * 正常 TXT（几 MB）与图文 EPUB；同时挡住「误把几百 MB 的压缩包按 TXT 硬解析」。
  */
-private const val MAX_LOCAL_BOOK_BYTES = 20L * 1024 * 1024
+private const val MAX_LOCAL_BOOK_BYTES = 100L * 1024 * 1024
 
 /** 手动触发封面自愈时的单轮上限硬顶（防止一次管理请求把整架书都丢给上游）。 */
 private const val MAX_SELF_HEAL_LIMIT = 500
@@ -103,7 +103,13 @@ fun Route.apiRoutes(
      * 定时那一侧在 `Application` 里独立接线。可为 null ⇒ run-now 路由回 503。
      */
     autoCacheScheduler: AutoCacheScheduler? = null,
+    /** 独立本地书库服务（可为 null 以兼容旧测试）。 */
+    localLibraryService: LocalLibraryService? = null,
 ) {
+    fun currentMaxLocalBookBytes(): Long {
+        val mb = localLibraryService?.getSettings()?.maxFileSizeMb
+        return if (mb != null && mb > 0) mb.toLong() * 1024L * 1024L else MAX_LOCAL_BOOK_BYTES
+    }
     val webView = WebViewProxy(database)
 
     /** 书签页的封面链路（按书名+作者抓取 / 挂载上传的封面 / 回收孤儿封面）。 */
@@ -1021,6 +1027,16 @@ fun Route.apiRoutes(
             if (auth.requireSession(call, true) == null) return@post
             val request = call.receive<BookRequest>()
             val isLocal = request.sourceId == LocalBookParser.LOC_BOOK_SOURCE_ID
+            if (isLocal && request.bookUrl.startsWith("local://lib/") && localLibraryService != null) {
+                val libBookId = localLibraryService.extractLibraryBookId(request.bookUrl)
+                val details = libBookId?.let { localLibraryService.getBookDetailsForReader(it) }
+                if (details != null) {
+                    call.respond(details)
+                } else {
+                    call.respond(HttpStatusCode.NotFound, ApiError("not_found", "本地书籍不存在"))
+                }
+                return@post
+            }
             // 「书源不存在」与「本地书不在书架」是两条既有 404 契约，先在这里区分，
             // 再把真正的取详情交给 [fetchBookDetails]（封面深度回源补抓复用同一份逻辑）。
             if (!isLocal && database.getSource(request.sourceId) == null) {
@@ -1036,6 +1052,13 @@ fun Route.apiRoutes(
         post("/books/chapters") {
             if (auth.requireSession(call, true) == null) return@post
             val request = call.receive<BookRequest>()
+            if (request.sourceId == LocalBookParser.LOC_BOOK_SOURCE_ID && request.bookUrl.startsWith("local://lib/") && localLibraryService != null) {
+                val libBookId = localLibraryService.extractLibraryBookId(request.bookUrl)
+                if (libBookId != null) {
+                    call.respondCatching { localLibraryService.getBookChaptersForReader(libBookId) }
+                    return@post
+                }
+            }
             val cachedToc = database.getTocCache(request.sourceId, request.bookUrl)
                 ?: database.getTocCache(request.sourceId, request.bookUrl.removeSuffix("/toc") + "/toc")
             if (cachedToc != null && cachedToc.isNotEmpty()) {
@@ -1235,6 +1258,13 @@ fun Route.apiRoutes(
             val cached = bookUrl?.let { database.cachedContent(request.sourceId, it, request.chapterUrl) }
 
             if (request.sourceId == LocalBookParser.LOC_BOOK_SOURCE_ID) {
+                val libBookId = localLibraryService?.extractLibraryBookId(bookUrl ?: request.chapterUrl)
+                if (libBookId != null && localLibraryService != null) {
+                    call.respondCatching {
+                        localLibraryService.readChapterContentForReader(libBookId, request.chapterUrl, runner)
+                    }
+                    return@post
+                }
                 if (cached != null) {
                     val rules = database.getEnabledReplaceRulesForScope(bookName, "local://")
                     val jsSandbox = JsSandbox(runner)
@@ -2012,7 +2042,8 @@ fun Route.apiRoutes(
         }
         post("/bookshelf/import-local") {
             if (auth.requireSession(call, true) == null) return@post
-            val multipart = call.receiveMultipart()
+            val maxBytes = currentMaxLocalBookBytes()
+            val multipart = call.receiveMultipart(formFieldLimit = maxBytes)
             val items = mutableListOf<LocalBookImportItem>()
             var importedCount = 0
             var failedCount = 0
@@ -2020,7 +2051,10 @@ fun Route.apiRoutes(
                 if (part is PartData.FileItem) {
                     val originalFilename = part.originalFileName ?: "book.txt"
                     val bytes = part.streamProvider().readBytes()
-                    if (bytes.isNotEmpty()) {
+                    if (bytes.size.toLong() > maxBytes) {
+                        failedCount++
+                        items.add(LocalBookImportItem(filename = originalFilename, success = false, error = "文件超过 ${maxBytes / 1024 / 1024} MiB 上限"))
+                    } else if (bytes.isNotEmpty()) {
                         val item = importOneLocalBook(originalFilename, bytes, localBooksDirectory, coverCache, database)
                         if (item.success) importedCount++ else failedCount++
                         items.add(item)
@@ -2070,12 +2104,13 @@ fun Route.apiRoutes(
                 )
                 return@post
             }
-            // 体积上限：走的是本地文件，但仍要防「误把几百 MB 的东西按 TXT 硬解析」
+            // 体积上限：从本地书库配置动态读取（默认 100MiB）
+            val maxBytes = currentMaxLocalBookBytes()
             val size = runCatching { Files.size(target) }.getOrDefault(0L)
-            if (size > MAX_LOCAL_BOOK_BYTES) {
+            if (size > maxBytes) {
                 call.respond(
                     HttpStatusCode.BadRequest,
-                    ApiError("too_large", "文件超过 ${MAX_LOCAL_BOOK_BYTES / 1024 / 1024} MiB 上限"),
+                    ApiError("too_large", "文件超过 ${maxBytes / 1024 / 1024} MiB 上限"),
                 )
                 return@post
             }
@@ -2101,6 +2136,13 @@ fun Route.apiRoutes(
             val sourceId = call.request.queryParameters["sourceId"]; val bookUrl = call.request.queryParameters["bookUrl"]
             if (sourceId.isNullOrBlank() || bookUrl.isNullOrBlank()) { call.respond(HttpStatusCode.BadRequest, ApiError("invalid_bookshelf", "缺少书籍标识")); return@delete }
             bookCache.cancel(sourceId, bookUrl)
+            // 独立本地书库（local://lib/）移出书架只解除书架关联，绝不删除原始文件、封面与 library_books 记录
+            if (sourceId == LocalBookParser.LOC_BOOK_SOURCE_ID && bookUrl.startsWith("local://lib/")) {
+                localLibraryService?.extractLibraryBookId(bookUrl)?.let { localLibraryService.store.removeFromBookshelf(it) }
+                    ?: database.removeBookshelf(sourceId, bookUrl)
+                call.respond(mapOf("ok" to true))
+                return@delete
+            }
             if (sourceId == LocalBookParser.LOC_BOOK_SOURCE_ID) {
                 val bookId = bookUrl.removePrefix("local://").substringBefore('/')
                 if (bookId.isNotBlank()) {
@@ -2674,6 +2716,11 @@ fun Route.apiRoutes(
             // ——`scrollPosition` 仍然是比例语义，毫秒绝不塞进它（G2 §8 的裁决）。
             if (progress.sourceId.isBlank() || progress.bookUrl.isBlank() || progress.chapterUrl.isBlank() || progress.chapterIndex < 0 || !progress.scrollPosition.isFinite() || progress.scrollPosition !in 0.0..1.0 || (progress.positionMs != null && progress.positionMs < 0)) { call.respond(HttpStatusCode.BadRequest, ApiError("invalid_progress", "阅读进度无效")); return@put }
             val saved = database.saveProgress(progress)
+            if (progress.sourceId == LocalBookParser.LOC_BOOK_SOURCE_ID && progress.bookUrl.startsWith("local://lib/")) {
+                localLibraryService?.extractLibraryBookId(progress.bookUrl)?.let { libBookId ->
+                    runCatching { localLibraryService.store.updateReadingProgress(libBookId, progress.chapterIndex, progress.chapterTitle) }
+                }
+            }
             // 顺带把进度镜像到手机端的 bookProgress 文件（失败静默，绝不影响阅读保存）
             syncProgressToFile(saved, progress.chapterTitle)
             call.respond(saved)

@@ -1,0 +1,1866 @@
+package io.legado.server
+
+import java.sql.Connection
+import java.sql.ResultSet
+import java.util.UUID
+
+/**
+ * 本地书库数据访问层（Local Library Store）。
+ *
+ * 复用 [Database.withRead] / [Database.withWrite] 的受控单写入锁与读连接池，
+ * 所有批量章节写入均采用事务批处理，所有列表查询均为服务端分页 + JOIN（零 N+1）。
+ */
+class LocalLibraryStore(private val database: Database) {
+
+    @Volatile
+    private var ftsAvailable: Boolean = false
+
+    /** 初始化 SQLite FTS5 索引（仅 SQLite，失败时静默降级为普通索引 LIKE 查询）。 */
+    fun initializeFts() {
+        if (database.databaseEngine != DatabaseEngine.SQLITE) return
+        runCatching {
+            database.withWrite { db ->
+                db.createStatement().use { st ->
+                    st.execute(
+                        """
+                        create virtual table if not exists library_books_fts using fts5(
+                            book_id unindexed,
+                            title,
+                            author,
+                            category,
+                            tokenize = 'unicode61'
+                        )
+                        """.trimIndent()
+                    )
+                }
+            }
+            ftsAvailable = true
+        }.onFailure {
+            ftsAvailable = false
+        }
+    }
+
+    private fun upsertFts(db: Connection, bookId: String, title: String, author: String, category: String) {
+        if (!ftsAvailable) return
+        runCatching {
+            db.prepareStatement("delete from library_books_fts where book_id = ?").use {
+                it.setString(1, bookId)
+                it.executeUpdate()
+            }
+            db.prepareStatement("insert into library_books_fts(book_id, title, author, category) values(?, ?, ?, ?)").use {
+                it.setString(1, bookId)
+                it.setString(2, title)
+                it.setString(3, author)
+                it.setString(4, category)
+                it.executeUpdate()
+            }
+        }
+    }
+
+    // ==================== 设置读写 ====================
+
+    fun getSettings(defaultRootDir: String): LocalLibrarySettings = database.withRead { db ->
+        val map = mutableMapOf<String, String>()
+        db.prepareStatement("select key, value from library_settings").use { st ->
+            st.executeQuery().use { rs ->
+                while (rs.next()) {
+                    map[rs.getString(1)] = rs.getString(2)
+                }
+            }
+        }
+        LocalLibrarySettings(
+            enabled = map["enabled"]?.toBooleanStrictOrNull() ?: true,
+            scanRootDir = map["scanRootDir"]?.takeIf { it.isNotBlank() } ?: defaultRootDir,
+            scanOnStartup = map["scanOnStartup"]?.toBooleanStrictOrNull() ?: true,
+            autoScanEnabled = map["autoScanEnabled"]?.toBooleanStrictOrNull() ?: true,
+            autoScanIntervalMinutes = (map["autoScanIntervalMinutes"]?.toIntOrNull() ?: 30).coerceIn(1, 1440),
+            recursiveScan = map["recursiveScan"]?.toBooleanStrictOrNull() ?: true,
+            incrementalScan = map["incrementalScan"]?.toBooleanStrictOrNull() ?: true,
+            parseMode = map["parseMode"]?.takeIf { it in setOf("full", "on_demand", "hybrid") } ?: "hybrid",
+            parseConcurrency = (map["parseConcurrency"]?.toIntOrNull() ?: 3).coerceIn(1, 4),
+            maxFileSizeMb = (map["maxFileSizeMb"]?.toIntOrNull() ?: 100).coerceIn(1, 2048),
+            fileStableWaitSeconds = (map["fileStableWaitSeconds"]?.toIntOrNull() ?: 60).coerceIn(0, 600),
+            autoDeduplicate = map["autoDeduplicate"]?.toBooleanStrictOrNull() ?: true,
+            autoCategorize = map["autoCategorize"]?.toBooleanStrictOrNull() ?: true,
+            autoExtractCover = map["autoExtractCover"]?.toBooleanStrictOrNull() ?: true,
+            autoAddToShelf = map["autoAddToShelf"]?.toBooleanStrictOrNull() ?: false,
+            keepOriginalFiles = true, // 强制开启，禁止修改/删除原始文件
+            maxRetries = (map["maxRetries"]?.toIntOrNull() ?: 3).coerceIn(0, 10),
+            cacheQuotaGb = (map["cacheQuotaGb"]?.toDoubleOrNull() ?: 5.0).coerceIn(0.5, 500.0),
+            defaultPageSize = (map["defaultPageSize"]?.toIntOrNull() ?: 48).let {
+                if (it in setOf(24, 48, 96, 192)) it else 48
+            },
+            customTocRegex = map["customTocRegex"] ?: "",
+        )
+    }
+
+    fun saveSettings(settings: LocalLibrarySettings): LocalLibrarySettings = database.withWrite { db ->
+        val safe = settings.copy(
+            autoScanIntervalMinutes = settings.autoScanIntervalMinutes.coerceIn(1, 1440),
+            parseMode = settings.parseMode.takeIf { it in setOf("full", "on_demand", "hybrid") } ?: "hybrid",
+            parseConcurrency = settings.parseConcurrency.coerceIn(1, 4),
+            maxFileSizeMb = settings.maxFileSizeMb.coerceIn(1, 2048),
+            fileStableWaitSeconds = settings.fileStableWaitSeconds.coerceIn(0, 600),
+            keepOriginalFiles = true,
+            maxRetries = settings.maxRetries.coerceIn(0, 10),
+            cacheQuotaGb = settings.cacheQuotaGb.coerceIn(0.5, 500.0),
+            defaultPageSize = settings.defaultPageSize.takeIf { it in setOf(24, 48, 96, 192) } ?: 48,
+        )
+        val entries = mapOf(
+            "enabled" to safe.enabled.toString(),
+            "scanRootDir" to safe.scanRootDir,
+            "scanOnStartup" to safe.scanOnStartup.toString(),
+            "autoScanEnabled" to safe.autoScanEnabled.toString(),
+            "autoScanIntervalMinutes" to safe.autoScanIntervalMinutes.toString(),
+            "recursiveScan" to safe.recursiveScan.toString(),
+            "incrementalScan" to safe.incrementalScan.toString(),
+            "parseMode" to safe.parseMode,
+            "parseConcurrency" to safe.parseConcurrency.toString(),
+            "maxFileSizeMb" to safe.maxFileSizeMb.toString(),
+            "fileStableWaitSeconds" to safe.fileStableWaitSeconds.toString(),
+            "autoDeduplicate" to safe.autoDeduplicate.toString(),
+            "autoCategorize" to safe.autoCategorize.toString(),
+            "autoExtractCover" to safe.autoExtractCover.toString(),
+            "autoAddToShelf" to safe.autoAddToShelf.toString(),
+            "keepOriginalFiles" to "true",
+            "maxRetries" to safe.maxRetries.toString(),
+            "cacheQuotaGb" to safe.cacheQuotaGb.toString(),
+            "defaultPageSize" to safe.defaultPageSize.toString(),
+            "customTocRegex" to safe.customTocRegex,
+        )
+        val now = System.currentTimeMillis()
+        val prevAutoCommit = db.autoCommit
+        db.autoCommit = false
+        try {
+            db.prepareStatement(
+                "insert into library_settings(key, value, updated_at) values(?, ?, ?) " +
+                    "on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at"
+            ).use { st ->
+                for ((k, v) in entries) {
+                    st.setString(1, k)
+                    st.setString(2, v)
+                    st.setLong(3, now)
+                    st.addBatch()
+                }
+                st.executeBatch()
+            }
+            db.commit()
+        } catch (t: Throwable) {
+            runCatching { db.rollback() }
+            throw t
+        } finally {
+            db.autoCommit = prevAutoCommit
+        }
+        safe
+    }
+
+    // ==================== 书籍与文件索引 CRUD ====================
+
+    data class FileRecord(
+        val id: Long,
+        val bookId: String,
+        val relativePath: String,
+        val fileName: String,
+        val folderPath: String,
+        val format: String,
+        val fileSize: Long,
+        val fileMtime: Long,
+        val sha256: String?,
+        val status: String,
+        val isPrimary: Boolean,
+        val lastSeenAt: Long,
+    )
+
+    fun listAllFileRecords(): List<FileRecord> = database.withRead { db ->
+        val list = mutableListOf<FileRecord>()
+        db.prepareStatement(
+            "select id, book_id, relative_path, file_name, folder_path, format, file_size, file_mtime, sha256, status, is_primary, last_seen_at from library_files"
+        ).use { st ->
+            st.executeQuery().use { rs ->
+                while (rs.next()) {
+                    list.add(readFileRecord(rs))
+                }
+            }
+        }
+        list
+    }
+
+    fun findFileByRelativePath(relativePath: String): FileRecord? = database.withRead { db ->
+        db.prepareStatement(
+            "select id, book_id, relative_path, file_name, folder_path, format, file_size, file_mtime, sha256, status, is_primary, last_seen_at from library_files where relative_path = ?"
+        ).use { st ->
+            st.setString(1, relativePath)
+            st.executeQuery().use { rs -> if (rs.next()) readFileRecord(rs) else null }
+        }
+    }
+
+    fun findPrimaryFileForBook(bookId: String): FileRecord? = database.withRead { db ->
+        db.prepareStatement(
+            "select id, book_id, relative_path, file_name, folder_path, format, file_size, file_mtime, sha256, status, is_primary, last_seen_at " +
+                "from library_files where book_id = ? order by case when status = 'active' then 0 else 1 end, is_primary desc, id asc limit 1"
+        ).use { st ->
+            st.setString(1, bookId)
+            st.executeQuery().use { rs -> if (rs.next()) readFileRecord(rs) else null }
+        }
+    }
+
+    fun listFilesForBook(bookId: String): List<LocalLibraryFileInfo> = database.withRead { db ->
+        val list = mutableListOf<LocalLibraryFileInfo>()
+        db.prepareStatement(
+            "select id, book_id, relative_path, file_name, folder_path, format, file_size, file_mtime, sha256, status, is_primary, last_seen_at " +
+                "from library_files where book_id = ? order by is_primary desc, id asc"
+        ).use { st ->
+            st.setString(1, bookId)
+            st.executeQuery().use { rs ->
+                while (rs.next()) {
+                    val r = readFileRecord(rs)
+                    list.add(
+                        LocalLibraryFileInfo(
+                            id = r.id,
+                            bookId = r.bookId,
+                            relativePath = r.relativePath,
+                            fileName = r.fileName,
+                            folderPath = r.folderPath,
+                            format = r.format,
+                            fileSize = r.fileSize,
+                            fileMtime = r.fileMtime,
+                            sha256 = r.sha256,
+                            status = r.status,
+                            isPrimary = r.isPrimary,
+                            lastSeenAt = r.lastSeenAt,
+                        )
+                    )
+                }
+            }
+        }
+        list
+    }
+
+    fun findFilesBySha256(sha256: String): List<FileRecord> = database.withRead { db ->
+        val list = mutableListOf<FileRecord>()
+        db.prepareStatement(
+            "select id, book_id, relative_path, file_name, folder_path, format, file_size, file_mtime, sha256, status, is_primary, last_seen_at " +
+                "from library_files where sha256 = ? order by is_primary desc, id asc"
+        ).use { st ->
+            st.setString(1, sha256)
+            st.executeQuery().use { rs ->
+                while (rs.next()) list.add(readFileRecord(rs))
+            }
+        }
+        list
+    }
+
+    private fun readFileRecord(rs: ResultSet) = FileRecord(
+        id = rs.getLong(1),
+        bookId = rs.getString(2),
+        relativePath = rs.getString(3),
+        fileName = rs.getString(4),
+        folderPath = rs.getString(5) ?: "",
+        format = rs.getString(6) ?: "txt",
+        fileSize = rs.getLong(7),
+        fileMtime = rs.getLong(8),
+        sha256 = rs.getString(9),
+        status = rs.getString(10) ?: "active",
+        isPrimary = rs.getInt(11) != 0,
+        lastSeenAt = rs.getLong(12),
+    )
+
+    /** 新增扫描书籍及对应文件索引记录。 */
+    fun insertScannedBook(
+        bookId: String,
+        title: String,
+        author: String,
+        category: String,
+        versionTag: String,
+        format: String,
+        fileSize: Long,
+        fileMtime: Long,
+        sha256: String?,
+        relativePath: String,
+        fileName: String,
+        folderPath: String,
+        coverKey: String?,
+        coverContentType: String?,
+        parseStatus: String = "pending",
+    ) = database.withWrite { db ->
+        val now = System.currentTimeMillis()
+        val bookUrl = "local://lib/$bookId"
+        val prevAutoCommit = db.autoCommit
+        db.autoCommit = false
+        try {
+            db.prepareStatement(
+                """
+                insert into library_books(
+                    id, book_url, source_type, title, author, category, version_tag, format,
+                    cover_key, cover_content_type, file_size, parse_status, file_mtime,
+                    content_hash, content_version, added_at, updated_at
+                ) values(?, ?, 'scan', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                """.trimIndent()
+            ).use { st ->
+                st.setString(1, bookId)
+                st.setString(2, bookUrl)
+                st.setString(3, title)
+                st.setString(4, author)
+                st.setString(5, category)
+                st.setString(6, versionTag)
+                st.setString(7, format)
+                st.setString(8, coverKey)
+                st.setString(9, coverContentType)
+                st.setLong(10, fileSize)
+                st.setString(11, parseStatus)
+                st.setLong(12, fileMtime)
+                st.setString(13, sha256)
+                st.setLong(14, now)
+                st.setLong(15, now)
+                st.executeUpdate()
+            }
+            db.prepareStatement(
+                """
+                insert into library_files(
+                    book_id, relative_path, file_name, folder_path, format,
+                    file_size, file_mtime, sha256, status, is_primary, last_seen_at, created_at, updated_at
+                ) values(?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?, ?)
+                """.trimIndent()
+            ).use { st ->
+                st.setString(1, bookId)
+                st.setString(2, relativePath)
+                st.setString(3, fileName)
+                st.setString(4, folderPath)
+                st.setString(5, format)
+                st.setLong(6, fileSize)
+                st.setLong(7, fileMtime)
+                st.setString(8, sha256)
+                st.setLong(9, now)
+                st.setLong(10, now)
+                st.setLong(11, now)
+                st.executeUpdate()
+            }
+            upsertFts(db, bookId, title, author, category)
+            db.commit()
+        } catch (t: Throwable) {
+            runCatching { db.rollback() }
+            throw t
+        } finally {
+            db.autoCommit = prevAutoCommit
+        }
+    }
+
+    /** 文件重命名或移动：更新路径与分类（保留原书籍 ID、阅读记录和用户手动编辑的信息）。 */
+    fun updateFileMovedOrRenamed(
+        fileId: Long,
+        bookId: String,
+        newRelativePath: String,
+        newFileName: String,
+        newFolderPath: String,
+        fileSize: Long,
+        fileMtime: Long,
+        sha256: String?,
+        newMeta: LocalLibraryMetadata.ExtractedMeta?,
+        autoCategorize: Boolean,
+    ) = database.withWrite { db ->
+        val now = System.currentTimeMillis()
+        val prevAutoCommit = db.autoCommit
+        db.autoCommit = false
+        try {
+            db.prepareStatement(
+                """
+                update library_files
+                set relative_path = ?, file_name = ?, folder_path = ?, file_size = ?, file_mtime = ?,
+                    sha256 = coalesce(?, sha256), status = 'active', last_seen_at = ?, updated_at = ?
+                where id = ?
+                """.trimIndent()
+            ).use { st ->
+                st.setString(1, newRelativePath)
+                st.setString(2, newFileName)
+                st.setString(3, newFolderPath)
+                st.setLong(4, fileSize)
+                st.setLong(5, fileMtime)
+                st.setString(6, sha256)
+                st.setLong(7, now)
+                st.setLong(8, now)
+                st.setLong(9, fileId)
+                st.executeUpdate()
+            }
+            // 若书籍之前标记为 missing，自动恢复为 parsed 或 pending
+            var manualEdited = false
+            var currentTitle = ""
+            var currentAuthor = ""
+            var currentCategory = ""
+            var chapterCount = 0
+            var parseStatus = "pending"
+            db.prepareStatement("select manual_edited, title, author, category, chapter_count, parse_status from library_books where id = ?").use { st ->
+                st.setString(1, bookId)
+                st.executeQuery().use { rs ->
+                    if (rs.next()) {
+                        manualEdited = rs.getInt(1) != 0
+                        currentTitle = rs.getString(2) ?: ""
+                        currentAuthor = rs.getString(3) ?: ""
+                        currentCategory = rs.getString(4) ?: ""
+                        chapterCount = rs.getInt(5)
+                        parseStatus = rs.getString(6) ?: "pending"
+                    }
+                }
+            }
+            val restoredStatus = if (parseStatus == "missing") {
+                if (chapterCount > 0) "parsed" else "pending"
+            } else parseStatus
+            val finalCategory = if (!manualEdited && autoCategorize && newMeta != null) {
+                newMeta.category.ifBlank { newFolderPath }
+            } else currentCategory
+
+            db.prepareStatement(
+                "update library_books set parse_status = ?, category = ?, file_mtime = ?, updated_at = ? where id = ?"
+            ).use { st ->
+                st.setString(1, restoredStatus)
+                st.setString(2, finalCategory)
+                st.setLong(3, fileMtime)
+                st.setLong(4, now)
+                st.setString(5, bookId)
+                st.executeUpdate()
+            }
+            upsertFts(db, bookId, currentTitle, currentAuthor, finalCategory)
+            db.commit()
+        } catch (t: Throwable) {
+            runCatching { db.rollback() }
+            throw t
+        } finally {
+            db.autoCommit = prevAutoCommit
+        }
+    }
+
+    /** 标记文件已触达（未修改跳过时仅更新 last_seen_at / 恢复 missing 状态）。 */
+    fun touchFileActive(fileId: Long, bookId: String, now: Long) = database.withWrite { db ->
+        db.prepareStatement("update library_files set status = 'active', last_seen_at = ? where id = ?").use {
+            it.setLong(1, now)
+            it.setLong(2, fileId)
+            it.executeUpdate()
+        }
+        db.prepareStatement(
+            "update library_books set parse_status = case when chapter_count > 0 then 'parsed' else 'pending' end, updated_at = ? " +
+                "where id = ? and parse_status = 'missing'"
+        ).use {
+            it.setLong(1, now)
+            it.setString(2, bookId)
+            it.executeUpdate()
+        }
+    }
+
+    /** 附加精确重复文件路径到已有书籍（不重复解析），并写入 library_duplicates。 */
+    fun attachExactDuplicateFile(
+        primaryBookId: String,
+        relativePath: String,
+        fileName: String,
+        folderPath: String,
+        format: String,
+        fileSize: Long,
+        fileMtime: Long,
+        sha256: String,
+    ) = database.withWrite { db ->
+        val now = System.currentTimeMillis()
+        db.prepareStatement(
+            """
+            insert into library_files(
+                book_id, relative_path, file_name, folder_path, format,
+                file_size, file_mtime, sha256, status, is_primary, last_seen_at, created_at, updated_at
+            ) values(?, ?, ?, ?, ?, ?, ?, ?, 'duplicate', 0, ?, ?, ?)
+            on conflict(relative_path) do update set
+                book_id = excluded.book_id,
+                file_size = excluded.file_size,
+                file_mtime = excluded.file_mtime,
+                sha256 = excluded.sha256,
+                status = 'duplicate',
+                last_seen_at = excluded.last_seen_at,
+                updated_at = excluded.updated_at
+            """.trimIndent()
+        ).use { st ->
+            st.setString(1, primaryBookId)
+            st.setString(2, relativePath)
+            st.setString(3, fileName)
+            st.setString(4, folderPath)
+            st.setString(5, format)
+            st.setLong(6, fileSize)
+            st.setLong(7, fileMtime)
+            st.setString(8, sha256)
+            st.setLong(9, now)
+            st.setLong(10, now)
+            st.setLong(11, now)
+            st.executeUpdate()
+        }
+    }
+
+    /** 记录文件内容已变化：更新 size/mtime/hash、递增 content_version、置为 pending 待重析。 */
+    fun markFileModifiedForReparse(
+        fileId: Long,
+        bookId: String,
+        fileSize: Long,
+        fileMtime: Long,
+        sha256: String?,
+    ) = database.withWrite { db ->
+        val now = System.currentTimeMillis()
+        db.prepareStatement(
+            "update library_files set file_size = ?, file_mtime = ?, sha256 = ?, status = 'active', last_seen_at = ?, updated_at = ? where id = ?"
+        ).use { st ->
+            st.setLong(1, fileSize)
+            st.setLong(2, fileMtime)
+            st.setString(3, sha256)
+            st.setLong(4, now)
+            st.setLong(5, now)
+            st.setLong(6, fileId)
+            st.executeUpdate()
+        }
+        db.prepareStatement(
+            "update library_books set file_size = ?, file_mtime = ?, content_hash = ?, content_version = content_version + 1, " +
+                "parse_status = 'pending', parse_error = null, retry_count = 0, updated_at = ? where id = ?"
+        ).use { st ->
+            st.setLong(1, fileSize)
+            st.setLong(2, fileMtime)
+            st.setString(3, sha256)
+            st.setLong(4, now)
+            st.setString(5, bookId)
+            st.executeUpdate()
+        }
+    }
+
+    /** 标记未见到的文件为缺失，若某书的所有文件都缺失则将书籍标记为 missing（保留阅读记录与书签）。 */
+    fun markFilesMissing(missingFileIds: List<Long>) {
+        if (missingFileIds.isEmpty()) return
+        database.withWrite { db ->
+            val now = System.currentTimeMillis()
+            val affectedBooks = mutableSetOf<String>()
+            val prevAutoCommit = db.autoCommit
+            db.autoCommit = false
+            try {
+                db.prepareStatement("select book_id from library_files where id = ?").use { q ->
+                    db.prepareStatement("update library_files set status = 'missing', updated_at = ? where id = ?").use { upd ->
+                        for (fid in missingFileIds) {
+                            q.setLong(1, fid)
+                            q.executeQuery().use { rs ->
+                                if (rs.next()) affectedBooks.add(rs.getString(1))
+                            }
+                            upd.setLong(1, now)
+                            upd.setLong(2, fid)
+                            upd.addBatch()
+                        }
+                        upd.executeBatch()
+                    }
+                }
+                for (bookId in affectedBooks) {
+                    val activeCount = db.prepareStatement("select count(*) from library_files where book_id = ? and status != 'missing'").use { st ->
+                        st.setString(1, bookId)
+                        st.executeQuery().use { rs -> if (rs.next()) rs.getInt(1) else 0 }
+                    }
+                    if (activeCount == 0) {
+                        db.prepareStatement("update library_books set parse_status = 'missing', updated_at = ? where id = ?").use { st ->
+                            st.setLong(1, now)
+                            st.setString(2, bookId)
+                            st.executeUpdate()
+                        }
+                    }
+                }
+                db.commit()
+            } catch (t: Throwable) {
+                runCatching { db.rollback() }
+                throw t
+            } finally {
+                db.autoCommit = prevAutoCommit
+            }
+        }
+    }
+
+    /** 批量事务保存解析结果（章节索引 + 元数据 + 封面）。用户手动编辑过的字段绝不被覆盖。 */
+    fun saveParseResult(
+        bookId: String,
+        indexResult: LocalLibraryParser.IndexResult,
+        coverKey: String?,
+        coverContentType: String?,
+    ) = database.withWrite { db ->
+        val now = System.currentTimeMillis()
+        val prevAutoCommit = db.autoCommit
+        db.autoCommit = false
+        try {
+            var manualEdited = false
+            var curTitle = ""
+            var curAuthor = ""
+            var curIntro: String? = null
+            var curCategory = ""
+            var curCoverKey: String? = null
+            var curCoverType: String? = null
+            var contentVersion = 1
+
+            db.prepareStatement(
+                "select manual_edited, title, author, intro, category, cover_key, cover_content_type, content_version from library_books where id = ?"
+            ).use { st ->
+                st.setString(1, bookId)
+                st.executeQuery().use { rs ->
+                    if (rs.next()) {
+                        manualEdited = rs.getInt(1) != 0
+                        curTitle = rs.getString(2) ?: ""
+                        curAuthor = rs.getString(3) ?: ""
+                        curIntro = rs.getString(4)
+                        curCategory = rs.getString(5) ?: ""
+                        curCoverKey = rs.getString(6)
+                        curCoverType = rs.getString(7)
+                        contentVersion = rs.getInt(8)
+                    }
+                }
+            }
+
+            val finalTitle = if (manualEdited) curTitle else (indexResult.title?.takeIf { it.isNotBlank() } ?: curTitle)
+            val finalAuthor = if (manualEdited) curAuthor else (indexResult.author?.takeIf { it.isNotBlank() } ?: curAuthor)
+            val finalIntro = if (manualEdited && !curIntro.isNullOrBlank()) curIntro else (indexResult.intro ?: curIntro)
+            val finalCoverKey = if (manualEdited && !curCoverKey.isNullOrBlank()) curCoverKey else (coverKey ?: curCoverKey)
+            val finalCoverType = if (manualEdited && !curCoverKey.isNullOrBlank()) curCoverType else (coverContentType ?: curCoverType)
+
+            db.prepareStatement("delete from library_chapters where book_id = ?").use { st ->
+                st.setString(1, bookId)
+                st.executeUpdate()
+            }
+
+            db.prepareStatement(
+                """
+                insert into library_chapters(
+                    book_id, chapter_index, title, start_offset, end_offset, word_count, epub_href, encoding, file_version
+                ) values(?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """.trimIndent()
+            ).use { st ->
+                var batchCount = 0
+                for (ch in indexResult.chapters) {
+                    st.setString(1, bookId)
+                    st.setInt(2, ch.index)
+                    st.setString(3, ch.title)
+                    st.setLong(4, ch.startOffset)
+                    st.setLong(5, ch.endOffset)
+                    st.setLong(6, ch.wordCount)
+                    st.setString(7, ch.epubHref)
+                    st.setString(8, indexResult.encoding)
+                    st.setInt(9, contentVersion)
+                    st.addBatch()
+                    batchCount++
+                    if (batchCount % 500 == 0) {
+                        st.executeBatch()
+                    }
+                }
+                if (batchCount % 500 != 0) {
+                    st.executeBatch()
+                }
+            }
+
+            db.prepareStatement(
+                """
+                update library_books
+                set title = ?, author = ?, intro = ?, cover_key = ?, cover_content_type = ?,
+                    chapter_count = ?, word_count = ?, encoding = ?,
+                    parse_status = 'parsed', parse_error = null, updated_at = ?
+                where id = ?
+                """.trimIndent()
+            ).use { st ->
+                st.setString(1, finalTitle)
+                st.setString(2, finalAuthor)
+                st.setString(3, finalIntro)
+                st.setString(4, finalCoverKey)
+                st.setString(5, finalCoverType)
+                st.setInt(6, indexResult.chapters.size)
+                st.setLong(7, indexResult.totalWordCount)
+                st.setString(8, indexResult.encoding)
+                st.setLong(9, now)
+                st.setString(10, bookId)
+                st.executeUpdate()
+            }
+
+            // 同步更新已在书架上的封面与元信息
+            val bookUrl = "local://lib/$bookId"
+            db.prepareStatement(
+                "update book_shelf set name = ?, author = ?, cover_key = coalesce(?, cover_key) where source_id = ? and book_url = ?"
+            ).use { st ->
+                st.setString(1, finalTitle)
+                st.setString(2, finalAuthor.ifBlank { null })
+                st.setString(3, finalCoverKey)
+                st.setString(4, LocalBookParser.LOC_BOOK_SOURCE_ID)
+                st.setString(5, bookUrl)
+                st.executeUpdate()
+            }
+
+            upsertFts(db, bookId, finalTitle, finalAuthor, curCategory)
+            db.commit()
+        } catch (t: Throwable) {
+            runCatching { db.rollback() }
+            throw t
+        } finally {
+            db.autoCommit = prevAutoCommit
+        }
+    }
+
+    fun updateBookParseStatus(bookId: String, status: String, error: String? = null, incrementRetry: Boolean = false) =
+        database.withWrite { db ->
+            val now = System.currentTimeMillis()
+            val sql = if (incrementRetry) {
+                "update library_books set parse_status = ?, parse_error = ?, retry_count = retry_count + 1, updated_at = ? where id = ?"
+            } else {
+                "update library_books set parse_status = ?, parse_error = ?, updated_at = ? where id = ?"
+            }
+            db.prepareStatement(sql).use { st ->
+                st.setString(1, status)
+                st.setString(2, error?.take(1000))
+                st.setLong(3, now)
+                st.setString(4, bookId)
+                st.executeUpdate()
+            }
+        }
+
+    // ==================== 章节读取 ====================
+
+    data class StoredChapter(
+        val bookId: String,
+        val chapterIndex: Int,
+        val title: String,
+        val startOffset: Long,
+        val endOffset: Long,
+        val wordCount: Long,
+        val epubHref: String?,
+        val encoding: String?,
+        val fileVersion: Int,
+    )
+
+    fun listChapters(bookId: String): List<StoredChapter> = database.withRead { db ->
+        val list = mutableListOf<StoredChapter>()
+        db.prepareStatement(
+            "select book_id, chapter_index, title, start_offset, end_offset, word_count, epub_href, encoding, file_version " +
+                "from library_chapters where book_id = ? order by chapter_index asc"
+        ).use { st ->
+            st.setString(1, bookId)
+            st.executeQuery().use { rs ->
+                while (rs.next()) {
+                    list.add(readStoredChapter(rs))
+                }
+            }
+        }
+        list
+    }
+
+    fun getChapter(bookId: String, chapterIndex: Int): StoredChapter? = database.withRead { db ->
+        db.prepareStatement(
+            "select book_id, chapter_index, title, start_offset, end_offset, word_count, epub_href, encoding, file_version " +
+                "from library_chapters where book_id = ? and chapter_index = ?"
+        ).use { st ->
+            st.setString(1, bookId)
+            st.setInt(2, chapterIndex)
+            st.executeQuery().use { rs -> if (rs.next()) readStoredChapter(rs) else null }
+        }
+    }
+
+    private fun readStoredChapter(rs: ResultSet) = StoredChapter(
+        bookId = rs.getString(1),
+        chapterIndex = rs.getInt(2),
+        title = rs.getString(3),
+        startOffset = rs.getLong(4),
+        endOffset = rs.getLong(5),
+        wordCount = rs.getLong(6),
+        epubHref = rs.getString(7),
+        encoding = rs.getString(8),
+        fileVersion = rs.getInt(9),
+    )
+
+    // ==================== 服务端分页查询 ====================
+
+    fun getBook(bookId: String): LocalLibraryBookItem? = database.withRead { db ->
+        val sql = """
+            select b.id, b.book_url, b.source_type, b.title, b.author, b.intro, b.category, b.version_tag,
+                   b.format, b.cover_key, b.file_size, b.chapter_count, b.word_count, b.encoding,
+                   b.parse_status, b.parse_error, b.retry_count, b.is_favorite, b.read_status,
+                   b.last_read_at, b.last_chapter_index, b.last_chapter_name, b.manual_edited,
+                   b.hidden_duplicate, b.primary_book_id, b.custom_toc_regex, b.file_mtime,
+                   b.content_hash, b.added_at, b.updated_at,
+                   case when s.book_url is not null then 1 else 0 end as in_shelf,
+                   coalesce((select f.relative_path from library_files f where f.book_id = b.id order by f.is_primary desc, f.id asc limit 1), '') as rel_path
+            from library_books b
+            left join book_shelf s on s.source_id = ? and s.book_url = b.book_url
+            where b.id = ?
+        """.trimIndent()
+        db.prepareStatement(sql).use { st ->
+            st.setString(1, LocalBookParser.LOC_BOOK_SOURCE_ID)
+            st.setString(2, bookId)
+            st.executeQuery().use { rs -> if (rs.next()) mapBookRow(rs) else null }
+        }
+    }
+
+    fun queryBooks(
+        keyword: String? = null,
+        searchField: String? = null, // all | title | author
+        category: String? = null,
+        format: String? = null,
+        parseStatus: String? = null,
+        readStatus: String? = null,
+        favorite: Boolean? = null,
+        inShelf: Boolean? = null,
+        includeHiddenDuplicates: Boolean = false,
+        sort: String = "added_desc",
+        page: Int = 1,
+        pageSize: Int = 48,
+    ): LocalLibraryBookListResponse = database.withRead { db ->
+        val safePageSize = pageSize.coerceIn(1, 200)
+        val safePage = page.coerceAtLeast(1)
+
+        val where = mutableListOf<String>()
+        val params = mutableListOf<Any>()
+
+        if (!includeHiddenDuplicates) {
+            where.add("b.hidden_duplicate = 0")
+        }
+
+        val trimmedKw = keyword?.trim().orEmpty()
+        if (trimmedKw.isNotEmpty()) {
+            val likeParam = "%${trimmedKw.lowercase()}%"
+            when (searchField?.lowercase()) {
+                "title" -> {
+                    where.add("lower(b.title) like ?")
+                    params.add(likeParam)
+                }
+                "author" -> {
+                    where.add("lower(b.author) like ?")
+                    params.add(likeParam)
+                }
+                else -> {
+                    if (ftsAvailable && trimmedKw.length >= 2 && !trimmedKw.any { it in "\"'*():^" }) {
+                        where.add(
+                            "(b.id in (select book_id from library_books_fts where library_books_fts match ?) " +
+                                "or lower(b.title) like ? or lower(b.author) like ? or lower(b.category) like ?)"
+                        )
+                        params.add("\"$trimmedKw\"*")
+                        params.add(likeParam)
+                        params.add(likeParam)
+                        params.add(likeParam)
+                    } else {
+                        where.add("(lower(b.title) like ? or lower(b.author) like ? or lower(b.category) like ?)")
+                        params.add(likeParam)
+                        params.add(likeParam)
+                        params.add(likeParam)
+                    }
+                }
+            }
+        }
+
+        val trimmedCat = category?.trim().orEmpty()
+        if (trimmedCat.isNotEmpty()) {
+            if (trimmedCat == "__uncategorized__") {
+                where.add("b.category = ''")
+            } else {
+                where.add("(b.category = ? or b.category like ?)")
+                params.add(trimmedCat)
+                params.add("$trimmedCat/%")
+            }
+        }
+
+        if (!format.isNullOrBlank() && format != "all") {
+            where.add("lower(b.format) = ?")
+            params.add(format.trim().lowercase())
+        }
+        if (!parseStatus.isNullOrBlank() && parseStatus != "all") {
+            where.add("b.parse_status = ?")
+            params.add(parseStatus.trim().lowercase())
+        }
+        if (!readStatus.isNullOrBlank() && readStatus != "all") {
+            where.add("b.read_status = ?")
+            params.add(readStatus.trim().lowercase())
+        }
+        if (favorite != null) {
+            where.add("b.is_favorite = ?")
+            params.add(if (favorite) 1 else 0)
+        }
+        if (inShelf != null) {
+            where.add(if (inShelf) "s.book_url is not null" else "s.book_url is null")
+        }
+
+        val whereClause = if (where.isEmpty()) "" else "where " + where.joinToString(" and ")
+
+        val countSql = """
+            select count(*)
+            from library_books b
+            left join book_shelf s on s.source_id = ? and s.book_url = b.book_url
+            $whereClause
+        """.trimIndent()
+
+        val total = db.prepareStatement(countSql).use { st ->
+            st.setString(1, LocalBookParser.LOC_BOOK_SOURCE_ID)
+            bindParams(st, params, startIdx = 2)
+            st.executeQuery().use { rs -> if (rs.next()) rs.getLong(1) else 0L }
+        }
+
+        val orderBy = when (sort) {
+            "last_read_desc" -> "b.last_read_at desc, b.added_at desc"
+            "mtime_desc" -> "b.file_mtime desc, b.added_at desc"
+            "size_desc" -> "b.file_size desc, b.title asc"
+            "size_asc" -> "b.file_size asc, b.title asc"
+            "title_asc" -> "lower(b.title) asc, b.id asc"
+            "author_asc" -> "lower(b.author) asc, lower(b.title) asc"
+            "words_desc" -> "b.word_count desc, b.file_size desc"
+            "random" -> "random()"
+            else -> "b.added_at desc, b.id desc"
+        }
+
+        val offset = (safePage - 1) * safePageSize
+        val listSql = """
+            select b.id, b.book_url, b.source_type, b.title, b.author, b.intro, b.category, b.version_tag,
+                   b.format, b.cover_key, b.file_size, b.chapter_count, b.word_count, b.encoding,
+                   b.parse_status, b.parse_error, b.retry_count, b.is_favorite, b.read_status,
+                   b.last_read_at, b.last_chapter_index, b.last_chapter_name, b.manual_edited,
+                   b.hidden_duplicate, b.primary_book_id, b.custom_toc_regex, b.file_mtime,
+                   b.content_hash, b.added_at, b.updated_at,
+                   case when s.book_url is not null then 1 else 0 end as in_shelf,
+                   coalesce((select f.relative_path from library_files f where f.book_id = b.id order by f.is_primary desc, f.id asc limit 1), '') as rel_path
+            from library_books b
+            left join book_shelf s on s.source_id = ? and s.book_url = b.book_url
+            $whereClause
+            order by $orderBy
+            limit ? offset ?
+        """.trimIndent()
+
+        val items = mutableListOf<LocalLibraryBookItem>()
+        db.prepareStatement(listSql).use { st ->
+            st.setString(1, LocalBookParser.LOC_BOOK_SOURCE_ID)
+            val nextIdx = bindParams(st, params, startIdx = 2)
+            st.setInt(nextIdx, safePageSize)
+            st.setInt(nextIdx + 1, offset)
+            st.executeQuery().use { rs ->
+                while (rs.next()) {
+                    items.add(mapBookRow(rs))
+                }
+            }
+        }
+
+        val totalPages = if (total == 0L) 1 else ((total + safePageSize - 1) / safePageSize).toInt()
+        LocalLibraryBookListResponse(
+            items = items,
+            total = total,
+            page = safePage,
+            pageSize = safePageSize,
+            totalPages = totalPages,
+        )
+    }
+
+    private fun bindParams(st: java.sql.PreparedStatement, params: List<Any>, startIdx: Int): Int {
+        var idx = startIdx
+        for (p in params) {
+            when (p) {
+                is String -> st.setString(idx, p)
+                is Int -> st.setInt(idx, p)
+                is Long -> st.setLong(idx, p)
+                else -> st.setString(idx, p.toString())
+            }
+            idx++
+        }
+        return idx
+    }
+
+    private fun mapBookRow(rs: ResultSet): LocalLibraryBookItem {
+        val coverKey = rs.getString(10)?.takeIf { it.isNotBlank() }
+        val chapterCount = rs.getInt(12)
+        val lastIdx = rs.getInt(21)
+        val readStatus = rs.getString(19) ?: "unread"
+        val progress = when {
+            readStatus == "finished" -> 1.0
+            chapterCount <= 0 -> 0.0
+            readStatus == "unread" && lastIdx == 0 -> 0.0
+            else -> ((lastIdx + 1).toDouble() / chapterCount.toDouble()).coerceIn(0.0, 1.0)
+        }
+        return LocalLibraryBookItem(
+            id = rs.getString(1),
+            bookUrl = rs.getString(2),
+            sourceType = rs.getString(3) ?: "scan",
+            title = rs.getString(4) ?: "",
+            author = rs.getString(5) ?: "",
+            intro = rs.getString(6),
+            category = rs.getString(7) ?: "",
+            versionTag = rs.getString(8) ?: "",
+            format = rs.getString(9) ?: "txt",
+            coverUrl = coverKey?.let { "/api/covers/$it" },
+            fileSize = rs.getLong(11),
+            chapterCount = chapterCount,
+            wordCount = rs.getLong(13),
+            encoding = rs.getString(14) ?: "",
+            parseStatus = rs.getString(15) ?: "pending",
+            parseError = rs.getString(16),
+            retryCount = rs.getInt(17),
+            isFavorite = rs.getInt(18) != 0,
+            readStatus = readStatus,
+            lastReadAt = rs.getLong(20),
+            lastChapterIndex = lastIdx,
+            lastChapterName = rs.getString(22) ?: "",
+            readProgress = progress,
+            manualEdited = rs.getInt(23) != 0,
+            hiddenDuplicate = rs.getInt(24) != 0,
+            primaryBookId = rs.getString(25),
+            customTocRegex = rs.getString(26),
+            fileMtime = rs.getLong(27),
+            contentHash = rs.getString(28),
+            addedAt = rs.getLong(29),
+            updatedAt = rs.getLong(30),
+            inBookshelf = rs.getInt(31) != 0,
+            relativePath = rs.getString(32) ?: "",
+        )
+    }
+
+    // ==================== 分类树 ====================
+
+    fun rebuildCategories() = database.withWrite { db ->
+        val now = System.currentTimeMillis()
+        val counts = LinkedHashMap<String, Long>()
+        db.prepareStatement("select category, count(*) from library_books where hidden_duplicate = 0 group by category").use { st ->
+            st.executeQuery().use { rs ->
+                while (rs.next()) {
+                    val cat = rs.getString(1)?.trim().orEmpty()
+                    val cnt = rs.getLong(2)
+                    if (cat.isNotEmpty()) {
+                        counts[cat] = (counts[cat] ?: 0L) + cnt
+                        // 冒泡累计到父级目录
+                        var parent = cat
+                        while (parent.contains('/')) {
+                            parent = parent.substringBeforeLast('/')
+                            counts[parent] = (counts[parent] ?: 0L) + cnt
+                        }
+                    }
+                }
+            }
+        }
+        val prevAutoCommit = db.autoCommit
+        db.autoCommit = false
+        try {
+            db.createStatement().use { it.executeUpdate("delete from library_categories") }
+            db.prepareStatement(
+                "insert into library_categories(path, name, parent_path, book_count, updated_at) values(?, ?, ?, ?, ?)"
+            ).use { st ->
+                for ((path, count) in counts) {
+                    val name = path.substringAfterLast('/')
+                    val parent = if (path.contains('/')) path.substringBeforeLast('/') else null
+                    st.setString(1, path)
+                    st.setString(2, name)
+                    st.setString(3, parent)
+                    st.setLong(4, count)
+                    st.setLong(5, now)
+                    st.addBatch()
+                }
+                st.executeBatch()
+            }
+            db.commit()
+        } catch (t: Throwable) {
+            runCatching { db.rollback() }
+            throw t
+        } finally {
+            db.autoCommit = prevAutoCommit
+        }
+    }
+
+    fun listCategories(): List<LocalLibraryCategoryNode> = database.withRead { db ->
+        val list = mutableListOf<LocalLibraryCategoryNode>()
+        db.prepareStatement("select path, name, parent_path, book_count from library_categories order by path asc").use { st ->
+            st.executeQuery().use { rs ->
+                while (rs.next()) {
+                    list.add(
+                        LocalLibraryCategoryNode(
+                            path = rs.getString(1),
+                            name = rs.getString(2),
+                            parentPath = rs.getString(3),
+                            bookCount = rs.getLong(4),
+                        )
+                    )
+                }
+            }
+        }
+        list
+    }
+
+    // ==================== 书籍编辑、收藏、书架与阅读进度 ====================
+
+    fun editBook(bookId: String, req: LocalLibraryBookEditRequest): LocalLibraryBookItem? {
+        database.withWrite { db ->
+            val now = System.currentTimeMillis()
+            var title = ""
+            var author = ""
+            var category = ""
+            var intro: String? = null
+            var versionTag = ""
+            var encoding = ""
+            var customRegex: String? = null
+            val exists = db.prepareStatement(
+                "select title, author, category, intro, version_tag, encoding, custom_toc_regex from library_books where id = ?"
+            ).use { st ->
+                st.setString(1, bookId)
+                st.executeQuery().use { rs ->
+                    if (rs.next()) {
+                        title = rs.getString(1) ?: ""
+                        author = rs.getString(2) ?: ""
+                        category = rs.getString(3) ?: ""
+                        intro = rs.getString(4)
+                        versionTag = rs.getString(5) ?: ""
+                        encoding = rs.getString(6) ?: ""
+                        customRegex = rs.getString(7)
+                        true
+                    } else false
+                }
+            }
+            if (!exists) return@withWrite
+
+            val newTitle = req.title?.trim()?.takeIf { it.isNotEmpty() } ?: title
+            val newAuthor = req.author?.trim() ?: author
+            val newCategory = req.category?.trim() ?: category
+            val newIntro = req.intro ?: intro
+            val newVersionTag = req.versionTag?.trim() ?: versionTag
+            val newEncoding = req.encoding?.trim() ?: encoding
+            val newRegex = req.customTocRegex ?: customRegex
+
+            db.prepareStatement(
+                """
+                update library_books
+                set title = ?, author = ?, category = ?, intro = ?, version_tag = ?,
+                    encoding = ?, custom_toc_regex = ?, manual_edited = 1, updated_at = ?
+                where id = ?
+                """.trimIndent()
+            ).use { st ->
+                st.setString(1, newTitle)
+                st.setString(2, newAuthor)
+                st.setString(3, newCategory)
+                st.setString(4, newIntro)
+                st.setString(5, newVersionTag)
+                st.setString(6, newEncoding)
+                st.setString(7, newRegex)
+                st.setLong(8, now)
+                st.setString(9, bookId)
+                st.executeUpdate()
+            }
+            // 同步已加书架的书名作者
+            db.prepareStatement(
+                "update book_shelf set name = ?, author = ? where source_id = ? and book_url = ?"
+            ).use { st ->
+                st.setString(1, newTitle)
+                st.setString(2, newAuthor.ifBlank { null })
+                st.setString(3, LocalBookParser.LOC_BOOK_SOURCE_ID)
+                st.setString(4, "local://lib/$bookId")
+                st.executeUpdate()
+            }
+            upsertFts(db, bookId, newTitle, newAuthor, newCategory)
+        }
+        rebuildCategories()
+        return getBook(bookId)
+    }
+
+    fun updateBookCover(bookId: String, coverKey: String, contentType: String) = database.withWrite { db ->
+        val now = System.currentTimeMillis()
+        db.prepareStatement(
+            "update library_books set cover_key = ?, cover_content_type = ?, manual_edited = 1, updated_at = ? where id = ?"
+        ).use { st ->
+            st.setString(1, coverKey)
+            st.setString(2, contentType)
+            st.setLong(3, now)
+            st.setString(4, bookId)
+            st.executeUpdate()
+        }
+        db.prepareStatement(
+            "update book_shelf set cover_key = ? where source_id = ? and book_url = ?"
+        ).use { st ->
+            st.setString(1, coverKey)
+            st.setString(2, LocalBookParser.LOC_BOOK_SOURCE_ID)
+            st.setString(3, "local://lib/$bookId")
+            st.executeUpdate()
+        }
+    }
+
+    fun setFavorite(bookId: String, favorite: Boolean) = database.withWrite { db ->
+        db.prepareStatement("update library_books set is_favorite = ?, updated_at = ? where id = ?").use { st ->
+            st.setInt(1, if (favorite) 1 else 0)
+            st.setLong(2, System.currentTimeMillis())
+            st.setString(3, bookId)
+            st.executeUpdate()
+        }
+    }
+
+    fun setReadStatus(bookId: String, status: String) = database.withWrite { db ->
+        val safe = status.takeIf { it in setOf("unread", "reading", "finished") } ?: "reading"
+        val now = System.currentTimeMillis()
+        db.prepareStatement(
+            "update library_books set read_status = ?, last_read_at = case when ? = 'unread' then 0 else max(last_read_at, ?) end, updated_at = ? where id = ?"
+        ).use { st ->
+            st.setString(1, safe)
+            st.setString(2, safe)
+            st.setLong(3, now)
+            st.setLong(4, now)
+            st.setString(5, bookId)
+            st.executeUpdate()
+        }
+    }
+
+    fun updateReadingProgress(bookId: String, chapterIndex: Int, chapterName: String?) = database.withWrite { db ->
+        val now = System.currentTimeMillis()
+        val chapterCount = db.prepareStatement("select chapter_count from library_books where id = ?").use { st ->
+            st.setString(1, bookId)
+            st.executeQuery().use { rs -> if (rs.next()) rs.getInt(1) else 0 }
+        }
+        val status = if (chapterCount > 0 && chapterIndex >= chapterCount - 1) "finished" else "reading"
+        db.prepareStatement(
+            """
+            update library_books
+            set read_status = ?, last_read_at = ?, last_chapter_index = ?,
+                last_chapter_name = coalesce(?, last_chapter_name), updated_at = ?
+            where id = ?
+            """.trimIndent()
+        ).use { st ->
+            st.setString(1, status)
+            st.setLong(2, now)
+            st.setInt(3, chapterIndex.coerceAtLeast(0))
+            st.setString(4, chapterName)
+            st.setLong(5, now)
+            st.setString(6, bookId)
+            st.executeUpdate()
+        }
+    }
+
+    fun addToBookshelf(bookId: String): Boolean {
+        val book = getBook(bookId) ?: return false
+        val coverPair = database.withRead { db ->
+            db.prepareStatement("select cover_key, cover_content_type from library_books where id = ?").use { st ->
+                st.setString(1, bookId)
+                st.executeQuery().use { rs ->
+                    if (rs.next()) rs.getString(1) to (rs.getString(2) ?: "image/svg+xml") else null
+                }
+            }
+        }
+        val cover = coverPair?.first?.takeIf { it.isNotBlank() }?.let { CachedCover(it, coverPair.second) }
+        database.saveBookshelf(
+            BookshelfWriteRequest(
+                sourceId = LocalBookParser.LOC_BOOK_SOURCE_ID,
+                bookUrl = book.bookUrl,
+                name = book.title,
+                author = book.author.ifBlank { null },
+                tocUrl = "${book.bookUrl}/toc",
+                coverUrl = null,
+                groupName = book.category.substringBefore('/').ifBlank { null },
+                bookKind = "local",
+            ),
+            cover,
+        )
+        return true
+    }
+
+    /** 仅解除书架关联，绝不删除本地书库记录或原始文件。 */
+    fun removeFromBookshelf(bookId: String) = database.withWrite { db ->
+        db.prepareStatement("delete from book_shelf where source_id = ? and book_url = ?").use { st ->
+            st.setString(1, LocalBookParser.LOC_BOOK_SOURCE_ID)
+            st.setString(2, "local://lib/$bookId")
+            st.executeUpdate()
+        }
+    }
+
+    // ==================== 持久化任务队列 ====================
+
+    /** 防止同一目标重复进入待执行队列。 */
+    fun enqueueTask(
+        taskType: String,
+        targetId: String = "",
+        targetName: String = "",
+        priority: Int = 50,
+        maxRetries: Int = 3,
+    ): LocalLibraryTaskItem = database.withWrite { db ->
+        // 去重：若同类型同目标已有 pending/running 任务，直接提权并返回原任务
+        db.prepareStatement(
+            "select id, task_type, target_id, target_name, priority, status, retry_count, max_retries, " +
+                "total_items, processed_items, succeeded_items, failed_items, current_item, error_message, " +
+                "created_at, started_at, updated_at, finished_at " +
+                "from library_tasks where task_type = ? and target_id = ? and status in ('pending', 'running') limit 1"
+        ).use { st ->
+            st.setString(1, taskType)
+            st.setString(2, targetId)
+            st.executeQuery().use { rs ->
+                if (rs.next()) {
+                    val existing = mapTaskRow(rs)
+                    if (priority > existing.priority) {
+                        db.prepareStatement("update library_tasks set priority = ?, updated_at = ? where id = ?").use { u ->
+                            u.setInt(1, priority)
+                            u.setLong(2, System.currentTimeMillis())
+                            u.setString(3, existing.id)
+                            u.executeUpdate()
+                        }
+                        return@withWrite existing.copy(priority = priority)
+                    }
+                    return@withWrite existing
+                }
+            }
+        }
+
+        val id = UUID.randomUUID().toString()
+        val now = System.currentTimeMillis()
+        db.prepareStatement(
+            """
+            insert into library_tasks(
+                id, task_type, target_id, target_name, priority, status, retry_count, max_retries,
+                total_items, processed_items, succeeded_items, failed_items, created_at, updated_at
+            ) values(?, ?, ?, ?, ?, 'pending', 0, ?, 0, 0, 0, 0, ?, ?)
+            """.trimIndent()
+        ).use { st ->
+            st.setString(1, id)
+            st.setString(2, taskType)
+            st.setString(3, targetId)
+            st.setString(4, targetName)
+            st.setInt(5, priority)
+            st.setInt(6, maxRetries)
+            st.setLong(7, now)
+            st.setLong(8, now)
+            st.executeUpdate()
+        }
+        LocalLibraryTaskItem(
+            id = id,
+            taskType = taskType,
+            targetId = targetId,
+            targetName = targetName,
+            priority = priority,
+            status = "pending",
+            maxRetries = maxRetries,
+            createdAt = now,
+            updatedAt = now,
+        )
+    }
+
+    /** 服务重启恢复：将上次进程异常退出遗留的 running 任务重置为 pending。 */
+    fun recoverRunningTasksOnStartup(): Int = database.withWrite { db ->
+        val now = System.currentTimeMillis()
+        db.prepareStatement("update library_tasks set status = 'pending', updated_at = ? where status = 'running'").use { st ->
+            st.setLong(1, now)
+            st.executeUpdate()
+        }
+        db.prepareStatement("update library_books set parse_status = 'pending', updated_at = ? where parse_status = 'parsing'").use { st ->
+            st.setLong(1, now)
+            st.executeUpdate()
+        }
+    }
+
+    /** 原子取出下一个最高优先级的解析任务并标记为 running。 */
+    fun claimNextParseTask(): LocalLibraryTaskItem? = database.withWrite { db ->
+        val task = db.prepareStatement(
+            "select id, task_type, target_id, target_name, priority, status, retry_count, max_retries, " +
+                "total_items, processed_items, succeeded_items, failed_items, current_item, error_message, " +
+                "created_at, started_at, updated_at, finished_at " +
+                "from library_tasks where task_type in ('parse_book', 'reparse_book') and status = 'pending' " +
+                "order by priority desc, created_at asc limit 1"
+        ).use { st ->
+            st.executeQuery().use { rs -> if (rs.next()) mapTaskRow(rs) else null }
+        } ?: return@withWrite null
+
+        val now = System.currentTimeMillis()
+        db.prepareStatement("update library_tasks set status = 'running', started_at = coalesce(started_at, ?), updated_at = ? where id = ?").use { st ->
+            st.setLong(1, now)
+            st.setLong(2, now)
+            st.setString(3, task.id)
+            st.executeUpdate()
+        }
+        task.copy(status = "running", startedAt = task.startedAt ?: now, updatedAt = now)
+    }
+
+    fun updateTaskProgress(
+        taskId: String,
+        status: String? = null,
+        totalItems: Int? = null,
+        processedItems: Int? = null,
+        succeededItems: Int? = null,
+        failedItems: Int? = null,
+        currentItem: String? = null,
+        errorMessage: String? = null,
+        retryCount: Int? = null,
+        finished: Boolean = false,
+    ) = database.withWrite { db ->
+        val now = System.currentTimeMillis()
+        val sets = mutableListOf("updated_at = ?")
+        val params = mutableListOf<Any>(now)
+        if (status != null) { sets.add("status = ?"); params.add(status) }
+        if (totalItems != null) { sets.add("total_items = ?"); params.add(totalItems) }
+        if (processedItems != null) { sets.add("processed_items = ?"); params.add(processedItems) }
+        if (succeededItems != null) { sets.add("succeeded_items = ?"); params.add(succeededItems) }
+        if (failedItems != null) { sets.add("failed_items = ?"); params.add(failedItems) }
+        if (currentItem != null) { sets.add("current_item = ?"); params.add(currentItem) }
+        if (errorMessage != null) { sets.add("error_message = ?"); params.add(errorMessage.take(1000)) }
+        if (retryCount != null) { sets.add("retry_count = ?"); params.add(retryCount) }
+        if (finished) { sets.add("finished_at = ?"); params.add(now) }
+        if (status == "running") { sets.add("started_at = coalesce(started_at, ?)"); params.add(now) }
+
+        val sql = "update library_tasks set ${sets.joinToString(", ")} where id = ?"
+        db.prepareStatement(sql).use { st ->
+            val idx = bindParams(st, params, 1)
+            st.setString(idx, taskId)
+            st.executeUpdate()
+        }
+    }
+
+    fun listTasks(limit: Int = 50): List<LocalLibraryTaskItem> = database.withRead { db ->
+        val list = mutableListOf<LocalLibraryTaskItem>()
+        db.prepareStatement(
+            "select id, task_type, target_id, target_name, priority, status, retry_count, max_retries, " +
+                "total_items, processed_items, succeeded_items, failed_items, current_item, error_message, " +
+                "created_at, started_at, updated_at, finished_at " +
+                "from library_tasks order by case when status = 'running' then 0 when status = 'pending' then 1 else 2 end, updated_at desc limit ?"
+        ).use { st ->
+            st.setInt(1, limit.coerceIn(1, 200))
+            st.executeQuery().use { rs ->
+                while (rs.next()) list.add(mapTaskRow(rs))
+            }
+        }
+        list
+    }
+
+    fun countParseTasksByStatus(): Pair<Int, Int> = database.withRead { db ->
+        var pending = 0
+        var running = 0
+        db.prepareStatement(
+            "select status, count(*) from library_tasks where task_type in ('parse_book', 'reparse_book') and status in ('pending', 'running') group by status"
+        ).use { st ->
+            st.executeQuery().use { rs ->
+                while (rs.next()) {
+                    when (rs.getString(1)) {
+                        "pending" -> pending = rs.getInt(2)
+                        "running" -> running = rs.getInt(2)
+                    }
+                }
+            }
+        }
+        pending to running
+    }
+
+    fun pauseAllPendingTasks(): Int = database.withWrite { db ->
+        db.prepareStatement("update library_tasks set status = 'paused', updated_at = ? where status = 'pending'").use { st ->
+            st.setLong(1, System.currentTimeMillis())
+            st.executeUpdate()
+        }
+    }
+
+    fun resumeAllPausedTasks(): Int = database.withWrite { db ->
+        db.prepareStatement("update library_tasks set status = 'pending', updated_at = ? where status = 'paused'").use { st ->
+            st.setLong(1, System.currentTimeMillis())
+            st.executeUpdate()
+        }
+    }
+
+    fun cancelAllActiveTasks(): Int = database.withWrite { db ->
+        val now = System.currentTimeMillis()
+        db.prepareStatement("update library_tasks set status = 'canceled', finished_at = ?, updated_at = ? where status in ('pending', 'paused', 'running')").use { st ->
+            st.setLong(1, now)
+            st.setLong(2, now)
+            st.executeUpdate()
+        }
+    }
+
+    fun retryFailedParseBooks(maxRetries: Int): Int = database.withWrite { db ->
+        val now = System.currentTimeMillis()
+        val failedIds = mutableListOf<Pair<String, String>>()
+        db.prepareStatement("select id, title from library_books where parse_status = 'failed'").use { st ->
+            st.executeQuery().use { rs ->
+                while (rs.next()) failedIds.add(rs.getString(1) to (rs.getString(2) ?: ""))
+            }
+        }
+        if (failedIds.isEmpty()) return@withWrite 0
+        val prevAutoCommit = db.autoCommit
+        db.autoCommit = false
+        try {
+            db.prepareStatement("update library_books set parse_status = 'pending', parse_error = null, retry_count = 0, updated_at = ? where parse_status = 'failed'").use { st ->
+                st.setLong(1, now)
+                st.executeUpdate()
+            }
+            db.prepareStatement(
+                "insert into library_tasks(id, task_type, target_id, target_name, priority, status, retry_count, max_retries, total_items, processed_items, succeeded_items, failed_items, created_at, updated_at) " +
+                    "values(?, 'parse_book', ?, ?, 60, 'pending', 0, ?, 1, 0, 0, 0, ?, ?)"
+            ).use { st ->
+                for ((bookId, title) in failedIds) {
+                    st.setString(1, UUID.randomUUID().toString())
+                    st.setString(2, bookId)
+                    st.setString(3, title)
+                    st.setInt(4, maxRetries)
+                    st.setLong(5, now)
+                    st.setLong(6, now)
+                    st.addBatch()
+                }
+                st.executeBatch()
+            }
+            db.commit()
+        } catch (t: Throwable) {
+            runCatching { db.rollback() }
+            throw t
+        } finally {
+            db.autoCommit = prevAutoCommit
+        }
+        failedIds.size
+    }
+
+    private fun mapTaskRow(rs: ResultSet) = LocalLibraryTaskItem(
+        id = rs.getString(1),
+        taskType = rs.getString(2),
+        targetId = rs.getString(3) ?: "",
+        targetName = rs.getString(4) ?: "",
+        priority = rs.getInt(5),
+        status = rs.getString(6),
+        retryCount = rs.getInt(7),
+        maxRetries = rs.getInt(8),
+        totalItems = rs.getInt(9),
+        processedItems = rs.getInt(10),
+        succeededItems = rs.getInt(11),
+        failedItems = rs.getInt(12),
+        currentItem = rs.getString(13),
+        errorMessage = rs.getString(14),
+        createdAt = rs.getLong(15),
+        startedAt = rs.getObject(16)?.let { (it as Number).toLong() },
+        updatedAt = rs.getLong(17),
+        finishedAt = rs.getObject(18)?.let { (it as Number).toLong() },
+    )
+
+    // ==================== 日志与清理 ====================
+
+    fun appendLog(taskId: String?, level: String, message: String) = database.withWrite { db ->
+        db.prepareStatement("insert into library_scan_logs(task_id, level, message, created_at) values(?, ?, ?, ?)").use { st ->
+            st.setString(1, taskId)
+            st.setString(2, level)
+            st.setString(3, message.take(2000))
+            st.setLong(4, System.currentTimeMillis())
+            st.executeUpdate()
+        }
+    }
+
+    fun listLogs(limit: Int = 100): List<LocalLibraryLogItem> = database.withRead { db ->
+        val list = mutableListOf<LocalLibraryLogItem>()
+        db.prepareStatement("select id, task_id, level, message, created_at from library_scan_logs order by id desc limit ?").use { st ->
+            st.setInt(1, limit.coerceIn(1, 500))
+            st.executeQuery().use { rs ->
+                while (rs.next()) {
+                    list.add(
+                        LocalLibraryLogItem(
+                            id = rs.getLong(1),
+                            taskId = rs.getString(2),
+                            level = rs.getString(3) ?: "info",
+                            message = rs.getString(4) ?: "",
+                            createdAt = rs.getLong(5),
+                        )
+                    )
+                }
+            }
+        }
+        list
+    }
+
+    /** 定期清理 14 天前的过期日志和已完成历史任务（避免数据库膨胀）。 */
+    fun pruneOldLogsAndTasks(keepDays: Int = 14) = database.withWrite { db ->
+        val cutoff = System.currentTimeMillis() - keepDays * 24L * 3600L * 1000L
+        db.prepareStatement("delete from library_scan_logs where created_at < ?").use {
+            it.setLong(1, cutoff)
+            it.executeUpdate()
+        }
+        db.prepareStatement("delete from library_tasks where status in ('completed', 'canceled') and updated_at < ?").use {
+            it.setLong(1, cutoff)
+            it.executeUpdate()
+        }
+    }
+
+    // ==================== 重复书籍检测与管理 ====================
+
+    /** 扫描并更新疑似重复分组（同书名+同作者 或 归一化书名相同且字数接近）。 */
+    fun detectSuspectedDuplicates() = database.withWrite { db ->
+        data class Candidate(val id: String, val title: String, val author: String, val wordCount: Long, val fileSize: Long, val hash: String?)
+        val books = mutableListOf<Candidate>()
+        db.prepareStatement("select id, title, author, word_count, file_size, content_hash from library_books where parse_status != 'missing'").use { st ->
+            st.executeQuery().use { rs ->
+                while (rs.next()) {
+                    books.add(Candidate(rs.getString(1), rs.getString(2) ?: "", rs.getString(3) ?: "", rs.getLong(4), rs.getLong(5), rs.getString(6)))
+                }
+            }
+        }
+        val byNormTitle = books.groupBy { LocalLibraryMetadata.normalizeForMatch(it.title) }.filterKeys { it.length >= 2 }
+        val now = System.currentTimeMillis()
+        for ((normTitle, group) in byNormTitle) {
+            if (group.size < 2) continue
+            // 按「同作者」或「字数接近（相差 <= 20%）」聚合
+            val matched = mutableListOf<Candidate>()
+            for (i in group.indices) {
+                for (j in i + 1 until group.size) {
+                    val a = group[i]
+                    val b = group[j]
+                    val sameAuthor = a.author.isNotBlank() && a.author.equals(b.author, ignoreCase = true)
+                    val wordsClose = a.wordCount > 0 && b.wordCount > 0 &&
+                        kotlin.math.abs(a.wordCount - b.wordCount).toDouble() / maxOf(a.wordCount, b.wordCount).toDouble() <= 0.2
+                    val sizeClose = a.fileSize > 0 && b.fileSize > 0 &&
+                        kotlin.math.abs(a.fileSize - b.fileSize).toDouble() / maxOf(a.fileSize, b.fileSize).toDouble() <= 0.2
+                    if (sameAuthor || wordsClose || sizeClose) {
+                        if (a !in matched) matched.add(a)
+                        if (b !in matched) matched.add(b)
+                    }
+                }
+            }
+            if (matched.size < 2) continue
+            val groupKey = "suspected:$normTitle"
+            val best = matched.maxByOrNull { it.wordCount * 10 + it.fileSize }!!
+            db.prepareStatement(
+                """
+                insert into library_duplicates(group_key, dup_type, book_id, is_primary, is_hidden, similarity, reason, created_at)
+                values(?, 'suspected', ?, ?, 0, ?, ?, ?)
+                on conflict(group_key, book_id) do nothing
+                """.trimIndent()
+            ).use { st ->
+                for (c in matched) {
+                    val reason = when {
+                        c.hash != null && c.hash == best.hash -> "SHA256 完全一致"
+                        c.author.isNotBlank() && c.author.equals(best.author, ignoreCase = true) -> "书名与作者相同"
+                        else -> "书名相同且字数/体积接近"
+                    }
+                    st.setString(1, groupKey)
+                    st.setString(2, c.id)
+                    st.setInt(3, if (c.id == best.id) 1 else 0)
+                    st.setDouble(4, if (c.hash != null && c.hash == best.hash) 1.0 else 0.85)
+                    st.setString(5, reason)
+                    st.setLong(6, now)
+                    st.addBatch()
+                }
+                st.executeBatch()
+            }
+        }
+    }
+
+    fun listDuplicateGroups(): List<LocalLibraryDuplicateGroup> {
+        val groups = LinkedHashMap<String, Pair<String, MutableList<LocalLibraryDuplicateMember>>>()
+
+        // 1. 精确重复：同一 book_id 下关联了 >= 2 个非缺失文件路径
+        val exactMultiFileBookIds = database.withRead { db ->
+            val ids = mutableListOf<Pair<String, String>>()
+            db.prepareStatement(
+                "select book_id, coalesce(max(sha256), book_id) from library_files where status != 'missing' group by book_id having count(*) > 1"
+            ).use { st ->
+                st.executeQuery().use { rs ->
+                    while (rs.next()) ids.add(rs.getString(1) to rs.getString(2))
+                }
+            }
+            ids
+        }
+        for ((bookId, hash) in exactMultiFileBookIds) {
+            val book = getBook(bookId) ?: continue
+            val files = listFilesForBook(bookId).filter { it.status != "missing" }
+            val members = files.map { f ->
+                LocalLibraryDuplicateMember(
+                    book = book.copy(relativePath = f.relativePath, fileSize = f.fileSize),
+                    isPrimary = f.isPrimary,
+                    isHidden = !f.isPrimary,
+                    similarity = 1.0,
+                    reason = "精确重复（SHA256 相同，未重复解析）",
+                )
+            }
+            groups["exact:$hash"] = "exact" to members.toMutableList()
+        }
+
+        // 2. 疑似重复组（来自 library_duplicates 表）
+        data class DupRow(val groupKey: String, val dupType: String, val bookId: String, val isPrimary: Boolean, val isHidden: Boolean, val similarity: Double, val reason: String?)
+        val rows = database.withRead { db ->
+            val list = mutableListOf<DupRow>()
+            db.prepareStatement(
+                "select group_key, dup_type, book_id, is_primary, is_hidden, similarity, reason from library_duplicates order by group_key asc, is_primary desc"
+            ).use { st ->
+                st.executeQuery().use { rs ->
+                    while (rs.next()) {
+                        list.add(
+                            DupRow(
+                                groupKey = rs.getString(1),
+                                dupType = rs.getString(2),
+                                bookId = rs.getString(3),
+                                isPrimary = rs.getInt(4) != 0,
+                                isHidden = rs.getInt(5) != 0,
+                                similarity = rs.getDouble(6),
+                                reason = rs.getString(7),
+                            )
+                        )
+                    }
+                }
+            }
+            list
+        }
+        for (row in rows) {
+            val book = getBook(row.bookId) ?: continue
+            val entry = groups.getOrPut(row.groupKey) { row.dupType to mutableListOf() }
+            entry.second.add(
+                LocalLibraryDuplicateMember(
+                    book = book,
+                    isPrimary = row.isPrimary,
+                    isHidden = row.isHidden,
+                    similarity = row.similarity,
+                    reason = row.reason,
+                )
+            )
+        }
+
+        return groups.entries
+            .filter { it.value.second.size >= 2 }
+            .map { (key, pair) -> LocalLibraryDuplicateGroup(groupKey = key, dupType = pair.first, members = pair.second) }
+    }
+
+    fun applyDuplicateAction(req: LocalLibraryDuplicateActionRequest): Boolean = database.withWrite { db ->
+        val now = System.currentTimeMillis()
+        when (req.action) {
+            "set_primary" -> {
+                db.prepareStatement("update library_duplicates set is_primary = case when book_id = ? then 1 else 0 end where group_key = ?").use {
+                    it.setString(1, req.bookId)
+                    it.setString(2, req.groupKey)
+                    it.executeUpdate()
+                }
+                db.prepareStatement("update library_books set hidden_duplicate = 0, primary_book_id = null, updated_at = ? where id = ?").use {
+                    it.setLong(1, now)
+                    it.setString(2, req.bookId)
+                    it.executeUpdate()
+                }
+                true
+            }
+            "hide" -> {
+                db.prepareStatement("update library_duplicates set is_hidden = 1 where group_key = ? and book_id = ?").use {
+                    it.setString(1, req.groupKey)
+                    it.setString(2, req.bookId)
+                    it.executeUpdate()
+                }
+                db.prepareStatement("update library_books set hidden_duplicate = 1, updated_at = ? where id = ?").use {
+                    it.setLong(1, now)
+                    it.setString(2, req.bookId)
+                    it.executeUpdate()
+                }
+                true
+            }
+            "unhide" -> {
+                db.prepareStatement("update library_duplicates set is_hidden = 0 where group_key = ? and book_id = ?").use {
+                    it.setString(1, req.groupKey)
+                    it.setString(2, req.bookId)
+                    it.executeUpdate()
+                }
+                db.prepareStatement("update library_books set hidden_duplicate = 0, updated_at = ? where id = ?").use {
+                    it.setLong(1, now)
+                    it.setString(2, req.bookId)
+                    it.executeUpdate()
+                }
+                true
+            }
+            "unlink" -> {
+                db.prepareStatement("delete from library_duplicates where group_key = ? and book_id = ?").use {
+                    it.setString(1, req.groupKey)
+                    it.setString(2, req.bookId)
+                    it.executeUpdate()
+                }
+                db.prepareStatement("update library_books set hidden_duplicate = 0, primary_book_id = null, updated_at = ? where id = ?").use {
+                    it.setLong(1, now)
+                    it.setString(2, req.bookId)
+                    it.executeUpdate()
+                }
+                true
+            }
+            else -> false
+        }
+    }
+
+    // ==================== 统计看板汇总 ====================
+
+    data class DbStats(
+        val totalBooks: Long,
+        val totalOriginalBytes: Long,
+        val txtCount: Long,
+        val epubCount: Long,
+        val parsedCount: Long,
+        val pendingCount: Long,
+        val parsingCount: Long,
+        val failedCount: Long,
+        val duplicateCount: Long,
+        val missingCount: Long,
+        val readCount: Long,
+        val unreadCount: Long,
+        val favoriteCount: Long,
+        val inShelfCount: Long,
+    )
+
+    fun queryDbStats(): DbStats = database.withRead { db ->
+        var total = 0L; var totalBytes = 0L; var txt = 0L; var epub = 0L
+        var parsed = 0L; var pending = 0L; var parsing = 0L; var failed = 0L
+        var missing = 0L; var read = 0L; var unread = 0L; var fav = 0L
+
+        db.prepareStatement(
+            """
+            select
+                count(*),
+                coalesce(sum(file_size), 0),
+                coalesce(sum(case when lower(format) in ('txt', 'text') then 1 else 0 end), 0),
+                coalesce(sum(case when lower(format) = 'epub' then 1 else 0 end), 0),
+                coalesce(sum(case when parse_status = 'parsed' then 1 else 0 end), 0),
+                coalesce(sum(case when parse_status = 'pending' then 1 else 0 end), 0),
+                coalesce(sum(case when parse_status = 'parsing' then 1 else 0 end), 0),
+                coalesce(sum(case when parse_status = 'failed' then 1 else 0 end), 0),
+                coalesce(sum(case when parse_status = 'missing' then 1 else 0 end), 0),
+                coalesce(sum(case when read_status in ('reading', 'finished') then 1 else 0 end), 0),
+                coalesce(sum(case when read_status = 'unread' then 1 else 0 end), 0),
+                coalesce(sum(case when is_favorite = 1 then 1 else 0 end), 0)
+            from library_books
+            """.trimIndent()
+        ).use { st ->
+            st.executeQuery().use { rs ->
+                if (rs.next()) {
+                    total = rs.getLong(1)
+                    totalBytes = rs.getLong(2)
+                    txt = rs.getLong(3)
+                    epub = rs.getLong(4)
+                    parsed = rs.getLong(5)
+                    pending = rs.getLong(6)
+                    parsing = rs.getLong(7)
+                    failed = rs.getLong(8)
+                    missing = rs.getLong(9)
+                    read = rs.getLong(10)
+                    unread = rs.getLong(11)
+                    fav = rs.getLong(12)
+                }
+            }
+        }
+
+        val dupFiles = db.prepareStatement("select count(*) from library_files where status = 'duplicate'").use { st ->
+            st.executeQuery().use { rs -> if (rs.next()) rs.getLong(1) else 0L }
+        }
+        val dupSuspected = db.prepareStatement("select count(distinct group_key) from library_duplicates").use { st ->
+            st.executeQuery().use { rs -> if (rs.next()) rs.getLong(1) else 0L }
+        }
+        val inShelf = db.prepareStatement(
+            "select count(*) from book_shelf where source_id = ? and book_url like 'local://lib/%'"
+        ).use { st ->
+            st.setString(1, LocalBookParser.LOC_BOOK_SOURCE_ID)
+            st.executeQuery().use { rs -> if (rs.next()) rs.getLong(1) else 0L }
+        }
+
+        DbStats(
+            totalBooks = total,
+            totalOriginalBytes = totalBytes,
+            txtCount = txt,
+            epubCount = epub,
+            parsedCount = parsed,
+            pendingCount = pending,
+            parsingCount = parsing,
+            failedCount = failed,
+            duplicateCount = dupFiles + dupSuspected,
+            missingCount = missing,
+            readCount = read,
+            unreadCount = unread,
+            favoriteCount = fav,
+            inShelfCount = inShelf,
+        )
+    }
+
+    /** 查询长期未阅读的 EPUB 书籍 ID 列表（用于按天清理可重建缓存）。 */
+    fun listUnusedEpubBookIds(unusedDays: Int): List<String> = database.withRead { db ->
+        val cutoff = System.currentTimeMillis() - unusedDays.coerceAtLeast(1) * 24L * 3600L * 1000L
+        val ids = mutableListOf<String>()
+        db.prepareStatement(
+            "select id from library_books where lower(format) = 'epub' and last_read_at < ?"
+        ).use { st ->
+            st.setLong(1, cutoff)
+            st.executeQuery().use { rs ->
+                while (rs.next()) ids.add(rs.getString(1))
+            }
+        }
+        ids
+    }
+
+    /** 列出所有待重建索引的活跃书籍 ID。 */
+    fun listAllActiveBookIds(): List<Pair<String, String>> = database.withRead { db ->
+        val list = mutableListOf<Pair<String, String>>()
+        db.prepareStatement("select id, title from library_books where parse_status != 'missing'").use { st ->
+            st.executeQuery().use { rs ->
+                while (rs.next()) list.add(rs.getString(1) to (rs.getString(2) ?: ""))
+            }
+        }
+        list
+    }
+}

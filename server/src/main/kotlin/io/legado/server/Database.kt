@@ -110,6 +110,11 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
         }
     }
 
+    internal val databaseEngine: DatabaseEngine get() = engine
+    internal val databaseSpecPath: String get() = spec.path
+    internal fun <T> withRead(block: (Connection) -> T): T = connect(block)
+    internal fun <T> withWrite(block: (Connection) -> T): T = write(block)
+
     private fun <T> write(block: (Connection) -> T): T = writeLock.withLock {
         check(!isClosed) { "Database is closed" }
         block(getWriteConnection())
@@ -138,8 +143,30 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
         initializeSchema(initialPassword)
     }
 
+    private fun backupBeforeLocalLibraryMigration(db: Connection) {
+        if (engine != DatabaseEngine.SQLITE) return
+        val dbPathStr = spec.path
+        if (dbPathStr.isBlank() || dbPathStr == ":memory:" || dbPathStr.startsWith("file::memory:")) return
+        runCatching {
+            val hasAppUser = db.prepareStatement("select 1 from sqlite_master where type='table' and name='app_user'").use { it.executeQuery().next() }
+            val hasLibraryBooks = db.prepareStatement("select 1 from sqlite_master where type='table' and name='library_books'").use { it.executeQuery().next() }
+            if (hasAppUser && !hasLibraryBooks) {
+                val dbFile = Path.of(dbPathStr).toAbsolutePath()
+                if (Files.exists(dbFile) && Files.size(dbFile) > 0) {
+                    val backupFile = dbFile.resolveSibling("${dbFile.fileName}.pre-local-library-${System.currentTimeMillis()}.bak")
+                    val escaped = backupFile.toAbsolutePath().toString().replace("'", "''")
+                    db.createStatement().use { st -> st.execute("VACUUM INTO '$escaped'") }
+                    println("[db] 数据库升级前已自动生成一致性备份：$backupFile")
+                }
+            }
+        }.onFailure { error ->
+            println("[db] 数据库升级前自动备份跳过：${error.message}")
+        }
+    }
+
     private fun initializeSchema(initialPassword: String?) = write { db ->
         if (engine == DatabaseEngine.SQLITE) {
+            backupBeforeLocalLibraryMigration(db)
             // SQLite：pragma 与建表脚本**原样**执行（一个字都不改，保证既有测试零回归）
             db.createStatement().use { statement ->
                 statement.execute("pragma journal_mode = wal")

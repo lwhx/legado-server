@@ -9,7 +9,7 @@ import type { ReaderSettings } from './readerSettings'
 import { SUPPORTED_LOCALES, type SupportedLocale, changeAppLanguage, getCurrentLocale } from './i18n'
 import { api } from './api'
 
-export type AppPage = 'sources' | 'subscriptions' | 'library' | 'shelf' | 'reader' | 'rules' | 'webdav' | 'explore' | 'bookmarks'
+export type AppPage = 'sources' | 'subscriptions' | 'library' | 'local-library' | 'shelf' | 'reader' | 'rules' | 'webdav' | 'explore' | 'bookmarks'
 
 export interface AppHeaderProps {
   page: AppPage
@@ -278,6 +278,13 @@ export function AppHeader({
               aria-label={t('header.searchingInBackground')}
             />
           )}
+        </button>
+        <button
+          type="button"
+          className={page === 'local-library' ? 'active' : ''}
+          onClick={() => onNavigate('local-library')}
+        >
+          {t('header.localLibrary', '本地书库')}
         </button>
         <button
           type="button"
