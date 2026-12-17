@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Icon } from './icons'
 import { toast } from './Toast'
+import { LocalLibraryFolderTree } from './LocalLibraryFolderTree'
 import {
   formatBytes,
   formatWords,
@@ -9,6 +10,7 @@ import {
   type LocalLibraryBookItem,
   type LocalLibraryCategoryNode,
   type LocalLibraryDuplicateGroup,
+  type LocalLibraryIntegrityReport,
   type LocalLibraryLogItem,
   type LocalLibraryScanProgress,
   type LocalLibrarySettings,
@@ -37,6 +39,15 @@ const SORT_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
 
 const PAGE_SIZES = [24, 48, 96, 192] as const
 
+const ENCODING_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+  { value: '', label: '自动识别' },
+  { value: 'UTF-8', label: 'UTF-8' },
+  { value: 'GB18030', label: 'GB18030 / GBK' },
+  { value: 'Big5', label: 'Big5' },
+  { value: 'UTF-16LE', label: 'UTF-16LE' },
+  { value: 'UTF-16BE', label: 'UTF-16BE' },
+]
+
 const PARSE_STATUS_LABELS: Record<string, string> = {
   parsed: '已解析',
   pending: '等待中',
@@ -52,6 +63,17 @@ const READ_STATUS_LABELS: Record<string, string> = {
   unread: '未读',
   reading: '在读',
   finished: '已读',
+}
+
+const INTEGRITY_ISSUE_LABELS: Record<string, string> = {
+  missing_chapter: '疑似缺章',
+  duplicate_chapter: '重复章节',
+  empty_chapter: '空章节',
+  garbled_text: '疑似乱码',
+}
+
+function nextRandomSeed(): number {
+  return Math.floor(Math.random() * 2_000_000_000) + 1
 }
 
 function formatDuration(ms: number): string {
@@ -77,17 +99,20 @@ function formatTime(ts: number): string {
 export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
   const [subTab, setSubTab] = useState<SubTab>('books')
   const [viewMode, setViewMode] = useState<ViewMode>('grid')
+  const [showFolderTree, setShowFolderTree] = useState(true)
 
   // 查询条件与分页状态
   const [keyword, setKeyword] = useState('')
   const [searchInput, setSearchInput] = useState('')
   const [searchField, setSearchField] = useState<'all' | 'title' | 'author'>('all')
   const [category, setCategory] = useState('')
+  const [selectedFolder, setSelectedFolder] = useState('')
   const [format, setFormat] = useState('all')
   const [parseStatus, setParseStatus] = useState('all')
   const [readStatus, setReadStatus] = useState('all')
   const [favoriteFilter, setFavoriteFilter] = useState<'all' | 'true' | 'false'>('all')
   const [sort, setSort] = useState('added_desc')
+  const [randomSeed, setRandomSeed] = useState<number | null>(null)
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState<number>(48)
 
@@ -97,11 +122,13 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
   const [totalPages, setTotalPages] = useState(1)
   const [loadingBooks, setLoadingBooks] = useState(false)
   const [categories, setCategories] = useState<LocalLibraryCategoryNode[]>([])
+  const [folders, setFolders] = useState<LocalLibraryCategoryNode[]>([])
   const [subdirs, setSubdirs] = useState<LocalLibrarySubdirsResponse | null>(null)
 
   // 批量选择
   const [selectMode, setSelectMode] = useState(false)
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
+  const [batchEncoding, setBatchEncoding] = useState('')
   const [openingId, setOpeningId] = useState<string | null>(null)
 
   // 任务、进度、统计、日志
@@ -121,7 +148,7 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
   const [savingSettings, setSavingSettings] = useState(false)
   const [unusedDays, setUnusedDays] = useState(30)
 
-  // 书籍详情 / 编辑弹窗
+  // 书籍详情 / 编辑 / 完整性检测弹窗
   const [detailModal, setDetailModal] = useState<LocalLibraryBookDetail | null>(null)
   const [editTitle, setEditTitle] = useState('')
   const [editAuthor, setEditAuthor] = useState('')
@@ -131,6 +158,8 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
   const [editEncoding, setEditEncoding] = useState('')
   const [editRegex, setEditRegex] = useState('')
   const [savingEdit, setSavingEdit] = useState(false)
+  const [integrityReport, setIntegrityReport] = useState<LocalLibraryIntegrityReport | null>(null)
+  const [checkingIntegrity, setCheckingIntegrity] = useState(false)
   const coverInputRef = useRef<HTMLInputElement | null>(null)
 
   const loadBooks = useCallback(async () => {
@@ -140,31 +169,38 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
         q: keyword || undefined,
         field: searchField,
         category: category || undefined,
+        folder: selectedFolder || undefined,
         format,
         parseStatus,
         readStatus,
         favorite: favoriteFilter === 'all' ? undefined : favoriteFilter === 'true',
         sort,
+        randomSeed: sort === 'random' ? (randomSeed ?? undefined) : undefined,
         page,
         pageSize,
       })
       setBooks(res.items)
       setTotal(res.total)
       setTotalPages(res.totalPages)
+      if (sort === 'random' && res.randomSeed && randomSeed === null) {
+        setRandomSeed(res.randomSeed)
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '加载本地书库失败')
     } finally {
       setLoadingBooks(false)
     }
-  }, [keyword, searchField, category, format, parseStatus, readStatus, favoriteFilter, sort, page, pageSize])
+  }, [keyword, searchField, category, selectedFolder, format, parseStatus, readStatus, favoriteFilter, sort, randomSeed, page, pageSize])
 
   const loadCategoriesAndSubdirs = useCallback(async () => {
     try {
-      const [cats, subs] = await Promise.all([
+      const [cats, flds, subs] = await Promise.all([
         localLibraryApi.listCategories(),
+        localLibraryApi.listFolders(),
         localLibraryApi.listSubdirs(),
       ])
       setCategories(cats)
+      setFolders(flds)
       setSubdirs(subs)
     } catch {
       // ignore
@@ -263,6 +299,19 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
     setKeyword(searchInput.trim())
   }
 
+  const handleSortChange = (nextSort: string) => {
+    setSort(nextSort)
+    if (nextSort === 'random') {
+      setRandomSeed(nextRandomSeed())
+    }
+    setPage(1)
+  }
+
+  const handleShuffleRandom = () => {
+    setRandomSeed(nextRandomSeed())
+    setPage(1)
+  }
+
   const handleQuickScan = async (mode: 'incremental' | 'full' | 'subdir' | 'rebuild') => {
     try {
       const res = await localLibraryApi.startScan(mode, mode === 'subdir' ? scanSubDir : undefined)
@@ -277,16 +326,18 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
     }
   }
 
-  const handleTaskControl = async (action: 'pause' | 'resume' | 'cancel' | 'retry') => {
+  const handleTaskControl = async (action: 'pause' | 'resume' | 'resume_pending' | 'cancel' | 'retry') => {
     try {
       const res =
         action === 'pause'
           ? await localLibraryApi.pauseTasks()
           : action === 'resume'
             ? await localLibraryApi.resumeTasks()
-            : action === 'cancel'
-              ? await localLibraryApi.cancelTasks()
-              : await localLibraryApi.retryFailed()
+            : action === 'resume_pending'
+              ? await localLibraryApi.resumePendingTasks()
+              : action === 'cancel'
+                ? await localLibraryApi.cancelTasks()
+                : await localLibraryApi.retryFailed()
       toast.success(res.message || '操作已执行')
       void loadStatsAndTasks()
     } catch (err) {
@@ -331,14 +382,14 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
     }
   }
 
-  const handleBatch = async (action: string) => {
+  const handleBatch = async (action: string, encoding?: string) => {
     const ids = Array.from(selectedIds)
     if (ids.length === 0) {
       toast.info('请先选择书籍')
       return
     }
     try {
-      const res = await localLibraryApi.batchAction(ids, action)
+      const res = await localLibraryApi.batchAction(ids, action, encoding)
       toast.success(res.message)
       setSelectedIds(new Set())
       void loadBooks()
@@ -351,15 +402,34 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
     try {
       const detail = await localLibraryApi.getBookDetail(book.id)
       setDetailModal(detail)
+      setIntegrityReport(null)
       setEditTitle(detail.book.title)
       setEditAuthor(detail.book.author)
       setEditCategory(detail.book.category)
       setEditVersionTag(detail.book.versionTag)
       setEditIntro(detail.book.intro ?? '')
-      setEditEncoding(detail.book.encoding)
+      setEditEncoding(detail.book.manualEncoding ? detail.book.encoding : '')
       setEditRegex(detail.book.customTocRegex ?? '')
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '获取详情失败')
+    }
+  }
+
+  const handleCheckIntegrity = async () => {
+    if (!detailModal) return
+    setCheckingIntegrity(true)
+    try {
+      const report = await localLibraryApi.checkIntegrity(detailModal.book.id)
+      setIntegrityReport(report)
+      if (report.healthy) {
+        toast.success('完整性检测通过，未发现明显异常')
+      } else {
+        toast.info(`完整性检测发现 ${report.issues.length} 条提示（仅提示，不修改原文件）`)
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '完整性检测失败')
+    } finally {
+      setCheckingIntegrity(false)
     }
   }
 
@@ -387,15 +457,17 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
     }
   }
 
-  const handleReparseFromModal = async () => {
+  const handleReparseFromModal = async (forceRedetect = false) => {
     if (!detailModal) return
     try {
       const res = await localLibraryApi.reparseBook(detailModal.book.id, {
-        encoding: editEncoding || undefined,
+        encoding: forceRedetect ? undefined : (editEncoding || undefined),
+        redetectEncoding: forceRedetect || !editEncoding,
         customTocRegex: editRegex,
         priority: 95,
       })
       toast.success(res.message || '已提交重新解析')
+      if (forceRedetect) setEditEncoding('')
       void loadBooks()
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '提交重解析失败')
@@ -420,7 +492,7 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
   const handleDuplicateAction = async (groupKey: string, bookId: string, action: 'set_primary' | 'hide' | 'unhide' | 'unlink') => {
     try {
       await localLibraryApi.duplicateAction(groupKey, bookId, action)
-      toast.success('已更新重复关联')
+      toast.success(action === 'unlink' ? '已取消重复关联并加入永久忽略' : '已更新重复关联')
       void loadDuplicates()
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '操作失败')
@@ -476,6 +548,9 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
     if (!progress) return false
     return progress.state === 'scanning' || progress.state === 'parsing' || progress.runningParseTasks > 0 || progress.pendingParseTasks > 0
   }, [progress])
+
+  const isLowDiskPaused = Boolean(progress?.lowDiskSpacePaused || stats?.lowDiskSpacePaused)
+  const pendingUploadCount = progress?.pendingUploadFiles ?? stats?.pendingUploadFiles ?? 0
 
   return (
     <section className="local-library-page">
@@ -584,11 +659,17 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
                 <option value="false">未收藏</option>
               </select>
 
-              <select aria-label="排序方式" value={sort} onChange={e => { setSort(e.target.value); setPage(1) }}>
+              <select aria-label="排序方式" value={sort} onChange={e => handleSortChange(e.target.value)}>
                 {SORT_OPTIONS.map(opt => (
                   <option key={opt.value} value={opt.value}>{opt.label}</option>
                 ))}
               </select>
+
+              {sort === 'random' && (
+                <button type="button" className="btn-ghost-sm" onClick={handleShuffleRandom}>
+                  换一批
+                </button>
+              )}
 
               <select aria-label="每页数量" value={pageSize} onChange={e => { setPageSize(Number(e.target.value)); setPage(1) }}>
                 {PAGE_SIZES.map(sz => (
@@ -597,6 +678,13 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
               </select>
 
               <div className="local-lib-view-toggles">
+                <button
+                  type="button"
+                  className={showFolderTree ? 'active' : ''}
+                  onClick={() => setShowFolderTree(v => !v)}
+                >
+                  目录树
+                </button>
                 <button type="button" className={viewMode === 'grid' ? 'active' : ''} onClick={() => setViewMode('grid')}>网格</button>
                 <button type="button" className={viewMode === 'list' ? 'active' : ''} onClick={() => setViewMode('list')}>列表</button>
                 <button
@@ -624,150 +712,195 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
               <button type="button" onClick={() => void handleBatch('favorite')}>收藏</button>
               <button type="button" onClick={() => void handleBatch('mark_read')}>标记已读</button>
               <button type="button" onClick={() => void handleBatch('reparse')}>重新解析</button>
+              <select
+                aria-label="批量重识编码方式"
+                value={batchEncoding}
+                onChange={e => setBatchEncoding(e.target.value)}
+              >
+                {ENCODING_OPTIONS.map(opt => (
+                  <option key={opt.value} value={opt.value}>{opt.label}</option>
+                ))}
+              </select>
+              <button type="button" onClick={() => void handleBatch('redetect_encoding', batchEncoding)}>
+                重识编码并重析
+              </button>
               <button type="button" onClick={() => void handleBatch('clear_cache')}>清理缓存</button>
             </div>
           )}
 
-          {/* 书籍内容区 */}
-          {loadingBooks ? (
-            <div className="local-lib-empty">正在加载本地书库...</div>
-          ) : books.length === 0 ? (
-            <div className="local-lib-empty">
-              <p>当前条件下暂无本地小说。</p>
-              <p className="muted-tip">
-                请将 TXT / EPUB 小说文件挂载到容器 <code>/books</code> 目录后点击右上角「增量扫描」。
-              </p>
-            </div>
-          ) : viewMode === 'grid' ? (
-            <div className="local-lib-grid">
-              {books.map(book => (
-                <article key={book.id} className={`local-lib-card ${selectedIds.has(book.id) ? 'selected' : ''}`}>
-                  {selectMode && (
-                    <label className="local-lib-checkbox">
-                      <input
-                        type="checkbox"
-                        checked={selectedIds.has(book.id)}
-                        onChange={() => toggleSelectId(book.id)}
-                      />
-                    </label>
-                  )}
-                  <div className="local-lib-cover" onClick={() => void handleOpenBook(book)}>
-                    {book.coverUrl ? (
-                      <img src={book.coverUrl} alt={book.title} loading="lazy" />
-                    ) : (
-                      <div className="local-lib-cover-placeholder">{book.title.slice(0, 6)}</div>
-                    )}
-                    <span className={`local-lib-badge fmt-${book.format}`}>{book.format.toUpperCase()}</span>
-                    <span className={`local-lib-status status-${book.parseStatus}`}>
-                      {PARSE_STATUS_LABELS[book.parseStatus] || book.parseStatus}
-                    </span>
-                  </div>
-                  <div className="local-lib-card-body">
-                    <h3 className="local-lib-title" title={book.title} onClick={() => void handleOpenBook(book)}>
-                      {book.title}
-                    </h3>
-                    <div className="local-lib-meta-line">
-                      <span>{book.author || '未知作者'}</span>
-                      {book.category && <span className="local-lib-cat-tag">{book.category}</span>}
-                    </div>
-                    <div className="local-lib-stats-line">
-                      <span>{formatBytes(book.fileSize)}</span>
-                      <span>{book.chapterCount > 0 ? `${book.chapterCount}章` : '未分章'}</span>
-                      <span>{book.wordCount > 0 ? formatWords(book.wordCount) : '-'}</span>
-                    </div>
-                    <div className="local-lib-progress-line">
-                      <span>{READ_STATUS_LABELS[book.readStatus] || book.readStatus}</span>
-                      <span>{Math.round(book.readProgress * 100)}%</span>
-                    </div>
-                    <div className="local-lib-card-actions">
-                      <button
-                        type="button"
-                        className="btn-primary-xs"
-                        disabled={openingId === book.id || book.parseStatus === 'missing'}
-                        onClick={() => void handleOpenBook(book)}
-                      >
-                        {openingId === book.id ? '打开中...' : book.readStatus === 'reading' ? '继续阅读' : '阅读'}
-                      </button>
-                      <button type="button" className="btn-ghost-xs" onClick={() => void handleToggleShelf(book)}>
-                        {book.inBookshelf ? '移出书架' : '加书架'}
-                      </button>
-                      <button type="button" className="btn-ghost-xs" onClick={() => void handleToggleFavorite(book)}>
-                        {book.isFavorite ? '★' : '☆'}
-                      </button>
-                      <button type="button" className="btn-ghost-xs" onClick={() => void openDetailModal(book)}>
-                        详情
-                      </button>
-                    </div>
-                  </div>
-                </article>
-              ))}
-            </div>
-          ) : (
-            <div className="local-lib-list-table-wrap">
-              <table className="local-lib-list-table">
-                <thead>
-                  <tr>
-                    {selectMode && <th style={{ width: 32 }}>选</th>}
-                    <th>书名 / 分类</th>
-                    <th>作者</th>
-                    <th>格式</th>
-                    <th>大小</th>
-                    <th>章节 / 字数</th>
-                    <th>进度</th>
-                    <th>解析状态</th>
-                    <th>操作</th>
-                  </tr>
-                </thead>
-                <tbody>
+          {/* 文件夹树 + 书籍内容双栏布局 */}
+          <div className="local-lib-books-layout">
+            {showFolderTree && (
+              <LocalLibraryFolderTree
+                nodes={folders}
+                selectedFolder={selectedFolder}
+                totalBooks={stats?.totalBooks ?? total}
+                onSelectFolder={fp => {
+                  setSelectedFolder(fp)
+                  setPage(1)
+                }}
+              />
+            )}
+
+            <div className="local-lib-books-main">
+              {selectedFolder && (
+                <div className="local-lib-active-folder-bar">
+                  <span>当前目录：<strong>{selectedFolder}</strong></span>
+                  <button
+                    type="button"
+                    className="btn-ghost-xs"
+                    onClick={() => {
+                      setSelectedFolder('')
+                      setPage(1)
+                    }}
+                  >
+                    清除目录筛选
+                  </button>
+                </div>
+              )}
+
+              {/* 书籍内容区 */}
+              {loadingBooks ? (
+                <div className="local-lib-empty">正在加载本地书库...</div>
+              ) : books.length === 0 ? (
+                <div className="local-lib-empty">
+                  <p>当前条件下暂无本地小说。</p>
+                  <p className="muted-tip">
+                    请将 TXT / EPUB 小说文件挂载到容器 <code>/books</code> 目录后点击右上角「增量扫描」。
+                  </p>
+                </div>
+              ) : viewMode === 'grid' ? (
+                <div className="local-lib-grid">
                   {books.map(book => (
-                    <tr key={book.id}>
+                    <article key={book.id} className={`local-lib-card ${selectedIds.has(book.id) ? 'selected' : ''}`}>
                       {selectMode && (
-                        <td>
-                          <input type="checkbox" checked={selectedIds.has(book.id)} onChange={() => toggleSelectId(book.id)} />
-                        </td>
+                        <label className="local-lib-checkbox">
+                          <input
+                            type="checkbox"
+                            checked={selectedIds.has(book.id)}
+                            onChange={() => toggleSelectId(book.id)}
+                          />
+                        </label>
                       )}
-                      <td>
-                        <button type="button" className="link-btn" onClick={() => void handleOpenBook(book)}>
-                          {book.title}
-                        </button>
-                        {book.category && <span className="local-lib-cat-tag">{book.category}</span>}
-                      </td>
-                      <td>{book.author || '未知作者'}</td>
-                      <td>{book.format.toUpperCase()}</td>
-                      <td>{formatBytes(book.fileSize)}</td>
-                      <td>{book.chapterCount}章 / {formatWords(book.wordCount)}</td>
-                      <td>{READ_STATUS_LABELS[book.readStatus]} ({Math.round(book.readProgress * 100)}%)</td>
-                      <td>
-                        <span className={`local-lib-status-pill status-${book.parseStatus}`}>
+                      <div className="local-lib-cover" onClick={() => void handleOpenBook(book)}>
+                        {book.coverUrl ? (
+                          <img src={book.coverUrl} alt={book.title} loading="lazy" />
+                        ) : (
+                          <div className="local-lib-cover-placeholder">{book.title.slice(0, 6)}</div>
+                        )}
+                        <span className={`local-lib-badge fmt-${book.format}`}>{book.format.toUpperCase()}</span>
+                        <span className={`local-lib-status status-${book.parseStatus}`}>
                           {PARSE_STATUS_LABELS[book.parseStatus] || book.parseStatus}
                         </span>
-                      </td>
-                      <td className="local-lib-row-actions">
-                        <button type="button" className="btn-primary-xs" disabled={openingId === book.id} onClick={() => void handleOpenBook(book)}>
-                          阅读
-                        </button>
-                        <button type="button" className="btn-ghost-xs" onClick={() => void handleToggleShelf(book)}>
-                          {book.inBookshelf ? '移出书架' : '加书架'}
-                        </button>
-                        <button type="button" className="btn-ghost-xs" onClick={() => void openDetailModal(book)}>
-                          编辑
-                        </button>
-                      </td>
-                    </tr>
+                      </div>
+                      <div className="local-lib-card-body">
+                        <h3 className="local-lib-title" title={book.title} onClick={() => void handleOpenBook(book)}>
+                          {book.title}
+                        </h3>
+                        <div className="local-lib-meta-line">
+                          <span>{book.author || '未知作者'}</span>
+                          {book.category && <span className="local-lib-cat-tag">{book.category}</span>}
+                        </div>
+                        <div className="local-lib-stats-line">
+                          <span>{formatBytes(book.fileSize)}</span>
+                          <span>{book.chapterCount > 0 ? `${book.chapterCount}章` : '未分章'}</span>
+                          <span>{book.wordCount > 0 ? formatWords(book.wordCount) : '-'}</span>
+                        </div>
+                        <div className="local-lib-progress-line">
+                          <span>{READ_STATUS_LABELS[book.readStatus] || book.readStatus}</span>
+                          <span>{Math.round(book.readProgress * 100)}%</span>
+                        </div>
+                        <div className="local-lib-card-actions">
+                          <button
+                            type="button"
+                            className="btn-primary-xs"
+                            disabled={openingId === book.id || book.parseStatus === 'missing'}
+                            onClick={() => void handleOpenBook(book)}
+                          >
+                            {openingId === book.id ? '打开中...' : book.readStatus === 'reading' ? '继续阅读' : '阅读'}
+                          </button>
+                          <button type="button" className="btn-ghost-xs" onClick={() => void handleToggleShelf(book)}>
+                            {book.inBookshelf ? '移出书架' : '加书架'}
+                          </button>
+                          <button type="button" className="btn-ghost-xs" onClick={() => void handleToggleFavorite(book)}>
+                            {book.isFavorite ? '★' : '☆'}
+                          </button>
+                          <button type="button" className="btn-ghost-xs" onClick={() => void openDetailModal(book)}>
+                            详情
+                          </button>
+                        </div>
+                      </div>
+                    </article>
                   ))}
-                </tbody>
-              </table>
-            </div>
-          )}
+                </div>
+              ) : (
+                <div className="local-lib-list-table-wrap">
+                  <table className="local-lib-list-table">
+                    <thead>
+                      <tr>
+                        {selectMode && <th style={{ width: 32 }}>选</th>}
+                        <th>书名 / 分类</th>
+                        <th>作者</th>
+                        <th>格式</th>
+                        <th>大小</th>
+                        <th>章节 / 字数</th>
+                        <th>进度</th>
+                        <th>解析状态</th>
+                        <th>操作</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {books.map(book => (
+                        <tr key={book.id}>
+                          {selectMode && (
+                            <td>
+                              <input type="checkbox" checked={selectedIds.has(book.id)} onChange={() => toggleSelectId(book.id)} />
+                            </td>
+                          )}
+                          <td>
+                            <button type="button" className="link-btn" onClick={() => void handleOpenBook(book)}>
+                              {book.title}
+                            </button>
+                            {book.category && <span className="local-lib-cat-tag">{book.category}</span>}
+                          </td>
+                          <td>{book.author || '未知作者'}</td>
+                          <td>{book.format.toUpperCase()}</td>
+                          <td>{formatBytes(book.fileSize)}</td>
+                          <td>{book.chapterCount}章 / {formatWords(book.wordCount)}</td>
+                          <td>{READ_STATUS_LABELS[book.readStatus]} ({Math.round(book.readProgress * 100)}%)</td>
+                          <td>
+                            <span className={`local-lib-status-pill status-${book.parseStatus}`}>
+                              {PARSE_STATUS_LABELS[book.parseStatus] || book.parseStatus}
+                            </span>
+                          </td>
+                          <td className="local-lib-row-actions">
+                            <button type="button" className="btn-primary-xs" disabled={openingId === book.id} onClick={() => void handleOpenBook(book)}>
+                              阅读
+                            </button>
+                            <button type="button" className="btn-ghost-xs" onClick={() => void handleToggleShelf(book)}>
+                              {book.inBookshelf ? '移出书架' : '加书架'}
+                            </button>
+                            <button type="button" className="btn-ghost-xs" onClick={() => void openDetailModal(book)}>
+                              编辑
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
 
-          {/* 服务端分页控件 */}
-          <div className="local-lib-pagination">
-            <span>共 {total} 本 · 第 {page} / {totalPages} 页</span>
-            <div className="pagination-buttons">
-              <button type="button" disabled={page <= 1} onClick={() => setPage(1)}>首页</button>
-              <button type="button" disabled={page <= 1} onClick={() => setPage(p => Math.max(1, p - 1))}>上一页</button>
-              <button type="button" disabled={page >= totalPages} onClick={() => setPage(p => Math.min(totalPages, p + 1))}>下一页</button>
-              <button type="button" disabled={page >= totalPages} onClick={() => setPage(totalPages)}>末页</button>
+              {/* 服务端分页控件 */}
+              <div className="local-lib-pagination">
+                <span>共 {total} 本 · 第 {page} / {totalPages} 页</span>
+                <div className="pagination-buttons">
+                  <button type="button" disabled={page <= 1} onClick={() => setPage(1)}>首页</button>
+                  <button type="button" disabled={page <= 1} onClick={() => setPage(p => Math.max(1, p - 1))}>上一页</button>
+                  <button type="button" disabled={page >= totalPages} onClick={() => setPage(p => Math.min(totalPages, p + 1))}>下一页</button>
+                  <button type="button" disabled={page >= totalPages} onClick={() => setPage(totalPages)}>末页</button>
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -776,6 +909,12 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
       {/* ==================== 2. 扫描进度与统计看板 ==================== */}
       {subTab === 'tasks' && (
         <div className="local-lib-dashboard">
+          {isLowDiskPaused && (
+            <div className="local-lib-warning-banner" role="alert">
+              磁盘剩余空间低于保护阈值（{settings?.minFreeDiskGb ?? stats?.minFreeDiskGb ?? 10} GB），已暂停新增后台解析与缓存写入；正常阅读功能不受影响，释放空间后自动恢复。
+            </div>
+          )}
+
           {/* 任务控制面板 */}
           <div className="local-lib-panel">
             <h3>扫描与任务控制</h3>
@@ -785,6 +924,7 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
               <button type="button" className="btn-ghost-sm" onClick={() => void handleQuickScan('rebuild')}>全量重建</button>
               <button type="button" className="btn-ghost-sm" onClick={() => void handleTaskControl('pause')}>暂停任务</button>
               <button type="button" className="btn-ghost-sm" onClick={() => void handleTaskControl('resume')}>继续任务</button>
+              <button type="button" className="btn-ghost-sm" onClick={() => void handleTaskControl('resume_pending')}>补全未解析任务</button>
               <button type="button" className="btn-danger-sm" onClick={() => void handleTaskControl('cancel')}>取消任务</button>
               <button type="button" className="btn-ghost-sm" onClick={() => void handleTaskControl('retry')}>重试失败</button>
               <button type="button" className="btn-ghost-sm" onClick={() => { setShowLogs(v => !v); void loadLogs() }}>
@@ -817,6 +957,10 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
                 <span>状态：<strong>{progress?.state || 'idle'}</strong></span>
                 <span>文件进度：{progress?.processedFiles ?? 0} / {progress?.totalFiles ?? 0}</span>
                 <span>待解析队列：{progress?.pendingParseTasks ?? 0}（运行中 {progress?.runningParseTasks ?? 0}）</span>
+                <span>等待上传稳定：{pendingUploadCount}</span>
+                {progress?.effectiveConcurrency !== undefined && (
+                  <span>当前后台并发：{progress.effectiveConcurrency}</span>
+                )}
                 <span>速度：{(progress?.filesPerSecond ?? 0).toFixed(1)} 文件/秒</span>
                 <span>耗时：{formatDuration(progress?.elapsedMs ?? 0)}</span>
                 {progress?.etaMs ? <span>预计剩余：{formatDuration(progress.etaMs)}</span> : null}
@@ -854,7 +998,7 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
               <div className="stat-card">
                 <label>数据卷剩余 (/data)</label>
                 <strong>{formatBytes(stats.dataDiskUsableBytes)}</strong>
-                <span>总容量 {formatBytes(stats.dataDiskTotalBytes)}</span>
+                <span>总容量 {formatBytes(stats.dataDiskTotalBytes)} · 保护阈值 {stats.minFreeDiskGb ?? 10} GB</span>
               </div>
             </div>
           )}
@@ -1044,8 +1188,8 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
               <label className="setting-field">
                 <span>解析模式</span>
                 <select value={settings.parseMode} onChange={e => setSettings({ ...settings, parseMode: e.target.value as LocalLibrarySettings['parseMode'] })}>
-                  <option value="hybrid">混合模式（推荐：先索引后后台解析，打开即优先）</option>
-                  <option value="full">全量解析（扫描后全部后台解析）</option>
+                  <option value="hybrid">混合模式（推荐：先索引后后台解析，按负载调并发，打开即优先）</option>
+                  <option value="full">全量解析（扫描后全并发后台解析）</option>
                   <option value="on_demand">按需解析（首次打开阅读时解析）</option>
                 </select>
               </label>
@@ -1078,6 +1222,11 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
               <label className="setting-field">
                 <span>缓存容量上限 (GB)</span>
                 <input type="number" min={0.5} max={500} step={0.5} value={settings.cacheQuotaGb} onChange={e => setSettings({ ...settings, cacheQuotaGb: Number(e.target.value) })} />
+              </label>
+
+              <label className="setting-field">
+                <span>最低磁盘剩余空间保护 (GB，默认 10)</span>
+                <input type="number" min={0} max={500} step={0.5} value={settings.minFreeDiskGb ?? 10} onChange={e => setSettings({ ...settings, minFreeDiskGb: Number(e.target.value) })} />
               </label>
 
               <label className="setting-field">
@@ -1127,7 +1276,7 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
         </div>
       )}
 
-      {/* ==================== 单书详情 / 编辑 / 重析弹窗 ==================== */}
+      {/* ==================== 单书详情 / 编辑 / 重析 / 完整性检测弹窗 ==================== */}
       {detailModal && (
         <div className="local-lib-modal-backdrop" onClick={() => setDetailModal(null)}>
           <div className="local-lib-modal" onClick={e => e.stopPropagation()}>
@@ -1152,14 +1301,11 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
                   <label>分类 <input type="text" value={editCategory} onChange={e => setEditCategory(e.target.value)} /></label>
                   <label>版本标签 <input type="text" value={editVersionTag} onChange={e => setEditVersionTag(e.target.value)} placeholder="如：精校版" /></label>
                   <label>
-                    文件编码（手动指定后点重新解析）
+                    文件编码（当前：{detailModal.book.encoding || '未识别'} · {detailModal.book.manualEncoding ? '手动指定' : '自动识别'}）
                     <select value={editEncoding} onChange={e => setEditEncoding(e.target.value)}>
-                      <option value="">自动识别</option>
-                      <option value="UTF-8">UTF-8</option>
-                      <option value="GB18030">GB18030 / GBK</option>
-                      <option value="Big5">Big5</option>
-                      <option value="UTF-16LE">UTF-16LE</option>
-                      <option value="UTF-16BE">UTF-16BE</option>
+                      {ENCODING_OPTIONS.map(opt => (
+                        <option key={opt.value} value={opt.value}>{opt.label}</option>
+                      ))}
                     </select>
                   </label>
                   <label>自定义章节正则 <input type="text" value={editRegex} onChange={e => setEditRegex(e.target.value)} placeholder="留空使用默认规则" /></label>
@@ -1180,12 +1326,42 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
                   <div className="parse-error-banner">最近解析错误：{detailModal.book.parseError}</div>
                 )}
               </div>
+
+              {integrityReport && (
+                <div className="modal-integrity-report">
+                  <div className="integrity-summary-row">
+                    <span className={integrityReport.healthy ? 'integrity-badge-ok' : 'integrity-badge-warn'}>
+                      {integrityReport.healthy ? '完整性正常' : `发现 ${integrityReport.issues.length} 条提示`}
+                    </span>
+                    <span>总章节 {integrityReport.totalChapters}（抽检 {integrityReport.checkedSampleChapters}）</span>
+                    <span>缺章 {integrityReport.missingChapterCount}</span>
+                    <span>重复 {integrityReport.duplicateChapterCount}</span>
+                    <span>空章 {integrityReport.emptyChapterCount}</span>
+                    <span>疑似乱码 {integrityReport.garbledChapterCount}</span>
+                  </div>
+                  <div className="muted-tip">仅提供只读检测提示，绝不修改任何原始小说文件。</div>
+                  {integrityReport.issues.length > 0 && (
+                    <ul className="integrity-issue-list">
+                      {integrityReport.issues.map((iss, idx) => (
+                        <li key={idx}>
+                          <strong>[{INTEGRITY_ISSUE_LABELS[iss.type] || iss.type}]</strong>{' '}
+                          {iss.chapterTitle ? `${iss.chapterTitle}：` : ''}{iss.detail}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
             </div>
             <div className="modal-footer">
               <button type="button" className="btn-primary-sm" disabled={savingEdit} onClick={() => void handleSaveEdit()}>
                 {savingEdit ? '保存中...' : '保存修改'}
               </button>
-              <button type="button" className="btn-ghost-sm" onClick={() => void handleReparseFromModal()}>重新解析</button>
+              <button type="button" className="btn-ghost-sm" onClick={() => void handleReparseFromModal(false)}>重新解析</button>
+              <button type="button" className="btn-ghost-sm" onClick={() => void handleReparseFromModal(true)}>自动重识编码</button>
+              <button type="button" className="btn-ghost-sm" disabled={checkingIntegrity} onClick={() => void handleCheckIntegrity()}>
+                {checkingIntegrity ? '检测中...' : '完整性检测'}
+              </button>
               <button type="button" className="btn-ghost-sm" onClick={() => void handleOpenBook(detailModal.book)}>立即阅读</button>
             </div>
           </div>

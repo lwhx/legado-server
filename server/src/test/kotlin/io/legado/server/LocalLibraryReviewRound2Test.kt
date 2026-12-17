@@ -529,7 +529,7 @@ class LocalLibraryReviewRound2Test {
             val recoveredScan = service.store.enqueueTask("scan_incremental", "", "重启前扫描", priority = 80, maxRetries = 1)
             service.store.updateTaskProgress(recoveredScan.id, status = "running")
 
-            service.updateSettings(service.getSettings().copy(scanOnStartup = false, parseConcurrency = 2))
+            service.updateSettings(service.getSettings().copy(scanOnStartup = false, parseConcurrency = 2, fileStableWaitSeconds = 0))
             service.start()
 
             // 等待重启恢复的扫描任务自动完成并索引 f1
@@ -762,7 +762,7 @@ class LocalLibraryReviewRound2Test {
                 }
             }
 
-            service.updateSettings(service.getSettings().copy(scanOnStartup = false, parseConcurrency = 3, parseMode = "hybrid"))
+            service.updateSettings(service.getSettings().copy(scanOnStartup = false, parseConcurrency = 3, parseMode = "hybrid", fileStableWaitSeconds = 0))
 
             // 1. 真实文件批量扫描计时
             val scanStart = System.nanoTime()

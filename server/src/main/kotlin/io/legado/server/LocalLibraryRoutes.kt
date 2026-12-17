@@ -42,6 +42,7 @@ fun Route.localLibraryRoutes(
                 keyword = q["q"],
                 searchField = q["field"],
                 category = q["category"],
+                folder = q["folder"],
                 format = q["format"],
                 parseStatus = q["parseStatus"],
                 readStatus = q["readStatus"],
@@ -49,6 +50,7 @@ fun Route.localLibraryRoutes(
                 inShelf = q["inShelf"]?.toBooleanStrictOrNull(),
                 includeHiddenDuplicates = q["includeHidden"]?.toBooleanStrictOrNull() ?: false,
                 sort = q["sort"] ?: "added_desc",
+                randomSeed = q["randomSeed"]?.toLongOrNull(),
                 page = page,
                 pageSize = pageSize,
             )
@@ -113,12 +115,23 @@ fun Route.localLibraryRoutes(
             call.respond(service.store.getBook(id) ?: book)
         }
 
-        // 5. 重新解析（支持手动指定编码、自定义正则）
+        // 5. 重新解析（支持手动指定编码、自动重新识别编码、自定义正则）
         post("/books/{id}/reparse") {
             if (auth.requireSession(call, true) == null) return@post
             val id = call.parameters["id"].orEmpty()
             val req = runCatching { call.receive<LocalLibraryReparseRequest>() }.getOrDefault(LocalLibraryReparseRequest())
             call.respond(service.requestReparseBook(id, req))
+        }
+
+        // 5.1 小说完整性检测（只读分析，不修改原文件）
+        get("/books/{id}/integrity") {
+            if (auth.requireSession(call) == null) return@get
+            val id = call.parameters["id"].orEmpty()
+            val report = service.checkBookIntegrity(id) ?: run {
+                call.respond(HttpStatusCode.NotFound, ApiError("not_found", "本地书籍不存在"))
+                return@get
+            }
+            call.respond(report)
         }
 
         // 6. 加入 / 移出书架
@@ -161,10 +174,14 @@ fun Route.localLibraryRoutes(
             call.respond(service.executeBatch(req))
         }
 
-        // 9. 分类树与授权子目录列表
+        // 9. 分类树、文件夹树与授权子目录列表
         get("/categories") {
             if (auth.requireSession(call) == null) return@get
             call.respond(service.store.listCategories())
+        }
+        get("/folders") {
+            if (auth.requireSession(call) == null) return@get
+            call.respond(service.store.listFolderTree())
         }
         get("/subdirs") {
             if (auth.requireSession(call) == null) return@get
@@ -234,6 +251,10 @@ fun Route.localLibraryRoutes(
             if (auth.requireSession(call, true) == null) return@post
             call.respond(service.retryFailedTasks())
         }
+        post("/tasks/resume-pending") {
+            if (auth.requireSession(call, true) == null) return@post
+            call.respond(service.resumePendingParseTasks())
+        }
         get("/logs") {
             if (auth.requireSession(call) == null) return@get
             val limit = call.request.queryParameters["limit"]?.toIntOrNull() ?: 100
@@ -256,7 +277,12 @@ fun Route.localLibraryRoutes(
         post("/cache/cleanup") {
             if (auth.requireSession(call, true) == null) return@post
             val req = runCatching { call.receive<LocalLibraryCacheCleanupRequest>() }.getOrDefault(LocalLibraryCacheCleanupRequest())
-            call.respond(service.cleanupCache(req))
+            val res = service.cleanupCache(req)
+            if (res.ok) {
+                call.respond(res)
+            } else {
+                call.respond(HttpStatusCode.BadRequest, res)
+            }
         }
         post("/cache/rebuild-index") {
             if (auth.requireSession(call, true) == null) return@post

@@ -28,6 +28,7 @@ data class LocalLibrarySettings(
     val keepOriginalFiles: Boolean = true,
     val maxRetries: Int = 3,
     val cacheQuotaGb: Double = 5.0,
+    val minFreeDiskGb: Double = 10.0,
     val defaultPageSize: Int = 48,
     val customTocRegex: String = "",
 )
@@ -49,6 +50,7 @@ data class LocalLibraryBookItem(
     val chapterCount: Int = 0,
     val wordCount: Long = 0L,
     val encoding: String = "",
+    val manualEncoding: Boolean = false,
     val parseStatus: String = "pending",
     val parseError: String? = null,
     val retryCount: Int = 0,
@@ -100,6 +102,7 @@ data class LocalLibraryBookListResponse(
     val page: Int,
     val pageSize: Int,
     val totalPages: Int,
+    val randomSeed: Long? = null,
 )
 
 @Serializable
@@ -143,6 +146,9 @@ data class LocalLibraryScanProgress(
     val failedFiles: Int = 0,
     val pendingParseTasks: Int = 0,
     val runningParseTasks: Int = 0,
+    val pendingUploadFiles: Int = 0,
+    val lowDiskSpacePaused: Boolean = false,
+    val effectiveConcurrency: Int = 0,
     val currentFile: String? = null,
     val filesPerSecond: Double = 0.0,
     val elapsedMs: Long = 0L,
@@ -185,6 +191,9 @@ data class LocalLibraryStatsResponse(
     val booksDiskUsableBytes: Long = 0L,
     val dataDiskTotalBytes: Long = 0L,
     val dataDiskUsableBytes: Long = 0L,
+    val minFreeDiskGb: Double = 10.0,
+    val lowDiskSpacePaused: Boolean = false,
+    val pendingUploadFiles: Int = 0,
     val progress: LocalLibraryScanProgress = LocalLibraryScanProgress(),
 )
 
@@ -225,6 +234,7 @@ data class LocalLibraryBookEditRequest(
 @Serializable
 data class LocalLibraryReparseRequest(
     val encoding: String? = null,
+    val redetectEncoding: Boolean = false,
     val customTocRegex: String? = null,
     val priority: Int = 90,
 )
@@ -232,8 +242,10 @@ data class LocalLibraryReparseRequest(
 @Serializable
 data class LocalLibraryBatchRequest(
     val bookIds: List<String>,
-    /** add_shelf | remove_shelf | favorite | unfavorite | mark_read | mark_unread | reparse | clear_cache */
+    /** add_shelf | remove_shelf | favorite | unfavorite | mark_read | mark_unread | reparse | redetect_encoding | clear_cache */
     val action: String,
+    /** 可选：用于 redetect_encoding/reparse 批量指定编码，留空表示自动重新识别 */
+    val encoding: String? = null,
 )
 
 @Serializable
@@ -260,9 +272,36 @@ data class LocalLibraryCacheCleanupRequest(
 
 @Serializable
 data class LocalLibraryCacheCleanupResult(
+    val ok: Boolean = true,
     val freedBytes: Long,
     val affectedBooks: Int,
     val message: String,
+)
+
+@Serializable
+data class LocalLibraryIntegrityIssue(
+    /** missing_chapter | duplicate_chapter | empty_chapter | garbled_text */
+    val type: String,
+    val severity: String = "warning",
+    val chapterIndex: Int? = null,
+    val chapterTitle: String? = null,
+    val detail: String,
+)
+
+@Serializable
+data class LocalLibraryIntegrityReport(
+    val bookId: String,
+    val title: String,
+    val encoding: String = "",
+    val totalChapters: Int = 0,
+    val checkedSampleChapters: Int = 0,
+    val healthy: Boolean = true,
+    val missingChapterCount: Int = 0,
+    val duplicateChapterCount: Int = 0,
+    val emptyChapterCount: Int = 0,
+    val garbledChapterCount: Int = 0,
+    val issues: List<LocalLibraryIntegrityIssue> = emptyList(),
+    val checkedAt: Long = 0L,
 )
 
 @Serializable

@@ -10,7 +10,36 @@ jacoco {
 }
 
 test {
+    exclude '**/LocalLibraryStressBenchmarkTest*'
     finalizedBy jacocoTestReport
+}
+
+tasks.register('localLibraryStressTest', Test) {
+    description = 'Runs the standalone parameterized 2GB+ real-file local library stress benchmark (manual trigger).'
+    group = 'verification'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    include '**/LocalLibraryStressBenchmarkTest*'
+    maxHeapSize = '4g'
+    outputs.upToDateWhen { false }
+    systemProperty 'legado.stress.enabled', 'true'
+    [
+        'stressTargetMb'     : 'legado.stress.targetMb',
+        'stressFileCount'    : 'legado.stress.fileCount',
+        'stressConcurrency'  : 'legado.stress.concurrency',
+        'stressEpubRatio'    : 'legado.stress.epubRatio',
+        'stressLargeFileMb'  : 'legado.stress.largeFileMb',
+        'stressGiantChapterMb': 'legado.stress.giantChapterMb',
+    ].each { gradleProp, sysProp ->
+        if (project.hasProperty(gradleProp)) {
+            systemProperty sysProp, project.property(gradleProp).toString()
+        }
+    }
+    testLogging {
+        showStandardStreams = true
+        events 'passed', 'skipped', 'failed'
+        exceptionFormat = 'full'
+    }
 }
 
 jacocoTestReport {

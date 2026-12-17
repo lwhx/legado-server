@@ -430,6 +430,18 @@ class LocalLibraryTest {
         val cookie = loginResp.headers.getAll(HttpHeaders.SetCookie)?.firstOrNull()?.substringBefore(';') ?: ""
         val csrf = Regex(""""csrfToken"\s*:\s*"([^"]+)"""").find(loginResp.bodyAsText())?.groupValues?.get(1) ?: ""
 
+        // 关闭上传稳定等待，以便单次扫描立即入库（P1-7 禁止仅凭旧 mtime 直接跳过观察窗口）
+        val settingsResp = client.get("/api/local-library/settings") { header(HttpHeaders.Cookie, cookie) }
+        assertEquals(HttpStatusCode.OK, settingsResp.status)
+        val settingsJson = settingsResp.bodyAsText().replace(Regex(""""fileStableWaitSeconds"\s*:\s*\d+"""), """"fileStableWaitSeconds":0""")
+        val putSettingsResp = client.put("/api/local-library/settings") {
+            header(HttpHeaders.Cookie, cookie)
+            header("X-CSRF-Token", csrf)
+            contentType(ContentType.Application.Json)
+            setBody(settingsJson)
+        }
+        assertEquals(HttpStatusCode.OK, putSettingsResp.status)
+
         // 发起扫描并获取书籍列表
         val scanResp = client.post("/api/local-library/scan") {
             header(HttpHeaders.Cookie, cookie)
