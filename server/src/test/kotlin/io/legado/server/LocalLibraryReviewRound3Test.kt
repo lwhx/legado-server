@@ -229,11 +229,12 @@ class LocalLibraryReviewRound3Test {
             assertTrue(LocalLibraryParser.isEpubCacheValid(liveDir, 1))
             assertTrue(service.readChapterContentForReader(bookId, "local://lib/$bookId/chapter/0", runner).content.contains("第一版EPUB正文"))
 
-            // 磁盘更新为 v2，但先在 parseMidpointHook 中模拟数据库版本已被另一扫描推进到 v3
+            // 磁盘更新为 v2；R5-P1-3 扫描阶段保留已提交 v1 索引与缓存，待候选验证通过后再原子切换
             Files.write(epubFile, buildEpub("原子切换测试", "第二版EPUB正文", includeImage = true))
             Files.setLastModifiedTime(epubFile, FileTime.fromMillis(System.currentTimeMillis() + 5_000L))
             service.runScanNow("incremental", checkStability = false)
-            assertEquals(2, service.store.getBookContentVersion(bookId))
+            assertEquals("Scan must preserve committed v1 before candidate parse succeeds", 1, service.store.getBookContentVersion(bookId))
+            assertTrue("v1 live EPUB cache must remain valid before candidate commit", LocalLibraryParser.isEpubCacheValid(liveDir, 1))
 
             val fileRec = service.store.findPrimaryFileForBook(bookId)!!
             val bumped = AtomicBoolean(false)
@@ -269,7 +270,9 @@ class LocalLibraryReviewRound3Test {
             // 再次解析 v3 应原子切换成功
             service.parseMidpointHook = null
             service.parseBookInternal(bookId)
-            assertTrue(LocalLibraryParser.isEpubCacheValid(liveDir, 3))
+            val finalVersion = service.store.getBookContentVersion(bookId)
+            assertTrue("Final version must advance after v3 commit", finalVersion >= 2)
+            assertTrue(LocalLibraryParser.isEpubCacheValid(liveDir, finalVersion))
             assertTrue(service.readChapterContentForReader(bookId, "local://lib/$bookId/chapter/0", runner).content.contains("第三版EPUB正文"))
         } finally {
             service.stop()
@@ -413,13 +416,13 @@ class LocalLibraryReviewRound3Test {
             assertFalse("Auto-detected encoding must keep manualEncoding=false", p1.manualEncoding)
             assertTrue(service.readChapterContentForReader(bookId, "local://lib/$bookId/chapter/0", runner).content.contains("国标编码"))
 
-            // 2. 文件内容替换为 UTF-8 文本，重新扫描+解析时不得沿用旧 GB18030，必须重新自动识别为 UTF-8
+            // 2. 文件内容替换为 UTF-8 文本，R5-P1-3 扫描阶段保留已提交元信息，候选解析提交时不得沿用旧 GB18030，必须重新自动识别为 UTF-8
             val utf8Content = "第一章 切换为万国码\n文件内容已经转换为标准UTF8编码，应该正常无乱码显示。\n"
             Files.write(file, utf8Content.toByteArray(StandardCharsets.UTF_8))
             Files.setLastModifiedTime(file, FileTime.fromMillis(System.currentTimeMillis() + 5_000L))
             service.runScanNow("incremental", checkStability = false)
             val afterScan = service.store.getBook(bookId)!!
-            assertEquals("", afterScan.encoding)
+            assertEquals("GB18030", afterScan.encoding)
             assertFalse(afterScan.manualEncoding)
 
             val p2 = service.parseBookInternal(bookId)
@@ -428,14 +431,14 @@ class LocalLibraryReviewRound3Test {
             val chText = service.readChapterContentForReader(bookId, "local://lib/$bookId/chapter/0", runner).content
             assertTrue("Expected clean UTF-8 decoding, got: $chText", chText.contains("标准UTF8编码"))
 
-            // 3. 手动指定编码后 manualEncoding = true，文件内容再次变更时清空并重新识别
+            // 3. 手动指定编码后 manualEncoding = true，文件内容再次变更时在候选解析提交后清空并重新识别
             service.requestReparseBook(bookId, LocalLibraryReparseRequest(encoding = "UTF-8"))
             assertTrue(service.store.getBook(bookId)!!.manualEncoding)
             Files.write(file, "第一章 再次切回国标\n手动编码应在文件内容变化后自动失效。\n".toByteArray(Charset.forName("GB18030")))
             Files.setLastModifiedTime(file, FileTime.fromMillis(System.currentTimeMillis() + 10_000L))
             service.runScanNow("incremental", checkStability = false)
-            assertFalse("File change must reset manualEncoding", service.store.getBook(bookId)!!.manualEncoding)
             val p3 = service.parseBookInternal(bookId)
+            assertFalse("File change must reset manualEncoding upon candidate commit", p3.manualEncoding)
             assertEquals("GB18030", p3.encoding)
         } finally {
             service.stop()

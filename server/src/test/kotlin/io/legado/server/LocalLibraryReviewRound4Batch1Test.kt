@@ -484,9 +484,9 @@ class LocalLibraryReviewRound4Batch1Test {
             assertTrue(service.store.getBook(bookId)!!.manualEncoding)
             Files.writeString(gbkFile, "第一章 全新UTF8内容\n文件内容已经真正被替换成新版本了。\n", StandardCharsets.UTF_8)
             service.runScanNow("incremental", checkStability = false)
-            val afterContentChange = service.store.getBook(bookId)!!
-            assertFalse("True content replacement must reset manualEncoding", afterContentChange.manualEncoding)
+            // R5-P1-3：候选版本校验通过并原子提交时重置 manualEncoding 并自动识别新编码
             val parsedNew = service.parseBookInternal(bookId)
+            assertFalse("True content replacement must reset manualEncoding upon atomic commit", parsedNew.manualEncoding)
             assertEquals("UTF-8", parsedNew.encoding)
 
             // 4. 解析中用户修改编码或目录正则 -> 旧解析任务必须无法覆盖较新设置

@@ -2,10 +2,16 @@ import {
   putOfflineChapter,
   getOfflineChapter,
   invalidateOfflineBookIfVersionChanged,
+  getActiveBookVersion,
+  setActiveBookVersion,
+  chapterVersionsEqual,
+  isBookVersionCurrent,
+  normalizeBookVersionUrl,
   type ChapterVersionMeta,
   saveShelfSnapshot,
   getShelfSnapshot,
   enqueueOfflineProgress,
+  removeOfflineProgress,
   flushOfflineProgress,
 } from './offlineStorage'
 import i18n, { getCurrentLocale } from './i18n'
@@ -38,7 +44,16 @@ export type ExploreSourceItem = { id: string; name: string; group?: string | nul
 export type ExploreCategory = { title: string; url?: string | null; subCategories: ExploreCategory[] }
 export type BookDetails = { sourceId: string; name: string; author?: string; intro?: string; coverUrl?: string; tocUrl: string; bookKind?: string; alternateSources?: SearchResult[]; variables?: Record<string, string> }
 export type Chapter = { index: number; title: string; url: string; contentVersion?: number; tocRevision?: string }
-export type ChapterContentResponse = { title?: string; content: string; contentVersion?: number; tocRevision?: string; fromOfflineCache?: boolean }
+export type ChapterContentResponse = {
+  title?: string
+  content: string
+  contentVersion?: number
+  tocRevision?: string
+  fromOfflineCache?: boolean
+  versionMismatch?: boolean
+  staleVersion?: boolean
+  versionSeq?: number
+}
 export type ReadingProgress = { sourceId: string; bookUrl: string; chapterUrl: string; chapterIndex: number; scrollPosition: number; updatedAt: number; positionMs?: number | null; bookKind?: string }
 /**
  * 一条书签（与备份包 `bookmark.json` 同构）。
@@ -777,7 +792,28 @@ export const api = {
   ) =>
     request<LocalSearchResponse>('/api/search/local', { method: 'POST', body: JSON.stringify(payload), signal }),
   details: (sourceId: string, bookUrl: string, signal?: AbortSignal) => request<BookDetails>('/api/books/details', { method: 'POST', body: JSON.stringify({ sourceId, bookUrl }), signal }),
-  chapters: (sourceId: string, bookUrl: string, signal?: AbortSignal) => request<Chapter[]>('/api/books/chapters', { method: 'POST', body: JSON.stringify({ sourceId, bookUrl }), signal }),
+  chapters: async (sourceId: string, bookUrl: string, signal?: AbortSignal): Promise<Chapter[]> => {
+    const chapters = await request<Chapter[]>('/api/books/chapters', {
+      method: 'POST',
+      body: JSON.stringify({ sourceId, bookUrl }),
+      signal,
+    })
+    if (signal?.aborted) {
+      const abortErr = new Error('The operation was aborted.')
+      abortErr.name = 'AbortError'
+      throw abortErr
+    }
+    const first = chapters[0]
+    if (first && (first.contentVersion !== undefined || first.tocRevision)) {
+      const normUrl = normalizeBookVersionUrl(bookUrl)
+      const tocVer: ChapterVersionMeta = { contentVersion: first.contentVersion, tocRevision: first.tocRevision }
+      const reg = setActiveBookVersion(sourceId, normUrl, tocVer, { allowSameContentRevisionSwitch: true })
+      if (!reg.rejectedRegression && reg.switched && reg.state) {
+        await invalidateOfflineBookIfVersionChanged(sourceId, normUrl, tocVer, reg.state.seq).catch(() => 0)
+      }
+    }
+    return chapters
+  },
   /**
    * 漫画章节图片清单（方案 E · P1）。
    * 返回**服务端 key + 状态 + 宽高**；图片本身走 `imageUrl(key)`。
@@ -893,44 +929,124 @@ export const api = {
     bookUrl?: string,
     signal?: AbortSignal,
     version?: ChapterVersionMeta,
+    expectedSeq?: number,
   ): Promise<ChapterContentResponse> => {
     if (signal?.aborted) {
       const abortErr = new Error('The operation was aborted.')
       abortErr.name = 'AbortError'
       throw abortErr
     }
+    const normBookUrl = bookUrl ? normalizeBookVersionUrl(bookUrl) : undefined
+    const hasCallerVer = Boolean(version && (version.contentVersion !== undefined || Boolean(version.tocRevision)))
+    let requestSeq = expectedSeq
+
+    if (normBookUrl && hasCallerVer) {
+      const existing = getActiveBookVersion(sourceId, normBookUrl)
+      if (!existing) {
+        const reg = setActiveBookVersion(sourceId, normBookUrl, version, { allowSameContentRevisionSwitch: false })
+        if (requestSeq === undefined) requestSeq = reg.state?.seq
+      } else if (
+        existing.contentVersion !== undefined &&
+        version!.contentVersion !== undefined &&
+        version!.contentVersion > existing.contentVersion
+      ) {
+        const reg = setActiveBookVersion(sourceId, normBookUrl, version, { allowSameContentRevisionSwitch: false })
+        if (requestSeq === undefined) requestSeq = reg.state?.seq
+      } else if (requestSeq === undefined) {
+        requestSeq = chapterVersionsEqual(existing, version) ? existing.seq : -1
+      }
+    } else if (normBookUrl && requestSeq === undefined) {
+      requestSeq = getActiveBookVersion(sourceId, normBookUrl)?.seq
+    }
+
     try {
       const res = await request<ChapterContentResponse>('/api/books/content', {
         method: 'POST',
         body: JSON.stringify({ sourceId, chapterUrl, bookUrl }),
         signal,
       })
-      const effectiveVersion: ChapterVersionMeta | undefined =
-        (res?.contentVersion ?? version?.contentVersion) !== undefined || (res?.tocRevision ?? version?.tocRevision)
-          ? {
-              contentVersion: res?.contentVersion ?? version?.contentVersion,
-              tocRevision: res?.tocRevision ?? version?.tocRevision,
-            }
+      if (signal?.aborted) {
+        const abortErr = new Error('The operation was aborted.')
+        abortErr.name = 'AbortError'
+        throw abortErr
+      }
+      const responseHasVer = res?.contentVersion !== undefined || Boolean(res?.tocRevision)
+      const effectiveVersion: ChapterVersionMeta | undefined = responseHasVer
+        ? {
+            contentVersion: res?.contentVersion,
+            tocRevision: res?.tocRevision,
+          }
+        : hasCallerVer
+          ? { contentVersion: version?.contentVersion, tocRevision: version?.tocRevision }
           : undefined
-      if (res?.content && bookUrl) {
-        if (effectiveVersion) {
-          await invalidateOfflineBookIfVersionChanged(sourceId, bookUrl, effectiveVersion).catch(() => 0)
+
+      if (normBookUrl && effectiveVersion) {
+        let activeNow = getActiveBookVersion(sourceId, normBookUrl)
+        if (!activeNow && !hasCallerVer) {
+          const reg = setActiveBookVersion(sourceId, normBookUrl, effectiveVersion, { allowSameContentRevisionSwitch: false })
+          activeNow = reg.state
+          if (requestSeq === undefined) requestSeq = activeNow?.seq
         }
-        await putOfflineChapter(sourceId, bookUrl, chapterUrl, res.title || null, res.content, effectiveVersion).catch(() => undefined)
+
+        const seqChanged = Boolean(activeNow && requestSeq !== undefined && activeNow.seq !== requestSeq)
+        const activeMismatch = Boolean(activeNow && !chapterVersionsEqual(activeNow, effectiveVersion))
+        const callerMismatch = Boolean(hasCallerVer && !chapterVersionsEqual(version, effectiveVersion))
+
+        if (seqChanged || activeMismatch || callerMismatch) {
+          // 晚到旧响应或服务端已换版：绝不改写当前有效版本，绝不清库，绝不写错版本离线缓存
+          const isOlder = Boolean(
+            seqChanged ||
+              (activeNow?.contentVersion !== undefined &&
+                effectiveVersion.contentVersion !== undefined &&
+                effectiveVersion.contentVersion < activeNow.contentVersion),
+          )
+          return {
+            ...res,
+            contentVersion: effectiveVersion.contentVersion,
+            tocRevision: effectiveVersion.tocRevision,
+            fromOfflineCache: false,
+            versionMismatch: true,
+            staleVersion: isOlder,
+            versionSeq: activeNow?.seq,
+          }
+        }
+
+        if (res?.content && activeNow) {
+          // 同版本已清理过时直接跳过游标扫描（O(1)），版本刚切换时按序号校验做一次性清理
+          await invalidateOfflineBookIfVersionChanged(sourceId, normBookUrl, effectiveVersion, activeNow.seq).catch(() => 0)
+          if (!signal?.aborted && isBookVersionCurrent(sourceId, normBookUrl, effectiveVersion, activeNow.seq)) {
+            await putOfflineChapter(sourceId, normBookUrl, chapterUrl, res.title || null, res.content, effectiveVersion, activeNow.seq).catch(() => false)
+          }
+        }
+        return {
+          ...res,
+          contentVersion: effectiveVersion.contentVersion,
+          tocRevision: effectiveVersion.tocRevision,
+          fromOfflineCache: false,
+          versionMismatch: false,
+          staleVersion: false,
+          versionSeq: activeNow?.seq,
+        }
+      }
+
+      if (res?.content && normBookUrl && !signal?.aborted) {
+        await putOfflineChapter(sourceId, normBookUrl, chapterUrl, res.title || null, res.content, effectiveVersion).catch(() => false)
       }
       return {
         ...res,
         contentVersion: effectiveVersion?.contentVersion,
         tocRevision: effectiveVersion?.tocRevision,
         fromOfflineCache: false,
+        versionMismatch: false,
+        staleVersion: false,
       }
     } catch (err) {
       // 主动取消或明确服务端 HTTP 错误绝不静默回退到旧缓存
       if (signal?.aborted || !isOfflineNetworkError(err)) {
         throw err
       }
-      if (bookUrl) {
-        const offline = await getOfflineChapter(sourceId, bookUrl, chapterUrl, version).catch(() => null)
+      if (normBookUrl) {
+        const offline = await getOfflineChapter(sourceId, normBookUrl, chapterUrl, version).catch(() => null)
         if (offline && offline.content) {
           return {
             title: offline.title ?? undefined,
@@ -954,8 +1070,23 @@ export const api = {
       try {
         // chapterTitle 一并提交，服务端写 bookProgress 进度文件时直接用，免去回查目录缓存；
         // positionMs 只在有声书里带（服务端 `position_ms`，与手机端 durChapterPos 同语义）；
-        // bookKind 用于区分小说/听书/漫画进度文件，避免同名书籍互相覆盖
-        const res = await request<ReadingProgress>('/api/reading-progress', { method: 'PUT', body: JSON.stringify({ sourceId, bookUrl, chapterUrl, chapterIndex, scrollPosition, chapterTitle, positionMs, bookKind }) })
+        // bookKind 用于区分小说/听书/漫画进度文件，避免同名书籍互相覆盖；
+        // updatedAt 一并提交，服务端可据此拦截清空阅读记录前的离线旧进度补传
+        const res = await request<ReadingProgress>('/api/reading-progress', {
+          method: 'PUT',
+          body: JSON.stringify({
+            sourceId,
+            bookUrl,
+            chapterUrl,
+            chapterIndex,
+            scrollPosition,
+            updatedAt: progressItem.updatedAt,
+            chapterTitle,
+            positionMs,
+            bookKind,
+          }),
+        })
+        removeOfflineProgress(sourceId, bookUrl)
         void flushOfflineProgress(async (item) => {
           await request<ReadingProgress>('/api/reading-progress', { method: 'PUT', body: JSON.stringify(item) })
         })

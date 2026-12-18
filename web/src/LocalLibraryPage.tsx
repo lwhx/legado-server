@@ -1126,17 +1126,32 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
                     </tr>
                   </thead>
                   <tbody>
-                    {tasks.map(t => (
-                      <tr key={t.id}>
-                        <td>{t.taskType}</td>
-                        <td>{t.targetName || t.targetId || '-'}</td>
-                        <td>{t.status}</td>
-                        <td>{t.processedItems}/{t.totalItems || 1} (成 {t.succeededItems} / 败 {t.failedItems})</td>
-                        <td>{t.retryCount}/{t.maxRetries}</td>
-                        <td>{formatTime(t.updatedAt)}</td>
-                        <td className="error-cell">{t.errorMessage || '-'}</td>
-                      </tr>
-                    ))}
+                    {tasks.map(t => {
+                      const statusLabel = (() => {
+                        if (t.status === 'waiting_stable') return `等待文件稳定 (${t.waitingItems ?? 0})`
+                        if (t.status === 'completed' && t.stage === 'ingested') return '已入库（解析中）'
+                        if (t.status === 'completed' && t.stage === 'parse_completed') return '解析完成'
+                        if (t.status === 'running' && t.stage === 'scanning') return '遍历扫描中'
+                        return t.status
+                      })()
+                      const extraCounts = [
+                        `成 ${t.succeededItems}`,
+                        (t.duplicateItems ?? 0) > 0 ? `副本 ${t.duplicateItems}` : null,
+                        `败 ${t.failedItems}`,
+                        (t.waitingItems ?? 0) > 0 ? `待稳 ${t.waitingItems}` : null,
+                      ].filter(Boolean).join(' / ')
+                      return (
+                        <tr key={t.id}>
+                          <td>{t.taskType}</td>
+                          <td>{t.targetName || t.targetId || '-'}</td>
+                          <td>{statusLabel}</td>
+                          <td>{t.processedItems}/{t.totalItems || 1} ({extraCounts})</td>
+                          <td>{t.retryCount}/{t.maxRetries}</td>
+                          <td>{formatTime(t.updatedAt)}</td>
+                          <td className="error-cell">{t.errorMessage || '-'}</td>
+                        </tr>
+                      )
+                    })}
                   </tbody>
                 </table>
               </div>

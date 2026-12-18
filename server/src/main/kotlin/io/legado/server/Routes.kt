@@ -182,6 +182,8 @@ fun Route.apiRoutes(
      * 章节标题从目录缓存里取（前端只传 URL/index，不带标题）。
      * **任何失败都静默**：进度文件只是镜像，权威数据永远是本地 SQLite。
      */
+    localLibraryService?.progressSync = progressSync
+
     fun syncProgressToFile(saved: ReadingProgress, fallbackTitle: String?) {
         runCatching {
             val shelf = database.getShelfBookByUrl(saved.bookUrl) ?: return@runCatching
@@ -205,6 +207,7 @@ fun Route.apiRoutes(
                 // 其它类型为 null ⇒ 沿用文件里手机端写的值（我们无权改写字符偏移量）
                 positionMs = saved.positionMs,
                 bookKind = kind,
+                timestampMs = saved.updatedAt.takeIf { it > 0L },
             )
         }
     }
@@ -2754,14 +2757,28 @@ fun Route.apiRoutes(
             // 有声书走 `position_ms`（毫秒），**因此这里刻意不动既有的 0..1 校验**
             // ——`scrollPosition` 仍然是比例语义，毫秒绝不塞进它（G2 §8 的裁决）。
             if (progress.sourceId.isBlank() || progress.bookUrl.isBlank() || progress.chapterUrl.isBlank() || progress.chapterIndex < 0 || !progress.scrollPosition.isFinite() || progress.scrollPosition !in 0.0..1.0 || (progress.positionMs != null && progress.positionMs < 0)) { call.respond(HttpStatusCode.BadRequest, ApiError("invalid_progress", "阅读进度无效")); return@put }
-            val saved = database.saveProgress(progress)
-            if (progress.sourceId == LocalBookParser.LOC_BOOK_SOURCE_ID && progress.bookUrl.startsWith("local://lib/")) {
-                localLibraryService?.extractLibraryBookId(progress.bookUrl)?.let { libBookId ->
-                    runCatching {
-                        val title = progress.chapterTitle?.takeIf { it.isNotBlank() }
-                            ?: localLibraryService.store.getChapter(libBookId, progress.chapterIndex)?.title
-                        localLibraryService.store.updateReadingProgress(libBookId, progress.chapterIndex, title)
-                    }
+            val libBookId = if (progress.sourceId == LocalBookParser.LOC_BOOK_SOURCE_ID && progress.bookUrl.startsWith("local://lib/")) {
+                localLibraryService?.extractLibraryBookId(progress.bookUrl)
+            } else null
+            val resetAt = if (libBookId != null) localLibraryService?.store?.getProgressResetAt(libBookId) ?: 0L else 0L
+            // 若该本地书已执行「清空阅读记录」，拦截清空前缓存的旧设备离线进度补传，避免旧章节死灰复燃
+            if (resetAt > 0L && progress.updatedAt in 1L..resetAt) {
+                val existing = database.getProgress(progress.sourceId, progress.bookUrl)
+                call.respond(
+                    existing ?: progress.copy(
+                        chapterIndex = 0,
+                        scrollPosition = 0.0,
+                        updatedAt = resetAt,
+                    ),
+                )
+                return@put
+            }
+            val saved = database.saveProgress(progress, minUpdatedAt = if (resetAt > 0L) resetAt + 1L else 0L)
+            if (libBookId != null && localLibraryService != null) {
+                runCatching {
+                    val title = progress.chapterTitle?.takeIf { it.isNotBlank() }
+                        ?: localLibraryService.store.getChapter(libBookId, progress.chapterIndex)?.title
+                    localLibraryService.store.updateReadingProgress(libBookId, progress.chapterIndex, title)
                 }
             }
             // 顺带把进度镜像到手机端的 bookProgress 文件（失败静默，绝不影响阅读保存）
@@ -2820,6 +2837,23 @@ fun Route.apiRoutes(
                 return@post
             }
 
+            // 若该本地书已按 bookId 执行「清空阅读记录」，且同步文件早于/等于重置水位，禁止旧同步文件再次生效（不删除可能共用的同步文件）
+            val libBookId = if (request.sourceId == LocalBookParser.LOC_BOOK_SOURCE_ID && request.bookUrl.startsWith("local://lib/")) {
+                localLibraryService?.extractLibraryBookId(request.bookUrl)
+            } else null
+            val resetAt = if (libBookId != null) localLibraryService?.store?.getProgressResetAt(libBookId) ?: 0L else 0L
+            if (resetAt > 0L) {
+                val fileBlockedByReset = if (fileProgress.updatedAt > 0L) {
+                    fileProgress.updatedAt <= resetAt
+                } else {
+                    fileProgress.fileModifiedAt <= resetAt
+                }
+                if (fileBlockedByReset) {
+                    call.respond(ProgressMergeResponse(source = "database", progress = dbProgress, fileFound = true))
+                    return@post
+                }
+            }
+
             val fileIndex = progressSync.alignChapter(chapters, fileProgress.chapterIndex, fileProgress.chapterTitle)
 
             if (fileIndex == null) {
@@ -2865,8 +2899,14 @@ fun Route.apiRoutes(
                         positionMs = if (kind == "audio") fileProgress.chapterPos.toLong().takeIf { it > 0 } ?: dbProgress?.positionMs else null,
                         chapterTitle = aligned.title,
                         bookKind = kind,
-                    )
+                    ),
+                    minUpdatedAt = if (resetAt > 0L) resetAt + 1L else 0L,
                 )
+                if (libBookId != null && localLibraryService != null) {
+                    runCatching {
+                        localLibraryService.store.updateReadingProgress(libBookId, fileIndex, aligned.title)
+                    }
+                }
                 call.respond(ProgressMergeResponse(source = "file", progress = merged, fileFound = true, alignedIndex = fileIndex))
             } else {
                 call.respond(ProgressMergeResponse(source = "database", progress = dbProgress, fileFound = true, alignedIndex = fileIndex))

@@ -93,12 +93,14 @@ class BookProgressSync(
         val file = findFile(bookName, author, bookKind) ?: return@runCatching null
         val text = file.readText()
         val obj = Json.parseToJsonElement(text) as? JsonObject ?: return@runCatching null
+        val fileMtime = runCatching { Files.getLastModifiedTime(file).toMillis() }.getOrDefault(0L)
         FileProgress(
             chapterIndex = obj["durChapterIndex"]?.jsonPrimitive?.intOrNull,
             chapterTitle = obj["durChapterTitle"]?.jsonPrimitive?.contentOrNull,
             chapterPos = obj["durChapterPos"]?.jsonPrimitive?.intOrNull ?: 0,
             updatedAt = obj["durChapterTime"]?.jsonPrimitive?.longOrNull ?: 0L,
             fileName = file.fileName.toString(),
+            fileModifiedAt = fileMtime,
         )
     }.getOrNull()
 
@@ -251,6 +253,8 @@ class BookProgressSync(
         positionMs: Long? = null,
         /** 书籍类别：`audio` 写带 `_audio` 文件，`comic` 写带 `_comic` 文件，小说保持原格式。 */
         bookKind: String? = null,
+        /** 可选写入时间戳（毫秒），默认取当前系统时间。 */
+        timestampMs: Long? = null,
     ): Boolean = runCatching {
         val dir = ensureDirectory() ?: return@runCatching false
         val existing = findFile(bookName, author, bookKind)
@@ -277,7 +281,7 @@ class BookProgressSync(
                         ?: (previous?.get("durChapterPos")?.jsonPrimitive?.intOrNull ?: chapterPos),
                 ),
             )
-            put("durChapterTime", JsonPrimitive(System.currentTimeMillis()))
+            put("durChapterTime", JsonPrimitive(timestampMs ?: System.currentTimeMillis()))
             put("durChapterTitle", JsonPrimitive(chapterTitle))
             put("name", JsonPrimitive(previous?.get("name")?.jsonPrimitive?.contentOrNull ?: bookName))
         }
@@ -458,4 +462,5 @@ data class FileProgress(
     val chapterPos: Int = 0,
     val updatedAt: Long = 0,
     val fileName: String? = null,
+    val fileModifiedAt: Long = 0,
 )

@@ -343,6 +343,8 @@ internal object DatabaseSchema {
                   file_mtime integer not null default 0,
                   content_hash text,
                   content_version integer not null default 1,
+                  toc_revision text not null default '',
+                  progress_reset_at integer not null default 0,
                   added_at integer not null,
                   updated_at integer not null
                 );
@@ -408,21 +410,48 @@ internal object DatabaseSchema {
                   priority integer not null default 50,
                   trigger_source text not null default 'auto',
                   status text not null default 'pending',
+                  stage text not null default '',
                   retry_count integer not null default 0,
                   max_retries integer not null default 3,
                   total_items integer not null default 0,
                   processed_items integer not null default 0,
                   succeeded_items integer not null default 0,
                   failed_items integer not null default 0,
+                  waiting_items integer not null default 0,
+                  duplicate_items integer not null default 0,
                   current_item text,
                   error_message text,
                   created_at integer not null,
                   started_at integer,
+                  walk_finished_at integer,
+                  ingest_finished_at integer,
+                  parse_finished_at integer,
                   updated_at integer not null,
                   finished_at integer
                 );
                 create index if not exists idx_library_tasks_status on library_tasks(status, priority desc, created_at asc);
                 create index if not exists idx_library_tasks_target on library_tasks(task_type, target_id, status);
+                create table if not exists library_scan_batch_items (
+                  task_id text not null,
+                  relative_path text not null,
+                  file_name text not null,
+                  folder_path text not null default '',
+                  format text not null default 'txt',
+                  file_size integer not null default 0,
+                  file_mtime integer not null default 0,
+                  first_observed_at integer not null default 0,
+                  last_checked_at integer not null default 0,
+                  batch_epoch integer not null default 0,
+                  mode text not null default 'incremental',
+                  state text not null default 'waiting_stable',
+                  book_id text,
+                  error_message text,
+                  updated_at integer not null,
+                  primary key (task_id, relative_path)
+                );
+                create index if not exists idx_library_scan_batch_state on library_scan_batch_items(state, task_id);
+                create index if not exists idx_library_scan_batch_path on library_scan_batch_items(relative_path, state);
+                create index if not exists idx_library_scan_batch_book on library_scan_batch_items(book_id, task_id);
                 create table if not exists library_scan_logs (
                   id integer primary key autoincrement,
                   task_id text,

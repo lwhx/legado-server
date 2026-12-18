@@ -173,7 +173,7 @@ fun Route.localLibraryRoutes(
                 call.respond(HttpStatusCode.NotFound, ApiError("not_found", "本地书籍不存在"))
                 return@delete
             }
-            service.store.clearReadingProgress(id)
+            service.clearBookReadingProgress(id)
             call.respond(LocalLibrarySimpleResponse(ok = true, message = "已清空阅读记录（保留书籍、收藏与原文件）"))
         }
 

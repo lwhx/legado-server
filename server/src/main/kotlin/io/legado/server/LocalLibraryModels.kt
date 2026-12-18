@@ -122,17 +122,25 @@ data class LocalLibraryTaskItem(
     val priority: Int = 50,
     /** 任务来源：auto | manual | reader */
     val triggerSource: String = "auto",
+    /** pending | running | waiting_stable | paused | completed | failed | canceled */
     val status: String = "pending",
+    /** 扫描批次阶段：scanning | walk_completed | waiting_stable | ingested | parse_completed */
+    val stage: String = "",
     val retryCount: Int = 0,
     val maxRetries: Int = 3,
     val totalItems: Int = 0,
     val processedItems: Int = 0,
     val succeededItems: Int = 0,
     val failedItems: Int = 0,
+    val waitingItems: Int = 0,
+    val duplicateItems: Int = 0,
     val currentItem: String? = null,
     val errorMessage: String? = null,
     val createdAt: Long = 0L,
     val startedAt: Long? = null,
+    val walkFinishedAt: Long? = null,
+    val ingestFinishedAt: Long? = null,
+    val parseFinishedAt: Long? = null,
     val updatedAt: Long = 0L,
     val finishedAt: Long? = null,
 )
@@ -140,11 +148,14 @@ data class LocalLibraryTaskItem(
 @Serializable
 data class LocalLibraryScanProgress(
     val state: String = "idle",
+    /** 细粒度阶段：idle | scanning | waiting_stable | ingested | parsing | parse_completed | paused | disk_low */
+    val stage: String = "idle",
     val activeTaskId: String? = null,
     val taskType: String? = null,
     val totalFiles: Int = 0,
     val processedFiles: Int = 0,
     val succeededFiles: Int = 0,
+    val duplicateFiles: Int = 0,
     val failedFiles: Int = 0,
     val pendingParseTasks: Int = 0,
     val runningParseTasks: Int = 0,

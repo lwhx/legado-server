@@ -14,6 +14,7 @@ class LocalLibraryStore(private val database: Database) {
 
     /** 供性能与取消回归测试观测 `isTaskCanceled` 的数据库访问次数。 */
     internal val isTaskCanceledQueryCount = java.util.concurrent.atomic.AtomicLong(0L)
+    internal val listChaptersCallCount = java.util.concurrent.atomic.AtomicLong(0L)
 
     @Volatile
     private var ftsAvailable: Boolean = false
@@ -773,10 +774,10 @@ class LocalLibraryStore(private val database: Database) {
                 st.executeUpdate()
             }
             val updateBookSql = if (resetManualEncoding) {
-                "update library_books set file_size = ?, file_mtime = ?, content_hash = ?, content_version = content_version + 1, " +
+                "update library_books set file_size = ?, file_mtime = ?, content_hash = ?, content_version = content_version + 1, toc_revision = '', " +
                     "encoding = '', manual_encoding = 0, chapter_count = 0, word_count = 0, parse_status = 'pending', parse_error = null, retry_count = 0, updated_at = ? where id = ?"
             } else {
-                "update library_books set file_size = ?, file_mtime = ?, content_hash = ?, content_version = content_version + 1, " +
+                "update library_books set file_size = ?, file_mtime = ?, content_hash = ?, content_version = content_version + 1, toc_revision = '', " +
                     "chapter_count = 0, word_count = 0, parse_status = 'pending', parse_error = null, retry_count = 0, updated_at = ? where id = ?"
             }
             db.prepareStatement(updateBookSql).use { st ->
@@ -1131,12 +1132,14 @@ class LocalLibraryStore(private val database: Database) {
                 }
             }
 
+            val computedTocRevision = computeTocRevisionFromParsed(nextContentVersion, indexResult.chapters)
+
             if (candidateFileUpdate != null) {
                 db.prepareStatement(
                     """
                     update library_books
                     set title = ?, author = ?, intro = ?, cover_key = ?, cover_content_type = ?,
-                        file_size = ?, file_mtime = ?, content_hash = ?, content_version = ?,
+                        file_size = ?, file_mtime = ?, content_hash = ?, content_version = ?, toc_revision = ?,
                         chapter_count = ?, word_count = ?, encoding = ?, manual_encoding = ?,
                         parse_status = 'parsed', parse_error = null, retry_count = 0, updated_at = ?
                     where id = ?
@@ -1151,12 +1154,13 @@ class LocalLibraryStore(private val database: Database) {
                     st.setLong(7, candidateFileUpdate.fileMtime)
                     st.setString(8, candidateFileUpdate.sha256)
                     st.setInt(9, nextContentVersion)
-                    st.setInt(10, indexResult.chapters.size)
-                    st.setLong(11, indexResult.totalWordCount)
-                    st.setString(12, indexResult.encoding)
-                    st.setInt(13, if (nextManualEncoding) 1 else 0)
-                    st.setLong(14, now)
-                    st.setString(15, bookId)
+                    st.setString(10, computedTocRevision)
+                    st.setInt(11, indexResult.chapters.size)
+                    st.setLong(12, indexResult.totalWordCount)
+                    st.setString(13, indexResult.encoding)
+                    st.setInt(14, if (nextManualEncoding) 1 else 0)
+                    st.setLong(15, now)
+                    st.setString(16, bookId)
                     st.executeUpdate()
                 }
             } else {
@@ -1164,7 +1168,7 @@ class LocalLibraryStore(private val database: Database) {
                     """
                     update library_books
                     set title = ?, author = ?, intro = ?, cover_key = ?, cover_content_type = ?,
-                        chapter_count = ?, word_count = ?, encoding = ?,
+                        toc_revision = ?, chapter_count = ?, word_count = ?, encoding = ?,
                         parse_status = 'parsed', parse_error = null, updated_at = ?
                     where id = ?
                     """.trimIndent()
@@ -1174,11 +1178,12 @@ class LocalLibraryStore(private val database: Database) {
                     st.setString(3, finalIntro)
                     st.setString(4, finalCoverKey)
                     st.setString(5, finalCoverType)
-                    st.setInt(6, indexResult.chapters.size)
-                    st.setLong(7, indexResult.totalWordCount)
-                    st.setString(8, indexResult.encoding)
-                    st.setLong(9, now)
-                    st.setString(10, bookId)
+                    st.setString(6, computedTocRevision)
+                    st.setInt(7, indexResult.chapters.size)
+                    st.setLong(8, indexResult.totalWordCount)
+                    st.setString(9, indexResult.encoding)
+                    st.setLong(10, now)
+                    st.setString(11, bookId)
                     st.executeUpdate()
                 }
             }
@@ -1238,6 +1243,54 @@ class LocalLibraryStore(private val database: Database) {
             }
         }
 
+    /** 仅记录候选新版本解析错误信息，不改写已提交的 parse_status（如 parsed）与章节数。 */
+    fun updateBookParseErrorOnly(bookId: String, error: String?) = database.withWrite { db ->
+        val now = System.currentTimeMillis()
+        db.prepareStatement("update library_books set parse_error = ?, updated_at = ? where id = ?").use { st ->
+            st.setString(1, error?.take(1000))
+            st.setLong(2, now)
+            st.setString(3, bookId)
+            st.executeUpdate()
+        }
+    }
+
+    /** 与 LocalLibraryService.computeTocRevision 完全一致的目录修订号摘要，供解析落盘同一事务持久化。 */
+    internal fun computeTocRevisionFromParsed(
+        contentVersion: Int,
+        chapters: List<LocalLibraryParser.IndexedChapter>,
+    ): String {
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        md.update("v$contentVersion:${chapters.size}:".toByteArray(java.nio.charset.StandardCharsets.UTF_8))
+        for (ch in chapters) {
+            val sig = "${ch.index}|${ch.title}|${ch.startOffset}|${ch.endOffset}|${ch.epubHref.orEmpty()}|$contentVersion\n"
+            md.update(sig.toByteArray(java.nio.charset.StandardCharsets.UTF_8))
+        }
+        val shortHash = md.digest().take(6).joinToString("") { "%02x".format(it) }
+        return "v$contentVersion:${chapters.size}:$shortHash"
+    }
+
+    /** 单行主键点查获取书籍当前 content_version 与已持久化的 toc_revision，避免翻章加载整本目录。 */
+    fun getBookVersionAndTocRevision(bookId: String): Pair<Int, String> = database.withRead { db ->
+        db.prepareStatement("select content_version, toc_revision from library_books where id = ?").use { st ->
+            st.setString(1, bookId)
+            st.executeQuery().use { rs ->
+                if (rs.next()) (rs.getInt(1) to (rs.getString(2) ?: "")) else (1 to "")
+            }
+        }
+    }
+
+    /** 老数据首次读取补算 toc_revision 后按版本条件写回，防止覆盖更新中的新版本。 */
+    fun updateBookTocRevision(bookId: String, expectedContentVersion: Int, tocRevision: String) = database.withWrite { db ->
+        db.prepareStatement(
+            "update library_books set toc_revision = ? where id = ? and content_version = ?"
+        ).use { st ->
+            st.setString(1, tocRevision)
+            st.setString(2, bookId)
+            st.setInt(3, expectedContentVersion)
+            st.executeUpdate()
+        }
+    }
+
     // ==================== 章节读取 ====================
 
     data class StoredChapter(
@@ -1252,20 +1305,23 @@ class LocalLibraryStore(private val database: Database) {
         val fileVersion: Int,
     )
 
-    fun listChapters(bookId: String): List<StoredChapter> = database.withRead { db ->
-        val list = mutableListOf<StoredChapter>()
-        db.prepareStatement(
-            "select book_id, chapter_index, title, start_offset, end_offset, word_count, epub_href, encoding, file_version " +
-                "from library_chapters where book_id = ? order by chapter_index asc"
-        ).use { st ->
-            st.setString(1, bookId)
-            st.executeQuery().use { rs ->
-                while (rs.next()) {
-                    list.add(readStoredChapter(rs))
+    fun listChapters(bookId: String): List<StoredChapter> {
+        listChaptersCallCount.incrementAndGet()
+        return database.withRead { db ->
+            val list = mutableListOf<StoredChapter>()
+            db.prepareStatement(
+                "select book_id, chapter_index, title, start_offset, end_offset, word_count, epub_href, encoding, file_version " +
+                    "from library_chapters where book_id = ? order by chapter_index asc"
+            ).use { st ->
+                st.setString(1, bookId)
+                st.executeQuery().use { rs ->
+                    while (rs.next()) {
+                        list.add(readStoredChapter(rs))
+                    }
                 }
             }
+            list
         }
-        list
     }
 
     fun getChapter(bookId: String, chapterIndex: Int): StoredChapter? = database.withRead { db ->
@@ -1847,25 +1903,42 @@ class LocalLibraryStore(private val database: Database) {
         }
     }
 
-    /** 显式清空单本本地书库书籍的阅读记录（仅由独立「清空阅读记录」操作触发，与移出书架解耦）。 */
-    fun clearReadingProgress(bookId: String) = database.withWrite { db ->
+    fun getProgressResetAt(bookId: String): Long = database.withRead { db ->
+        db.prepareStatement("select progress_reset_at from library_books where id = ?").use { st ->
+            st.setString(1, bookId)
+            st.executeQuery().use { rs -> if (rs.next()) rs.getLong(1) else 0L }
+        }
+    }
+
+    /** 显式清空单本本地书库书籍的阅读记录（按 bookId 持久化重置水位，阻止旧同步文件与离线旧进度回流，不按书名删除同步文件）。 */
+    fun clearReadingProgress(bookId: String, resetAtFloorMs: Long = 0L): Long = database.withWrite { db ->
         val now = System.currentTimeMillis()
+        val resetAt = maxOf(now, resetAtFloorMs)
         val prevAutoCommit = db.autoCommit
         db.autoCommit = false
         try {
             db.prepareStatement(
-                "update library_books set read_status = 'unread', last_read_at = 0, last_chapter_index = 0, last_chapter_name = '', updated_at = ? where id = ?"
+                "update library_books set read_status = 'unread', last_read_at = 0, last_chapter_index = 0, last_chapter_name = '', " +
+                    "progress_reset_at = max(progress_reset_at, ?), updated_at = ? where id = ?"
             ).use { st ->
-                st.setLong(1, now)
-                st.setString(2, bookId)
+                st.setLong(1, resetAt)
+                st.setLong(2, now)
+                st.setString(3, bookId)
                 st.executeUpdate()
             }
+            val bookUrl = "local://lib/$bookId"
             db.prepareStatement("delete from reading_progress where source_id = ? and book_url = ?").use { st ->
                 st.setString(1, LocalBookParser.LOC_BOOK_SOURCE_ID)
-                st.setString(2, "local://lib/$bookId")
+                st.setString(2, bookUrl)
+                st.executeUpdate()
+            }
+            db.prepareStatement("update book_shelf set last_read_at = 0 where source_id = ? and book_url = ?").use { st ->
+                st.setString(1, LocalBookParser.LOC_BOOK_SOURCE_ID)
+                st.setString(2, bookUrl)
                 st.executeUpdate()
             }
             db.commit()
+            resetAt
         } catch (t: Throwable) {
             runCatching { db.rollback() }
             throw t
@@ -1989,6 +2062,12 @@ class LocalLibraryStore(private val database: Database) {
         }
 
     /** 防止同一目标重复进入待执行队列（parse_book 与 reparse_book 按同一本书去重，并保留最高优先级与最强触发来源）。 */
+    private val taskSelectCols =
+        "id, task_type, target_id, target_name, priority, status, retry_count, max_retries, " +
+            "total_items, processed_items, succeeded_items, failed_items, current_item, error_message, " +
+            "created_at, started_at, updated_at, finished_at, trigger_source, " +
+            "stage, waiting_items, duplicate_items, walk_finished_at, ingest_finished_at, parse_finished_at"
+
     fun enqueueTask(
         taskType: String,
         targetId: String = "",
@@ -2000,14 +2079,10 @@ class LocalLibraryStore(private val database: Database) {
         val normSource = normalizeTriggerSource(triggerSource)
         val isParseType = taskType == "parse_book" || taskType == "reparse_book"
         val dedupSql = if (isParseType) {
-            "select id, task_type, target_id, target_name, priority, status, retry_count, max_retries, " +
-                "total_items, processed_items, succeeded_items, failed_items, current_item, error_message, " +
-                "created_at, started_at, updated_at, finished_at, trigger_source " +
+            "select $taskSelectCols " +
                 "from library_tasks where task_type in ('parse_book', 'reparse_book') and target_id = ? and status in ('pending', 'running', 'paused') limit 1"
         } else {
-            "select id, task_type, target_id, target_name, priority, status, retry_count, max_retries, " +
-                "total_items, processed_items, succeeded_items, failed_items, current_item, error_message, " +
-                "created_at, started_at, updated_at, finished_at, trigger_source " +
+            "select $taskSelectCols " +
                 "from library_tasks where task_type = ? and target_id = ? and status in ('pending', 'running', 'paused') limit 1"
         }
         db.prepareStatement(dedupSql).use { st ->
@@ -2056,9 +2131,9 @@ class LocalLibraryStore(private val database: Database) {
         db.prepareStatement(
             """
             insert into library_tasks(
-                id, task_type, target_id, target_name, priority, trigger_source, status, retry_count, max_retries,
-                total_items, processed_items, succeeded_items, failed_items, created_at, updated_at
-            ) values(?, ?, ?, ?, ?, ?, 'pending', 0, ?, 0, 0, 0, 0, ?, ?)
+                id, task_type, target_id, target_name, priority, trigger_source, status, stage, retry_count, max_retries,
+                total_items, processed_items, succeeded_items, failed_items, waiting_items, duplicate_items, created_at, updated_at
+            ) values(?, ?, ?, ?, ?, ?, 'pending', '', 0, ?, 0, 0, 0, 0, 0, 0, ?, ?)
             """.trimIndent()
         ).use { st ->
             st.setString(1, id)
@@ -2080,6 +2155,7 @@ class LocalLibraryStore(private val database: Database) {
             priority = priority,
             triggerSource = normSource,
             status = "pending",
+            stage = "",
             maxRetries = maxRetries,
             createdAt = now,
             updatedAt = now,
@@ -2103,9 +2179,7 @@ class LocalLibraryStore(private val database: Database) {
     /** 原子取出下一个待执行的扫描/重建任务并标记为 running（支持重启恢复与持久化队列）。 */
     fun claimNextScanTask(): LocalLibraryTaskItem? = database.withWrite { db ->
         val task = db.prepareStatement(
-            "select id, task_type, target_id, target_name, priority, status, retry_count, max_retries, " +
-                "total_items, processed_items, succeeded_items, failed_items, current_item, error_message, " +
-                "created_at, started_at, updated_at, finished_at, trigger_source " +
+            "select $taskSelectCols " +
                 "from library_tasks where task_type in ('scan_incremental', 'scan_full', 'scan_subdir', 'rebuild_index') and status = 'pending' " +
                 "order by priority desc, created_at asc limit 1"
         ).use { st ->
@@ -2113,68 +2187,71 @@ class LocalLibraryStore(private val database: Database) {
         } ?: return@withWrite null
 
         val now = System.currentTimeMillis()
-        db.prepareStatement("update library_tasks set status = 'running', started_at = coalesce(started_at, ?), updated_at = ? where id = ?").use { st ->
+        db.prepareStatement("update library_tasks set status = 'running', stage = 'scanning', started_at = coalesce(started_at, ?), updated_at = ? where id = ?").use { st ->
             st.setLong(1, now)
             st.setLong(2, now)
             st.setString(3, task.id)
             st.executeUpdate()
         }
-        task.copy(status = "running", startedAt = task.startedAt ?: now, updatedAt = now)
+        task.copy(status = "running", stage = "scanning", startedAt = task.startedAt ?: now, updatedAt = now)
     }
 
     /**
-     * 原子取出下一个最高优先级的解析任务并标记为 running：
-     * - 支持按 [allowedTriggerSources] 显式区分 `reader`（阅读打开）、`manual`（用户手动命令）与 `auto`（自动扫描）；
-     * - 兼容旧库未标 `trigger_source` 的高优先级任务（priority>=100 视同 reader，priority>=90 视同 manual）。
+     * 原子取出下一个最高优先级的解析任务并标记为 running（R5-P2-7）：
+     * - 在同一写事务内按允许的 `reader` -> `manual` -> `auto` 顺序分别取队首，命中组合索引
+     *   `idx_library_tasks_claim(status, trigger_source, priority desc, created_at asc)`，消除大量待解析任务下的临时排序；
+     * - 组内严格保持 `priority desc, created_at asc`；
+     * - 兼容旧库未标 `trigger_source` 的高优先级任务（`auto` 且 `priority >= 100` 视同 reader，`90..99` 视同 manual）。
      */
     fun claimNextParseTask(
         minPriority: Int = Int.MIN_VALUE,
         allowedTriggerSources: Set<String>? = null,
     ): LocalLibraryTaskItem? = database.withWrite { db ->
         if (allowedTriggerSources != null && allowedTriggerSources.isEmpty()) return@withWrite null
-        val params = mutableListOf<Any>(minPriority)
-        val sourceFilter = if (allowedTriggerSources != null) {
-            val parts = mutableListOf<String>()
-            val normalized = allowedTriggerSources.map { normalizeTriggerSource(it) }.distinct()
-            val placeholders = normalized.joinToString(", ") { "?" }
-            parts.add("trigger_source in ($placeholders)")
-            params.addAll(normalized)
-            if ("reader" in normalized) {
-                parts.add("(trigger_source = 'auto' and priority >= 100)")
+        val allowed = allowedTriggerSources?.map { normalizeTriggerSource(it) }?.toSet()
+
+        fun probeLane(source: String, minPrio: Int, maxPrioExclusive: Int? = null): LocalLibraryTaskItem? {
+            val upperClause = if (maxPrioExclusive != null) " and priority < ?" else ""
+            val sql = "select $taskSelectCols from library_tasks " +
+                "where status = 'pending' and trigger_source = ? and priority >= ?$upperClause " +
+                "and task_type in ('parse_book', 'reparse_book') " +
+                "order by priority desc, created_at asc limit 1"
+            return db.prepareStatement(sql).use { st ->
+                st.setString(1, source)
+                st.setInt(2, minPrio)
+                if (maxPrioExclusive != null) st.setInt(3, maxPrioExclusive)
+                st.executeQuery().use { rs -> if (rs.next()) mapTaskRow(rs) else null }
             }
-            if ("manual" in normalized) {
-                parts.add("(trigger_source = 'auto' and priority >= 90 and priority < 100)")
-            }
-            " and (${parts.joinToString(" or ")})"
-        } else {
-            ""
         }
-        val sql = "select id, task_type, target_id, target_name, priority, status, retry_count, max_retries, " +
-            "total_items, processed_items, succeeded_items, failed_items, current_item, error_message, " +
-            "created_at, started_at, updated_at, finished_at, trigger_source " +
-            "from library_tasks where task_type in ('parse_book', 'reparse_book') and status = 'pending' and priority >= ?$sourceFilter " +
-            "order by case trigger_source when 'reader' then 3 when 'manual' then 2 else 1 end desc, priority desc, created_at asc limit 1"
-        val task = db.prepareStatement(sql).use { st ->
-            bindParams(st, params, 1)
-            st.executeQuery().use { rs -> if (rs.next()) mapTaskRow(rs) else null }
-        } ?: return@withWrite null
+
+        var task: LocalLibraryTaskItem? = null
+        if (allowed == null || "reader" in allowed) {
+            task = probeLane("reader", minPriority)
+                ?: probeLane("auto", maxOf(minPriority, 100))
+        }
+        if (task == null && (allowed == null || "manual" in allowed)) {
+            task = probeLane("manual", minPriority)
+                ?: if (minPriority < 100) probeLane("auto", maxOf(minPriority, 90), maxPrioExclusive = 100) else null
+        }
+        if (task == null && (allowed == null || "auto" in allowed)) {
+            task = probeLane("auto", minPriority)
+        }
+        val claimed = task ?: return@withWrite null
 
         val now = System.currentTimeMillis()
         db.prepareStatement("update library_tasks set status = 'running', started_at = coalesce(started_at, ?), updated_at = ? where id = ?").use { st ->
             st.setLong(1, now)
             st.setLong(2, now)
-            st.setString(3, task.id)
+            st.setString(3, claimed.id)
             st.executeUpdate()
         }
-        task.copy(status = "running", startedAt = task.startedAt ?: now, updatedAt = now)
+        claimed.copy(status = "running", startedAt = claimed.startedAt ?: now, updatedAt = now)
     }
 
     /** 为用户主动阅读原子认领指定书籍的待解析任务，避免与后台 Worker 重复解析。 */
     fun claimSpecificParseTask(bookId: String): LocalLibraryTaskItem? = database.withWrite { db ->
         val task = db.prepareStatement(
-            "select id, task_type, target_id, target_name, priority, status, retry_count, max_retries, " +
-                "total_items, processed_items, succeeded_items, failed_items, current_item, error_message, " +
-                "created_at, started_at, updated_at, finished_at, trigger_source " +
+            "select $taskSelectCols " +
                 "from library_tasks where task_type in ('parse_book', 'reparse_book') and target_id = ? and status in ('pending', 'paused') " +
                 "order by priority desc, created_at asc limit 1"
         ).use { st ->
@@ -2196,10 +2273,7 @@ class LocalLibraryStore(private val database: Database) {
 
     fun getTask(taskId: String): LocalLibraryTaskItem? = database.withRead { db ->
         db.prepareStatement(
-            "select id, task_type, target_id, target_name, priority, status, retry_count, max_retries, " +
-                "total_items, processed_items, succeeded_items, failed_items, current_item, error_message, " +
-                "created_at, started_at, updated_at, finished_at, trigger_source " +
-                "from library_tasks where id = ?"
+            "select $taskSelectCols from library_tasks where id = ?"
         ).use { st ->
             st.setString(1, taskId)
             st.executeQuery().use { rs -> if (rs.next()) mapTaskRow(rs) else null }
@@ -2219,10 +2293,13 @@ class LocalLibraryStore(private val database: Database) {
     fun updateTaskProgress(
         taskId: String,
         status: String? = null,
+        stage: String? = null,
         totalItems: Int? = null,
         processedItems: Int? = null,
         succeededItems: Int? = null,
         failedItems: Int? = null,
+        waitingItems: Int? = null,
+        duplicateItems: Int? = null,
         currentItem: String? = null,
         errorMessage: String? = null,
         retryCount: Int? = null,
@@ -2233,10 +2310,13 @@ class LocalLibraryStore(private val database: Database) {
         val sets = mutableListOf("updated_at = ?")
         val params = mutableListOf<Any>(now)
         if (status != null) { sets.add("status = ?"); params.add(status) }
+        if (stage != null) { sets.add("stage = ?"); params.add(stage) }
         if (totalItems != null) { sets.add("total_items = ?"); params.add(totalItems) }
         if (processedItems != null) { sets.add("processed_items = ?"); params.add(processedItems) }
         if (succeededItems != null) { sets.add("succeeded_items = ?"); params.add(succeededItems) }
         if (failedItems != null) { sets.add("failed_items = ?"); params.add(failedItems) }
+        if (waitingItems != null) { sets.add("waiting_items = ?"); params.add(waitingItems) }
+        if (duplicateItems != null) { sets.add("duplicate_items = ?"); params.add(duplicateItems) }
         if (currentItem != null) { sets.add("current_item = ?"); params.add(currentItem) }
         if (errorMessage != null) { sets.add("error_message = ?"); params.add(errorMessage.take(1000)) }
         if (retryCount != null) { sets.add("retry_count = ?"); params.add(retryCount) }
@@ -2252,13 +2332,341 @@ class LocalLibraryStore(private val database: Database) {
         }
     }
 
+    // ==================== R5-P2-6：持久化扫描批次明细与四阶段聚合 ====================
+
+    data class PersistedScanBatchItem(
+        val taskId: String,
+        val relativePath: String,
+        val fileName: String,
+        val folderPath: String,
+        val format: String,
+        val fileSize: Long,
+        val fileMtime: Long,
+        val firstObservedAt: Long,
+        val lastCheckedAt: Long,
+        val batchEpoch: Long,
+        val mode: String,
+        val state: String,
+        val bookId: String?,
+        val errorMessage: String?,
+        val updatedAt: Long,
+    )
+
+    fun upsertScanBatchItem(
+        taskId: String,
+        relativePath: String,
+        fileName: String,
+        folderPath: String,
+        format: String,
+        fileSize: Long,
+        fileMtime: Long,
+        firstObservedAt: Long,
+        lastCheckedAt: Long,
+        batchEpoch: Long,
+        mode: String,
+        state: String,
+        bookId: String? = null,
+        errorMessage: String? = null,
+        now: Long = System.currentTimeMillis(),
+    ) = database.withWrite { db ->
+        db.prepareStatement(
+            """
+            insert into library_scan_batch_items(
+                task_id, relative_path, file_name, folder_path, format,
+                file_size, file_mtime, first_observed_at, last_checked_at, batch_epoch,
+                mode, state, book_id, error_message, updated_at
+            ) values(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            on conflict(task_id, relative_path) do update set
+                file_name = excluded.file_name,
+                folder_path = excluded.folder_path,
+                format = excluded.format,
+                file_size = excluded.file_size,
+                file_mtime = excluded.file_mtime,
+                first_observed_at = excluded.first_observed_at,
+                last_checked_at = excluded.last_checked_at,
+                batch_epoch = excluded.batch_epoch,
+                mode = excluded.mode,
+                state = excluded.state,
+                book_id = coalesce(excluded.book_id, library_scan_batch_items.book_id),
+                error_message = excluded.error_message,
+                updated_at = excluded.updated_at
+            """.trimIndent()
+        ).use { st ->
+            st.setString(1, taskId)
+            st.setString(2, relativePath)
+            st.setString(3, fileName)
+            st.setString(4, folderPath)
+            st.setString(5, format)
+            st.setLong(6, fileSize)
+            st.setLong(7, fileMtime)
+            st.setLong(8, firstObservedAt)
+            st.setLong(9, lastCheckedAt)
+            st.setLong(10, batchEpoch)
+            st.setString(11, mode)
+            st.setString(12, state)
+            if (bookId != null) st.setString(13, bookId) else st.setNull(13, java.sql.Types.VARCHAR)
+            if (errorMessage != null) st.setString(14, errorMessage.take(1000)) else st.setNull(14, java.sql.Types.VARCHAR)
+            st.setLong(15, now)
+            st.executeUpdate()
+        }
+    }
+
+    /** 文件在等待期内大小/mtime 变动时同步刷新持久化等待记录，保障重启后时间窗准确。 */
+    fun updateWaitingScanBatchObservation(
+        relativePath: String,
+        fileSize: Long,
+        fileMtime: Long,
+        firstObservedAt: Long,
+        lastCheckedAt: Long,
+    ) = database.withWrite { db ->
+        db.prepareStatement(
+            """
+            update library_scan_batch_items
+            set file_size = ?, file_mtime = ?, first_observed_at = ?, last_checked_at = ?, updated_at = ?
+            where relative_path = ? and state = 'waiting_stable'
+            """.trimIndent()
+        ).use { st ->
+            st.setLong(1, fileSize)
+            st.setLong(2, fileMtime)
+            st.setLong(3, firstObservedAt)
+            st.setLong(4, lastCheckedAt)
+            st.setLong(5, lastCheckedAt)
+            st.setString(6, relativePath)
+            st.executeUpdate()
+        }
+    }
+
+    /** 启动恢复：读取所有未取消且仍处于 waiting_stable 的扫描批次等待项（重启后无需重新扫描即可继续等待并入库）。 */
+    fun listWaitingScanBatchItems(): List<PersistedScanBatchItem> = database.withRead { db ->
+        val list = mutableListOf<PersistedScanBatchItem>()
+        db.prepareStatement(
+            """
+            select i.task_id, i.relative_path, i.file_name, i.folder_path, i.format,
+                   i.file_size, i.file_mtime, i.first_observed_at, i.last_checked_at, i.batch_epoch,
+                   i.mode, i.state, i.book_id, i.error_message, i.updated_at
+            from library_scan_batch_items i
+            join library_tasks t on t.id = i.task_id
+            where i.state = 'waiting_stable' and t.status in ('waiting_stable', 'running', 'paused')
+            order by i.first_observed_at asc, i.updated_at asc
+            """.trimIndent()
+        ).use { st ->
+            st.executeQuery().use { rs ->
+                while (rs.next()) {
+                    list.add(
+                        PersistedScanBatchItem(
+                            taskId = rs.getString(1),
+                            relativePath = rs.getString(2),
+                            fileName = rs.getString(3),
+                            folderPath = rs.getString(4) ?: "",
+                            format = rs.getString(5) ?: "txt",
+                            fileSize = rs.getLong(6),
+                            fileMtime = rs.getLong(7),
+                            firstObservedAt = rs.getLong(8),
+                            lastCheckedAt = rs.getLong(9),
+                            batchEpoch = rs.getLong(10),
+                            mode = rs.getString(11) ?: "incremental",
+                            state = rs.getString(12),
+                            bookId = rs.getString(13),
+                            errorMessage = rs.getString(14),
+                            updatedAt = rs.getLong(15),
+                        ),
+                    )
+                }
+            }
+        }
+        list
+    }
+
+    /** 将某相对路径下所有未取消批次的 waiting_stable 记录统一结算为最终结果，返回受影响的 taskId 列表。 */
+    fun settleScanBatchItemsByPath(
+        relativePath: String,
+        outcomeState: String,
+        bookId: String?,
+        errorMessage: String?,
+        now: Long,
+    ): List<String> = database.withWrite { db ->
+        val affectedTasks = mutableListOf<String>()
+        db.prepareStatement(
+            """
+            select i.task_id from library_scan_batch_items i
+            join library_tasks t on t.id = i.task_id
+            where i.relative_path = ? and i.state = 'waiting_stable' and t.status != 'canceled'
+            """.trimIndent()
+        ).use { st ->
+            st.setString(1, relativePath)
+            st.executeQuery().use { rs ->
+                while (rs.next()) affectedTasks.add(rs.getString(1))
+            }
+        }
+        if (affectedTasks.isEmpty()) return@withWrite emptyList()
+        db.prepareStatement(
+            """
+            update library_scan_batch_items
+            set state = ?, book_id = coalesce(?, book_id), error_message = ?, updated_at = ?
+            where relative_path = ? and state = 'waiting_stable'
+              and task_id in (select id from library_tasks where status != 'canceled')
+            """.trimIndent()
+        ).use { st ->
+            st.setString(1, outcomeState)
+            if (bookId != null) st.setString(2, bookId) else st.setNull(2, java.sql.Types.VARCHAR)
+            if (errorMessage != null) st.setString(3, errorMessage.take(1000)) else st.setNull(3, java.sql.Types.VARCHAR)
+            st.setLong(4, now)
+            st.setString(5, relativePath)
+            st.executeUpdate()
+        }
+        affectedTasks.distinct()
+    }
+
+    /**
+     * 按批次 + 相对路径去重汇总扫描任务四阶段状态与最终计数：
+     * - 仍有 waiting_stable 项：status='waiting_stable', stage='waiting_stable', finished_at=NULL；
+     * - 全部稳定项已结算：status='completed', ingest_finished_at=now；
+     *   若本批次入库书籍仍有活跃解析任务 -> stage='ingested'；否则 -> stage='parse_completed' + parse_finished_at=now。
+     */
+    fun recomputeScanTaskSummary(
+        taskId: String,
+        now: Long,
+        walkJustFinished: Boolean = false,
+        discoveredTotal: Int? = null,
+    ): LocalLibraryTaskItem? = database.withWrite { db ->
+        val task = db.prepareStatement("select $taskSelectCols from library_tasks where id = ?").use { st ->
+            st.setString(1, taskId)
+            st.executeQuery().use { rs -> if (rs.next()) mapTaskRow(rs) else null }
+        } ?: return@withWrite null
+        if (task.status == "canceled" || task.status == "failed") return@withWrite task
+
+        var succeeded = 0
+        var duplicates = 0
+        var failed = 0
+        var waiting = 0
+        db.prepareStatement("select state, count(*) from library_scan_batch_items where task_id = ? group by state").use { st ->
+            st.setString(1, taskId)
+            st.executeQuery().use { rs ->
+                while (rs.next()) {
+                    val cnt = rs.getInt(2)
+                    when (rs.getString(1)) {
+                        "ingested", "unchanged", "moved" -> succeeded += cnt
+                        "deduplicated" -> duplicates += cnt
+                        "waiting_stable" -> waiting += cnt
+                        "failed_empty", "failed_over_limit", "failed_error", "dropped" -> failed += cnt
+                    }
+                }
+            }
+        }
+        val processed = succeeded + duplicates + failed
+        val total = maxOf(discoveredTotal ?: task.totalItems, processed + waiting)
+        val walkFinishedAt = task.walkFinishedAt ?: if (walkJustFinished) now else null
+
+        val nextStatus: String
+        val nextStage: String
+        val ingestFinishedAt: Long?
+        val parseFinishedAt: Long?
+        val finishedAt: Long?
+
+        if (waiting > 0) {
+            nextStatus = "waiting_stable"
+            nextStage = "waiting_stable"
+            ingestFinishedAt = null
+            parseFinishedAt = null
+            finishedAt = null
+        } else {
+            nextStatus = "completed"
+            ingestFinishedAt = task.ingestFinishedAt ?: now
+            finishedAt = task.finishedAt ?: now
+            val hasPendingParses = db.prepareStatement(
+                """
+                select 1 from library_scan_batch_items i
+                join library_books b on b.id = i.book_id
+                where i.task_id = ?
+                  and i.state in ('ingested', 'unchanged', 'moved')
+                  and b.parse_status in ('pending', 'parsing')
+                limit 1
+                """.trimIndent()
+            ).use { st ->
+                st.setString(1, taskId)
+                st.executeQuery().use { it.next() }
+            }
+            if (hasPendingParses) {
+                nextStage = "ingested"
+                parseFinishedAt = null
+            } else {
+                nextStage = "parse_completed"
+                parseFinishedAt = task.parseFinishedAt ?: now
+            }
+        }
+
+        db.prepareStatement(
+            """
+            update library_tasks
+            set status = ?, stage = ?, total_items = ?, processed_items = ?,
+                succeeded_items = ?, failed_items = ?, waiting_items = ?, duplicate_items = ?,
+                current_item = ?, walk_finished_at = ?, ingest_finished_at = ?, parse_finished_at = ?,
+                finished_at = ?, updated_at = ?
+            where id = ? and status != 'canceled'
+            """.trimIndent()
+        ).use { st ->
+            st.setString(1, nextStatus)
+            st.setString(2, nextStage)
+            st.setInt(3, total)
+            st.setInt(4, processed)
+            st.setInt(5, succeeded)
+            st.setInt(6, failed)
+            st.setInt(7, waiting)
+            st.setInt(8, duplicates)
+            st.setString(9, if (waiting > 0) "等待文件稳定 ($waiting)" else "")
+            if (walkFinishedAt != null) st.setLong(10, walkFinishedAt) else st.setNull(10, java.sql.Types.INTEGER)
+            if (ingestFinishedAt != null) st.setLong(11, ingestFinishedAt) else st.setNull(11, java.sql.Types.INTEGER)
+            if (parseFinishedAt != null) st.setLong(12, parseFinishedAt) else st.setNull(12, java.sql.Types.INTEGER)
+            if (finishedAt != null) st.setLong(13, finishedAt) else st.setNull(13, java.sql.Types.INTEGER)
+            st.setLong(14, now)
+            st.setString(15, taskId)
+            st.executeUpdate()
+        }
+
+        task.copy(
+            status = nextStatus,
+            stage = nextStage,
+            totalItems = total,
+            processedItems = processed,
+            succeededItems = succeeded,
+            failedItems = failed,
+            waitingItems = waiting,
+            duplicateItems = duplicates,
+            walkFinishedAt = walkFinishedAt,
+            ingestFinishedAt = ingestFinishedAt,
+            parseFinishedAt = parseFinishedAt,
+            finishedAt = finishedAt,
+            updatedAt = now,
+        )
+    }
+
+    /** 某本书解析完成/失败后，检查包含该书且处于 stage='ingested' 的扫描批次是否已全部解析完成。 */
+    fun refreshScanBatchesParseStageForBook(bookId: String, now: Long) {
+        val candidateTaskIds = database.withRead { db ->
+            val ids = mutableListOf<String>()
+            db.prepareStatement(
+                """
+                select distinct t.id
+                from library_tasks t
+                join library_scan_batch_items i on i.task_id = t.id
+                where i.book_id = ? and t.status = 'completed' and t.stage = 'ingested'
+                """.trimIndent()
+            ).use { st ->
+                st.setString(1, bookId)
+                st.executeQuery().use { rs -> while (rs.next()) ids.add(rs.getString(1)) }
+            }
+            ids
+        }
+        for (tid in candidateTaskIds) {
+            recomputeScanTaskSummary(tid, now)
+        }
+    }
+
     fun listTasks(limit: Int = 50): List<LocalLibraryTaskItem> = database.withRead { db ->
         val list = mutableListOf<LocalLibraryTaskItem>()
         db.prepareStatement(
-            "select id, task_type, target_id, target_name, priority, status, retry_count, max_retries, " +
-                "total_items, processed_items, succeeded_items, failed_items, current_item, error_message, " +
-                "created_at, started_at, updated_at, finished_at, trigger_source " +
-                "from library_tasks order by case when status = 'running' then 0 when status = 'paused' then 1 when status = 'pending' then 2 else 3 end, updated_at desc limit ?"
+            "select $taskSelectCols " +
+                "from library_tasks order by case when status = 'running' then 0 when status = 'waiting_stable' then 1 when status = 'paused' then 2 when status = 'pending' then 3 else 4 end, updated_at desc limit ?"
         ).use { st ->
             st.setInt(1, limit.coerceIn(1, 200))
             st.executeQuery().use { rs ->
@@ -2325,9 +2733,18 @@ class LocalLibraryStore(private val database: Database) {
 
     fun cancelAllActiveTasks(): Int = database.withWrite { db ->
         val now = System.currentTimeMillis()
-        val canceled = db.prepareStatement("update library_tasks set status = 'canceled', finished_at = ?, updated_at = ? where status in ('pending', 'paused', 'running')").use { st ->
+        val canceled = db.prepareStatement(
+            "update library_tasks set status = 'canceled', waiting_items = 0, finished_at = ?, updated_at = ? " +
+                "where status in ('pending', 'paused', 'running', 'waiting_stable')"
+        ).use { st ->
             st.setLong(1, now)
             st.setLong(2, now)
+            st.executeUpdate()
+        }
+        db.prepareStatement(
+            "update library_scan_batch_items set state = 'canceled', updated_at = ? where state = 'waiting_stable'"
+        ).use { st ->
+            st.setLong(1, now)
             st.executeUpdate()
         }
         db.prepareStatement("update library_books set parse_status = 'pending', updated_at = ? where parse_status = 'parsing'").use { st ->
@@ -2464,16 +2881,22 @@ class LocalLibraryStore(private val database: Database) {
         priority = rs.getInt(5),
         triggerSource = rs.getString(19) ?: "auto",
         status = rs.getString(6),
+        stage = rs.getString(20) ?: "",
         retryCount = rs.getInt(7),
         maxRetries = rs.getInt(8),
         totalItems = rs.getInt(9),
         processedItems = rs.getInt(10),
         succeededItems = rs.getInt(11),
         failedItems = rs.getInt(12),
+        waitingItems = rs.getInt(21),
+        duplicateItems = rs.getInt(22),
         currentItem = rs.getString(13),
         errorMessage = rs.getString(14),
         createdAt = rs.getLong(15),
         startedAt = rs.getObject(16)?.let { (it as Number).toLong() },
+        walkFinishedAt = rs.getObject(23)?.let { (it as Number).toLong() },
+        ingestFinishedAt = rs.getObject(24)?.let { (it as Number).toLong() },
+        parseFinishedAt = rs.getObject(25)?.let { (it as Number).toLong() },
         updatedAt = rs.getLong(17),
         finishedAt = rs.getObject(18)?.let { (it as Number).toLong() },
     )
@@ -2520,6 +2943,9 @@ class LocalLibraryStore(private val database: Database) {
         }
         db.prepareStatement("delete from library_tasks where status in ('completed', 'canceled') and updated_at < ?").use {
             it.setLong(1, cutoff)
+            it.executeUpdate()
+        }
+        db.prepareStatement("delete from library_scan_batch_items where task_id not in (select id from library_tasks)").use {
             it.executeUpdate()
         }
     }

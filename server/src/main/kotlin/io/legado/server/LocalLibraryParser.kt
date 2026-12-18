@@ -325,8 +325,8 @@ object LocalLibraryParser {
         }
 
         // 逐行（或超长无换行块）扫描回调：lineStart 为首字节偏移，lineEnd 为末尾偏移
-        fun handleChunk(lineBytes: ByteArray, lineLen: Int, lineStart: Long, lineEnd: Long, isWholeLine: Boolean) {
-            val rawLine = String(lineBytes, 0, lineLen, detected.charset)
+        fun handleChunk(lineBytes: ByteArray, lineOffset: Int, lineLen: Int, lineStart: Long, lineEnd: Long, isWholeLine: Boolean) {
+            val rawLine = String(lineBytes, lineOffset, lineLen, detected.charset)
             val cleanedLine = rawLine.trimEnd('\r', '\n')
             val trimmed = cleanedLine.trim()
 
@@ -370,19 +370,32 @@ object LocalLibraryParser {
                 }
             }
 
-            val lineBuf = ByteArrayOutputStream(256)
+            var carryBuf = ByteArray(1024)
+            var carryLen = 0
             var offset: Long = detected.bomBytes.toLong()
             var lineStart: Long = offset
 
-            fun flushOversizedLineBuffer() {
-                val bytes = lineBuf.toByteArray()
-                val safeLen = safeBoundaryLength(bytes, bytes.size, detected.charset)
-                val chunkEnd = lineStart + safeLen
-                handleChunk(bytes, safeLen, lineStart, chunkEnd, isWholeLine = false)
-                lineBuf.reset()
-                if (safeLen < bytes.size) {
-                    lineBuf.write(bytes, safeLen, bytes.size - safeLen)
+            fun appendCarry(src: ByteArray, srcOff: Int, len: Int) {
+                if (len <= 0) return
+                val needed = carryLen + len
+                if (needed > carryBuf.size) {
+                    var nextCap = carryBuf.size
+                    while (nextCap < needed) nextCap = (nextCap * 2).coerceAtLeast(needed)
+                    carryBuf = carryBuf.copyOf(nextCap)
                 }
+                System.arraycopy(src, srcOff, carryBuf, carryLen, len)
+                carryLen = needed
+            }
+
+            fun flushOversizedCarryBuffer() {
+                val safeLen = safeBoundaryLength(carryBuf, carryLen, detected.charset)
+                val chunkEnd = lineStart + safeLen
+                handleChunk(carryBuf, 0, safeLen, lineStart, chunkEnd, isWholeLine = false)
+                val rem = carryLen - safeLen
+                if (rem > 0) {
+                    System.arraycopy(carryBuf, safeLen, carryBuf, 0, rem)
+                }
+                carryLen = rem
                 lineStart = chunkEnd
             }
 
@@ -395,27 +408,26 @@ object LocalLibraryParser {
                     if (b0 == -1) break
                     val b1 = input.read()
                     if (b1 == -1) {
-                        lineBuf.write(b0)
+                        pair[0] = b0.toByte()
+                        appendCarry(pair, 0, 1)
                         offset += 1
                         break
                     }
                     pair[0] = b0.toByte()
                     pair[1] = b1.toByte()
-                    lineBuf.write(pair, 0, 2)
+                    appendCarry(pair, 0, 2)
                     offset += 2
                     val isLf = if (isUtf16Le) (b0 == 0x0A && b1 == 0x00) else (b0 == 0x00 && b1 == 0x0A)
                     if (isLf) {
-                        val bytes = lineBuf.toByteArray()
-                        handleChunk(bytes, bytes.size, lineStart, offset, isWholeLine = true)
-                        lineBuf.reset()
+                        handleChunk(carryBuf, 0, carryLen, lineStart, offset, isWholeLine = true)
+                        carryLen = 0
                         lineStart = offset
-                    } else if (lineBuf.size() >= MAX_LINE_BUFFER_BYTES) {
-                        flushOversizedLineBuffer()
+                    } else if (carryLen >= MAX_LINE_BUFFER_BYTES) {
+                        flushOversizedCarryBuffer()
                     }
                 }
-                if (lineBuf.size() > 0) {
-                    val bytes = lineBuf.toByteArray()
-                    handleChunk(bytes, bytes.size, lineStart, offset, isWholeLine = true)
+                if (carryLen > 0) {
+                    handleChunk(carryBuf, 0, carryLen, lineStart, offset, isWholeLine = true)
                 }
             } else {
                 val chunk = ByteArray(65536)
@@ -423,25 +435,39 @@ object LocalLibraryParser {
                     cancelCheck()
                     val n = input.read(chunk)
                     if (n <= 0) break
+                    var segStart = 0
                     var i = 0
                     while (i < n) {
-                        val b = chunk[i]
-                        lineBuf.write(b.toInt())
-                        offset++
-                        if (b == 0x0A.toByte()) {
-                            val bytes = lineBuf.toByteArray()
-                            handleChunk(bytes, bytes.size, lineStart, offset, isWholeLine = true)
-                            lineBuf.reset()
-                            lineStart = offset
-                        } else if (lineBuf.size() >= MAX_LINE_BUFFER_BYTES) {
-                            flushOversizedLineBuffer()
+                        if (chunk[i] == 0x0A.toByte()) {
+                            val segLen = i - segStart + 1
+                            val lineEnd = offset + segLen
+                            if (carryLen == 0) {
+                                handleChunk(chunk, segStart, segLen, lineStart, lineEnd, isWholeLine = true)
+                            } else {
+                                appendCarry(chunk, segStart, segLen)
+                                handleChunk(carryBuf, 0, carryLen, lineStart, lineEnd, isWholeLine = true)
+                                carryLen = 0
+                            }
+                            offset = lineEnd
+                            lineStart = lineEnd
+                            segStart = i + 1
+                        } else if (carryLen + (i - segStart + 1) >= MAX_LINE_BUFFER_BYTES) {
+                            val segLen = i - segStart + 1
+                            appendCarry(chunk, segStart, segLen)
+                            offset += segLen
+                            flushOversizedCarryBuffer()
+                            segStart = i + 1
                         }
                         i++
                     }
+                    if (segStart < n) {
+                        val rem = n - segStart
+                        appendCarry(chunk, segStart, rem)
+                        offset += rem
+                    }
                 }
-                if (lineBuf.size() > 0) {
-                    val bytes = lineBuf.toByteArray()
-                    handleChunk(bytes, bytes.size, lineStart, offset, isWholeLine = true)
+                if (carryLen > 0) {
+                    handleChunk(carryBuf, 0, carryLen, lineStart, offset, isWholeLine = true)
                 }
             }
         }

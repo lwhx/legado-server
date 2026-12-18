@@ -1,4 +1,5 @@
 import { getCsrfToken } from './api'
+import { removeOfflineProgress } from './offlineStorage'
 
 export type LocalLibrarySettings = {
   enabled: boolean
@@ -107,27 +108,35 @@ export type LocalLibraryTaskItem = {
   priority: number
   triggerSource?: 'auto' | 'manual' | 'reader' | string
   status: string
+  stage?: string
   retryCount: number
   maxRetries: number
   totalItems: number
   processedItems: number
   succeededItems: number
   failedItems: number
+  waitingItems?: number
+  duplicateItems?: number
   currentItem?: string | null
   errorMessage?: string | null
   createdAt: number
   startedAt?: number | null
+  walkFinishedAt?: number | null
+  ingestFinishedAt?: number | null
+  parseFinishedAt?: number | null
   updatedAt: number
   finishedAt?: number | null
 }
 
 export type LocalLibraryScanProgress = {
   state: string
+  stage?: string
   activeTaskId?: string | null
   taskType?: string | null
   totalFiles: number
   processedFiles: number
   succeededFiles: number
+  duplicateFiles?: number
   failedFiles: number
   pendingParseTasks: number
   runningParseTasks: number
@@ -376,17 +385,25 @@ export const localLibraryApi = {
     })
   },
 
-  clearProgress(id: string): Promise<LocalLibrarySimpleResponse> {
-    return req<LocalLibrarySimpleResponse>(`/api/local-library/books/${encodeURIComponent(id)}/progress`, {
+  async clearProgress(id: string): Promise<LocalLibrarySimpleResponse> {
+    const res = await req<LocalLibrarySimpleResponse>(`/api/local-library/books/${encodeURIComponent(id)}/progress`, {
       method: 'DELETE',
     })
+    removeOfflineProgress('loc_book', `local://lib/${id}`)
+    return res
   },
 
-  batchAction(bookIds: string[], action: string, encoding?: string): Promise<{ affected: number; message: string }> {
-    return req<{ affected: number; message: string }>('/api/local-library/books/batch', {
+  async batchAction(bookIds: string[], action: string, encoding?: string): Promise<{ affected: number; message: string }> {
+    const res = await req<{ affected: number; message: string }>('/api/local-library/books/batch', {
       method: 'POST',
       body: JSON.stringify({ bookIds, action, encoding: encoding || undefined }),
     })
+    if (action === 'clear_progress') {
+      for (const id of bookIds) {
+        removeOfflineProgress('loc_book', `local://lib/${id}`)
+      }
+    }
+    return res
   },
 
   listCategories(): Promise<LocalLibraryCategoryNode[]> {

@@ -643,8 +643,8 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
         }
         return affectedTotal
     }
-    fun saveProgress(progress: ReadingProgress): ReadingProgress = write { db ->
-        val now = System.currentTimeMillis()
+    fun saveProgress(progress: ReadingProgress, minUpdatedAt: Long = 0L): ReadingProgress = write { db ->
+        val now = maxOf(System.currentTimeMillis(), minUpdatedAt)
         // `position_ms` 用 `coalesce(excluded, ...)` 而不是直接覆盖：
         // 小说/漫画的写入路径从不带这个字段（null），绝不能因为一次文本阅读把音频的毫秒进度抹掉。
         db.prepareStatement("""insert into reading_progress(source_id,book_url,chapter_url,chapter_index,scroll_position,position_ms,updated_at) values(?,?,?,?,?,?,?)
@@ -4810,6 +4810,12 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
         if (bookCols.isNotEmpty() && "manual_encoding" !in bookCols) {
             db.createStatement().use { it.executeUpdate("alter table library_books add column manual_encoding integer not null default 0") }
         }
+        if (bookCols.isNotEmpty() && "toc_revision" !in bookCols) {
+            db.createStatement().use { it.executeUpdate("alter table library_books add column toc_revision text not null default ''") }
+        }
+        if (bookCols.isNotEmpty() && "progress_reset_at" !in bookCols) {
+            db.createStatement().use { it.executeUpdate("alter table library_books add column progress_reset_at integer not null default 0") }
+        }
         val dupCols = db.createStatement().use { st ->
             st.executeQuery("pragma table_info(library_duplicates)").use { rs -> buildSet { while (rs.next()) add(rs.getString("name")) } }
         }
@@ -4819,8 +4825,31 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
         val taskCols = db.createStatement().use { st ->
             st.executeQuery("pragma table_info(library_tasks)").use { rs -> buildSet { while (rs.next()) add(rs.getString("name")) } }
         }
-        if (taskCols.isNotEmpty() && "trigger_source" !in taskCols) {
-            db.createStatement().use { it.executeUpdate("alter table library_tasks add column trigger_source text not null default 'auto'") }
+        if (taskCols.isNotEmpty()) {
+            if ("trigger_source" !in taskCols) {
+                db.createStatement().use { it.executeUpdate("alter table library_tasks add column trigger_source text not null default 'auto'") }
+            }
+            if ("stage" !in taskCols) {
+                db.createStatement().use { it.executeUpdate("alter table library_tasks add column stage text not null default ''") }
+            }
+            if ("waiting_items" !in taskCols) {
+                db.createStatement().use { it.executeUpdate("alter table library_tasks add column waiting_items integer not null default 0") }
+            }
+            if ("duplicate_items" !in taskCols) {
+                db.createStatement().use { it.executeUpdate("alter table library_tasks add column duplicate_items integer not null default 0") }
+            }
+            if ("walk_finished_at" !in taskCols) {
+                db.createStatement().use { it.executeUpdate("alter table library_tasks add column walk_finished_at integer") }
+            }
+            if ("ingest_finished_at" !in taskCols) {
+                db.createStatement().use { it.executeUpdate("alter table library_tasks add column ingest_finished_at integer") }
+            }
+            if ("parse_finished_at" !in taskCols) {
+                db.createStatement().use { it.executeUpdate("alter table library_tasks add column parse_finished_at integer") }
+            }
+            db.createStatement().use {
+                it.executeUpdate("create index if not exists idx_library_tasks_claim on library_tasks(status, trigger_source, priority desc, created_at asc)")
+            }
         }
     }
 

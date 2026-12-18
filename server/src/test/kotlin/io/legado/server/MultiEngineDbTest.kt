@@ -124,7 +124,7 @@ class MultiEngineDbTest {
         DatabaseSchema.statements(engine).filter { it.startsWith("create index", ignoreCase = true) }
 
     @Test
-    fun `DDL：31 张表都生成出来，且表名与 SQLite 一致`() {
+    fun `DDL：32 张表都生成出来，且表名与 SQLite 一致`() {
         val expected = listOf(
             "app_user", "session", "source", "reading_progress", "cover_cache", "app_setting", "book_group",
             "bookmark", "book_cover", "book_shelf", "book_content_cache", "book_cache_status",
@@ -132,14 +132,14 @@ class MultiEngineDbTest {
             "replace_rule", "http_tts", "manga_chapter_cache", "manga_image_cache", "audio_cache",
             "illustration_cache",
             "library_books", "library_files", "library_chapters", "library_categories",
-            "library_tasks", "library_scan_logs", "library_settings", "library_duplicates",
+            "library_tasks", "library_scan_batch_items", "library_scan_logs", "library_settings", "library_duplicates",
         )
-        assertEquals(31, expected.size)
+        assertEquals(32, expected.size)
         val engine = DatabaseEngine.POSTGRES
         val names = tables(engine).map { statement ->
             Regex("""(?is)^create\s+table\s+if\s+not\s+exists\s+([\w`"]+)""").find(statement)!!.groupValues[1].trim('`', '"')
         }
-        assertEquals("$engine 表数量", 31, names.size)
+        assertEquals("$engine 表数量", 32, names.size)
         assertEquals("$engine 表集合", expected.toSet(), names.toSet())
         assertTrue("$engine 索引数量异常：${indexes(engine).size}", indexes(engine).size >= 20)
     }

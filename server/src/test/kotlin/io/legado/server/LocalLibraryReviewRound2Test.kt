@@ -133,9 +133,11 @@ class LocalLibraryReviewRound2Test {
             Files.setLastModifiedTime(txtFile, FileTime.fromMillis(System.currentTimeMillis() + 5000L))
             service.runScanNow("incremental", checkStability = false)
 
-            // 验证旧章节已被清除且 version 已递增
-            assertEquals(2, service.store.getBookContentVersion(txtId))
+            // R5-P1-3：候选版本校验提交前保留 V1 索引与版本号，验证通过后原子切换至 version=2 与 V2 章节
+            assertEquals(1, service.store.getBookContentVersion(txtId))
+            assertEquals(2, service.store.listChapters(txtId).size)
             val newTxtChapters = service.getBookChaptersForReader(txtId)
+            assertEquals(2, service.store.getBookContentVersion(txtId))
             assertEquals(3, newTxtChapters.size)
             assertEquals("第一章 新开篇", newTxtChapters[0].title)
             val newTxtCh = service.readChapterContentForReader(txtId, "local://lib/$txtId/chapter/0", runner)

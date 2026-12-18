@@ -11,7 +11,29 @@ jacoco {
 
 test {
     exclude '**/LocalLibraryStressBenchmarkTest*'
+    exclude '**/LocalLibraryRound5ScaleBenchmarkTest*'
     finalizedBy jacocoTestReport
+}
+
+tasks.register('localLibraryRound5ScaleBenchmark', Test) {
+    description = 'Runs Round 5 realistic-entry 150-book pilot and ~12GB concurrency 2 vs 3 benchmarks (manual trigger).'
+    group = 'verification'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    include '**/LocalLibraryRound5ScaleBenchmarkTest*'
+    maxHeapSize = '4g'
+    outputs.upToDateWhen { false }
+    systemProperty 'legado.r5bench.enabled', 'true'
+    ['r5BenchMode', 'r5TargetGb', 'r5BookCount', 'r5CorpusDir', 'r5Concurrency', 'r5KeepCorpus'].each { prop ->
+        if (project.hasProperty(prop)) {
+            systemProperty "legado.$prop", project.property(prop).toString()
+        }
+    }
+    testLogging {
+        showStandardStreams = true
+        events 'passed', 'skipped', 'failed'
+        exceptionFormat = 'full'
+    }
 }
 
 tasks.register('localLibraryStressTest', Test) {

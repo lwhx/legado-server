@@ -36,9 +36,11 @@ import { ButtonSpinner } from './ButtonSpinner'
 import { READER_STORAGE_KEY } from './readerSnapshot'
 import {
   downloadChaptersToOffline,
+  getActiveBookVersion,
   getOfflineChaptersSet,
   invalidateOfflineBookIfVersionChanged,
   putOfflineChapter,
+  setActiveBookVersion,
   type ChapterVersionMeta,
 } from './offlineStorage'
 import { splitIllustrationSegments, stripIllustrations } from './inlineIllustrations'
@@ -573,18 +575,82 @@ export function ReaderScreen({ openBook, startIndex, settings, onSettingsChange,
     [currentBook.chapters],
   )
   const activeBookVersionKey = `${currentBook.details.sourceId}::${currentBook.bookUrl}::v${activeBookVersion?.contentVersion ?? ''}::${activeBookVersion?.tocRevision ?? ''}`
+  const activeVersionSeqRef = useRef<number>(
+    getActiveBookVersion(currentBook.details.sourceId, currentBook.bookUrl)?.seq ?? 0,
+  )
+  const tocRefreshingRef = useRef<Promise<void> | null>(null)
+
+  const refreshBookTocAndRelocate = useCallback(
+    (anchorTitle?: string, anchorIndex?: number) => {
+      if (tocRefreshingRef.current) return tocRefreshingRef.current
+      const tocTarget = currentBook.details.tocUrl || currentBook.bookUrl
+      const run = api.chapters(currentBook.details.sourceId, tocTarget)
+        .then(latestChapters => {
+          if (!latestChapters.length) return
+          const nextVer = chapterVersionMeta(latestChapters[0])
+          if (nextVer) {
+            const reg = setActiveBookVersion(currentBook.details.sourceId, currentBook.bookUrl, nextVer, {
+              allowSameContentRevisionSwitch: true,
+            })
+            if (reg.state) {
+              activeVersionSeqRef.current = reg.state.seq
+            }
+          }
+          preloadedContentRef.current.clear()
+          contentLoadsRef.current.clear()
+          const matched = matchBestChapter(latestChapters, anchorTitle, anchorIndex ?? chapterIndex)
+          const clampedIdx = Math.max(0, Math.min(latestChapters.length - 1, matched.index))
+          setCurrentBook(prev => ({ ...prev, chapters: latestChapters }))
+          setChapterIndex(clampedIdx)
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          tocRefreshingRef.current = null
+        })
+      tocRefreshingRef.current = run
+      return run
+    },
+    [chapterIndex, currentBook.bookUrl, currentBook.details.sourceId, currentBook.details.tocUrl],
+  )
 
   useEffect(() => {
     preloadedContentRef.current.clear()
     contentLoadsRef.current.clear()
     if (activeBookVersion) {
-      void invalidateOfflineBookIfVersionChanged(
-        currentBook.details.sourceId,
-        currentBook.bookUrl,
-        activeBookVersion,
-      ).catch(() => 0)
+      const reg = setActiveBookVersion(currentBook.details.sourceId, currentBook.bookUrl, activeBookVersion, {
+        allowSameContentRevisionSwitch: true,
+      })
+      if (reg.state) {
+        activeVersionSeqRef.current = reg.state.seq
+        if (!reg.rejectedRegression && reg.switched) {
+          void invalidateOfflineBookIfVersionChanged(
+            currentBook.details.sourceId,
+            currentBook.bookUrl,
+            activeBookVersion,
+            reg.state.seq,
+          ).catch(() => 0)
+        }
+      }
+    } else {
+      activeVersionSeqRef.current = getActiveBookVersion(currentBook.details.sourceId, currentBook.bookUrl)?.seq ?? 0
     }
   }, [activeBookVersionKey, activeBookVersion, currentBook.bookUrl, currentBook.details.sourceId])
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== 'legado_book_version_registry') return
+      const latest = getActiveBookVersion(currentBook.details.sourceId, currentBook.bookUrl)
+      if (latest && latest.seq > activeVersionSeqRef.current) {
+        activeVersionSeqRef.current = latest.seq
+        preloadedContentRef.current.clear()
+        contentLoadsRef.current.clear()
+        void refreshBookTocAndRelocate(chapter?.title, chapter?.index)
+      }
+    }
+    window.addEventListener('storage', onStorage)
+    return () => window.removeEventListener('storage', onStorage)
+  }, [chapter?.index, chapter?.title, currentBook.bookUrl, currentBook.details.sourceId, refreshBookTocAndRelocate])
 
   // Sync cache status with bookshelf and local IndexedDB
   const syncCacheStatus = useCallback(async () => {
@@ -844,8 +910,22 @@ export function ReaderScreen({ openBook, startIndex, settings, onSettingsChange,
     if (cached !== undefined) return Promise.resolve(cached)
     const inflight = contentLoadsRef.current.get(cacheKey)
     if (inflight) return inflight
-    const task = api.content(currentBook.details.sourceId, target.url, currentBook.bookUrl, undefined, chapterVersionMeta(target))
+    const reqSeq = activeVersionSeqRef.current
+    const task = api.content(
+      currentBook.details.sourceId,
+      target.url,
+      currentBook.bookUrl,
+      undefined,
+      chapterVersionMeta(target),
+      reqSeq > 0 ? reqSeq : undefined,
+    )
       .then(result => {
+        if (result.versionMismatch || (reqSeq > 0 && activeVersionSeqRef.current !== reqSeq)) {
+          if (result.versionMismatch && !result.staleVersion) {
+            void refreshBookTocAndRelocate(chapter?.title, chapter?.index)
+          }
+          return null
+        }
         preloadedContentRef.current.set(cacheKey, result.content)
         return result.content
       })
@@ -853,7 +933,7 @@ export function ReaderScreen({ openBook, startIndex, settings, onSettingsChange,
       .finally(() => { contentLoadsRef.current.delete(cacheKey) })
     contentLoadsRef.current.set(cacheKey, task)
     return task
-  }, [currentBook.bookUrl, currentBook.chapters, currentBook.details.sourceId])
+  }, [chapter?.index, chapter?.title, currentBook.bookUrl, currentBook.chapters, currentBook.details.sourceId, refreshBookTocAndRelocate])
 
   const preloadNextChapter = useCallback((index: number) => {
     if (!currentBook.chapters[index + 1]) return
@@ -1889,9 +1969,21 @@ export function ReaderScreen({ openBook, startIndex, settings, onSettingsChange,
     if (preloaded) {
       applyContent(preloaded)
     } else {
-      void api.content(currentBook.details.sourceId, chapter.url, currentBook.bookUrl, controller.signal, chapterVersionMeta(chapter))
+      const reqSeq = activeVersionSeqRef.current
+      void api.content(
+        currentBook.details.sourceId,
+        chapter.url,
+        currentBook.bookUrl,
+        controller.signal,
+        chapterVersionMeta(chapter),
+        reqSeq > 0 ? reqSeq : undefined,
+      )
         .then(result => {
           if (cancelled) return
+          if (result.versionMismatch || (reqSeq > 0 && activeVersionSeqRef.current !== reqSeq)) {
+            void refreshBookTocAndRelocate(chapter.title, chapter.index)
+            return
+          }
           if (result.fromOfflineCache) {
             if (!offlineCacheNotifiedRef.current) {
               offlineCacheNotifiedRef.current = true
@@ -1916,7 +2008,7 @@ export function ReaderScreen({ openBook, startIndex, settings, onSettingsChange,
       cancelled = true
       controller.abort()
     }
-  }, [chapter, currentBook.bookUrl, currentBook.details.sourceId, currentBook.progress?.scrollPosition, startIndex])
+  }, [chapter, currentBook.bookUrl, currentBook.details.sourceId, currentBook.progress?.scrollPosition, refreshBookTocAndRelocate, startIndex])
 
   // Scroll mode layout effect to restore position or jump to start/end
   useLayoutEffect(() => {
@@ -3218,11 +3310,23 @@ export function ReaderScreen({ openBook, startIndex, settings, onSettingsChange,
         currentSourceUrl={currentBook.details.sourceId}
         onRulesChanged={() => {
           if (chapter) {
+            const reqSeq = activeVersionSeqRef.current
             setLoadedChapterUrl('')
             setContent('')
             setLoading(true)
-            api.content(currentBook.details.sourceId, chapter.url, currentBook.bookUrl, undefined, chapterVersionMeta(chapter))
+            api.content(
+              currentBook.details.sourceId,
+              chapter.url,
+              currentBook.bookUrl,
+              undefined,
+              chapterVersionMeta(chapter),
+              reqSeq > 0 ? reqSeq : undefined,
+            )
               .then(res => {
+                if (res.versionMismatch || (reqSeq > 0 && activeVersionSeqRef.current !== reqSeq)) {
+                  void refreshBookTocAndRelocate(chapter.title, chapter.index)
+                  return
+                }
                 preloadedContentRef.current.set(chapterCacheKey(chapter), res.content)
                 setContent(res.content)
                 setLoadedChapterUrl(chapter.url)
