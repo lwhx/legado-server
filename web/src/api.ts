@@ -43,7 +43,7 @@ export type LocalSearchResponse = { items: LocalSearchHit[]; total: number; trun
 export type ExploreSourceItem = { id: string; name: string; group?: string | null; enabled: boolean }
 export type ExploreCategory = { title: string; url?: string | null; subCategories: ExploreCategory[] }
 export type BookDetails = { sourceId: string; name: string; author?: string; intro?: string; coverUrl?: string; tocUrl: string; bookKind?: string; alternateSources?: SearchResult[]; variables?: Record<string, string> }
-export type Chapter = { index: number; title: string; url: string; contentVersion?: number; tocRevision?: string }
+export type Chapter = { index: number; title: string; url: string; contentVersion?: number; tocRevision?: string; isVolume?: boolean }
 export type ChapterContentResponse = {
   title?: string
   content: string
@@ -54,7 +54,11 @@ export type ChapterContentResponse = {
   staleVersion?: boolean
   versionSeq?: number
 }
-export type ReadingProgress = { sourceId: string; bookUrl: string; chapterUrl: string; chapterIndex: number; scrollPosition: number; updatedAt: number; positionMs?: number | null; bookKind?: string }
+export type ReadingProgress = { sourceId: string; bookUrl: string; chapterUrl: string; chapterIndex: number; scrollPosition: number; updatedAt: number; chapterTitle?: string; positionMs?: number | null; bookKind?: string; episodeId?: string | null; completed?: boolean | null }
+export type VideoResolveRequest = { sourceId: string; bookUrl: string; chapterUrl: string; chapterIndex: number; forceRefresh?: boolean }
+export type VideoMediaResponse = { kind: 'media'; episodeId: string; chapterIndex: number; title: string; format: 'mp4' | 'hls'; transport: 'direct'; playUrl: string; expiresAt?: number | null; requestId: string }
+export type VideoWebpageResponse = { kind: 'webpage'; scope: 'episode' | 'series'; title: string; pageUrl: string; requestId: string }
+export type VideoResolveResponse = VideoMediaResponse | VideoWebpageResponse
 /**
  * 一条书签（与备份包 `bookmark.json` 同构）。
  *
@@ -211,7 +215,7 @@ export type AutoCacheRunResult = {
 }
 export type ProgressMergeResponse = { source: 'file' | 'database'; progress?: ReadingProgress; fileFound: boolean; alignedIndex?: number }
 export type BookshelfItem = { sourceId: string; bookUrl: string; name: string; author?: string; tocUrl: string; coverKey?: string; coverUrl?: string; chapterIndex?: number; scrollPosition?: number; lastReadAt: number; cachedChapters: number; totalChapters: number; cacheState: 'idle' | 'caching' | 'ready' | 'failed'; cacheError?: string; completed: boolean; alternateSources?: SearchResult[]; groupName?: string; bookKind?: string; variable?: string }
-export type BookshelfWrite = { sourceId: string; bookUrl: string; name: string; author?: string; tocUrl: string; coverUrl?: string; alternateSources?: SearchResult[]; groupName?: string }
+export type BookshelfWrite = { sourceId: string; bookUrl: string; name: string; author?: string; tocUrl: string; coverUrl?: string; alternateSources?: SearchResult[]; groupName?: string; bookKind?: string }
 
 /** 漫画清单项（P1）：**只有服务端 key**，上游地址留在服务端（防前端绕过缓存直连）。 */
 export type MangaImageStatus = 'pending' | 'ready' | 'failed'
@@ -608,11 +612,15 @@ export const getCsrfToken = (): string | null => csrfToken
 export class ApiHttpError extends Error {
   status: number
   code?: string
-  constructor(message: string, status: number, code?: string) {
+  retryable?: boolean
+  requestId?: string
+  constructor(message: string, status: number, code?: string, retryable?: boolean, requestId?: string) {
     super(message)
     this.name = 'ApiHttpError'
     this.status = status
     this.code = code
+    this.retryable = retryable
+    this.requestId = requestId
   }
 }
 
@@ -634,8 +642,8 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   headers.set('Accept-Language', getCurrentLocale())
   const response = await fetch(path, { ...init, headers, credentials: 'same-origin' })
   if (!response.ok) {
-    const body = await response.json().catch(() => ({ message: response.statusText })) as { code?: string; message?: string }
-    throw new ApiHttpError(body.message ?? i18n.t('toast.requestFailed', '请求失败'), response.status, body.code)
+    const body = await response.json().catch(() => ({ message: response.statusText })) as { code?: string; message?: string; retryable?: boolean; requestId?: string }
+    throw new ApiHttpError(body.message ?? i18n.t('toast.requestFailed', '请求失败'), response.status, body.code, body.retryable, body.requestId)
   }
   return response.status === 204 ? undefined as T : response.json() as Promise<T>
 }
@@ -701,7 +709,7 @@ export type HttpTts = {
 }
 
 export const api = {
-  session: () => request<{ authenticated: boolean; csrfToken?: string }>('/api/auth/session'),
+  session: () => request<{ authenticated: boolean; csrfToken?: string; videoEnabled?: boolean }>('/api/auth/session'),
   login: (password: string) => request<{ csrfToken: string }>('/api/auth/login', { method: 'POST', body: JSON.stringify({ password }) }),
   logout: () => request<void>('/api/auth/logout', { method: 'POST' }),
   sources: (query = '') => request<SourceSummary[]>(`/api/sources?q=${encodeURIComponent(query)}`),
@@ -792,10 +800,18 @@ export const api = {
   ) =>
     request<LocalSearchResponse>('/api/search/local', { method: 'POST', body: JSON.stringify(payload), signal }),
   details: (sourceId: string, bookUrl: string, signal?: AbortSignal) => request<BookDetails>('/api/books/details', { method: 'POST', body: JSON.stringify({ sourceId, bookUrl }), signal }),
-  chapters: async (sourceId: string, bookUrl: string, signal?: AbortSignal): Promise<Chapter[]> => {
+  chapters: async (
+    sourceId: string,
+    bookUrl: string,
+    signal?: AbortSignal,
+    options?: { forceRefresh?: boolean },
+  ): Promise<Chapter[]> => {
+    const body = options?.forceRefresh
+      ? { sourceId, bookUrl, forceRefresh: true }
+      : { sourceId, bookUrl }
     const chapters = await request<Chapter[]>('/api/books/chapters', {
       method: 'POST',
-      body: JSON.stringify({ sourceId, bookUrl }),
+      body: JSON.stringify(body),
       signal,
     })
     if (signal?.aborted) {
@@ -1060,17 +1076,82 @@ export const api = {
       throw err
     }
   },
+  resolveVideo: (payload: VideoResolveRequest, signal?: AbortSignal) =>
+    request<VideoResolveResponse>('/api/books/video', { method: 'POST', body: JSON.stringify(payload), signal }),
+  deleteProgress: (sourceId: string, bookUrl: string) =>
+    request<void>(`/api/reading-progress?sourceId=${encodeURIComponent(sourceId)}&bookUrl=${encodeURIComponent(bookUrl)}`, { method: 'DELETE' }),
+  saveVideoProgress: async (
+    payload: {
+      sourceId: string
+      bookUrl: string
+      chapterUrl: string
+      chapterIndex: number
+      scrollPosition: number
+      positionMs: number
+      chapterTitle?: string
+      bookKind?: string
+      episodeId?: string
+      completed?: boolean
+      updatedAt: number
+    },
+    options?: { keepalive?: boolean },
+  ) => {
+    const offlineItem = {
+      sourceId: payload.sourceId,
+      bookUrl: payload.bookUrl,
+      chapterUrl: payload.chapterUrl,
+      chapterIndex: payload.chapterIndex,
+      scrollPosition: payload.scrollPosition,
+      positionMs: payload.positionMs,
+      chapterTitle: payload.chapterTitle,
+      bookKind: payload.bookKind ?? 'video',
+      episodeId: payload.episodeId,
+      completed: payload.completed,
+      updatedAt: payload.updatedAt,
+    }
+    enqueueOfflineProgress(offlineItem)
+    const res = await request<ReadingProgress>('/api/reading-progress', {
+      method: 'PUT',
+      body: JSON.stringify(offlineItem),
+      keepalive: Boolean(options?.keepalive),
+    })
+    removeOfflineProgress(payload.sourceId, payload.bookUrl)
+    return res
+  },
   progress: (sourceId: string, bookUrl: string, signal?: AbortSignal) => request<ReadingProgress | undefined>(`/api/reading-progress?sourceId=${encodeURIComponent(sourceId)}&bookUrl=${encodeURIComponent(bookUrl)}`, { signal }),
-  saveProgress: async (sourceId: string, bookUrl: string, chapterUrl: string, chapterIndex: number, scrollPosition: number, chapterTitle?: string, positionMs?: number, bookKind?: string) => {
-    const progressItem = { sourceId, bookUrl, chapterUrl, chapterIndex, scrollPosition, positionMs, bookKind, updatedAt: Date.now() }
+  saveProgress: async (
+    sourceId: string,
+    bookUrl: string,
+    chapterUrl: string,
+    chapterIndex: number,
+    scrollPosition: number,
+    chapterTitle?: string,
+    positionMs?: number,
+    bookKind?: string,
+    episodeId?: string | null,
+    completed?: boolean | null,
+  ) => {
+    const progressItem = {
+      sourceId,
+      bookUrl,
+      chapterUrl,
+      chapterIndex,
+      scrollPosition,
+      chapterTitle,
+      positionMs,
+      bookKind,
+      episodeId,
+      completed,
+      updatedAt: Date.now(),
+    }
     const queueKey = `${sourceId}\u0000${bookUrl}`
     const previous = progressSaveQueues.get(queueKey) ?? Promise.resolve()
     const operation = previous.catch(() => undefined).then(async () => {
       enqueueOfflineProgress(progressItem)
       try {
         // chapterTitle 一并提交，服务端写 bookProgress 进度文件时直接用，免去回查目录缓存；
-        // positionMs 只在有声书里带（服务端 `position_ms`，与手机端 durChapterPos 同语义）；
-        // bookKind 用于区分小说/听书/漫画进度文件，避免同名书籍互相覆盖；
+        // positionMs 只在有声书/视频里带（服务端 `position_ms`）；
+        // bookKind 用于区分小说/听书/漫画/视频，避免同名作品互相覆盖；
         // updatedAt 一并提交，服务端可据此拦截清空阅读记录前的离线旧进度补传
         const res = await request<ReadingProgress>('/api/reading-progress', {
           method: 'PUT',
@@ -1084,6 +1165,8 @@ export const api = {
             chapterTitle,
             positionMs,
             bookKind,
+            episodeId,
+            completed,
           }),
         })
         removeOfflineProgress(sourceId, bookUrl)
@@ -1092,7 +1175,19 @@ export const api = {
         })
         return res
       } catch {
-        return { sourceId, bookUrl, chapterUrl, chapterIndex, scrollPosition, positionMs, bookKind, updatedAt: progressItem.updatedAt }
+        return {
+          sourceId,
+          bookUrl,
+          chapterUrl,
+          chapterIndex,
+          scrollPosition,
+          chapterTitle,
+          positionMs,
+          bookKind,
+          episodeId,
+          completed,
+          updatedAt: progressItem.updatedAt,
+        }
       }
     })
     const marker = operation.then(() => undefined, () => undefined)

@@ -1,0 +1,487 @@
+import type Artplayer from 'artplayer'
+import type Hls from 'hls.js'
+
+export type VideoFormat = 'mp4' | 'hls'
+export type VideoPlaybackStrategy = 'native-mp4' | 'hls-js' | 'native-hls' | 'unsupported'
+export type VideoMediaErrorKind = 'offline' | 'network' | 'decode' | 'unsupported' | 'aborted'
+
+export interface VideoMediaErrorInfo {
+  kind: VideoMediaErrorKind
+  retryable: boolean
+  detail?: string
+}
+
+export const STOP_OTHER_MEDIA_EVENT = 'legado:stop-other-media'
+
+/**
+ * 纯策略选择器（与浏览器 DOM 解耦，便于单测验证）：
+ * - MP4 走浏览器原生 `<video>`；
+ * - HLS 优先由 `hls.js`（MSE）接管，保证无 `.m3u8` 后缀的地址也能按服务端 `format: "hls"` 稳定播放；
+ * - 在不支持 MSE 但原生支持 HLS 的浏览器（如 iOS Safari）回退到原生 HLS；
+ * - 两者均不支持时返回 `unsupported`，由上层给出明确错误与替代入口。
+ */
+export function selectPlaybackStrategy(
+  format: VideoFormat,
+  capabilities: { canNativeHls: boolean; hlsJsSupported: boolean },
+): VideoPlaybackStrategy {
+  if (format === 'mp4') return 'native-mp4'
+  if (capabilities.hlsJsSupported) return 'hls-js'
+  if (capabilities.canNativeHls) return 'native-hls'
+  return 'unsupported'
+}
+
+export function isAutoplayBlockedError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const name = (err as { name?: string }).name
+  const msg = String((err as { message?: string }).message ?? '')
+  return name === 'NotAllowedError' || /not allowed|user gesture|autoplay/i.test(msg)
+}
+
+export function isPlayAbortedError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const name = (err as { name?: string }).name
+  const msg = String((err as { message?: string }).message ?? '')
+  return name === 'AbortError' || /interrupted by a call to pause|interrupted by a new load/i.test(msg)
+}
+
+/**
+ * 将浏览器 `<video>` / HLS.js 播放失败归类为准确原因，绝不一律甩锅 CORS 或 403。
+ */
+export function classifyVideoMediaError(
+  mediaErrorCode?: number | null,
+  hlsErrorType?: string | null,
+  offline = false,
+): VideoMediaErrorInfo {
+  if (offline) {
+    return { kind: 'offline', retryable: true, detail: 'offline' }
+  }
+  if (hlsErrorType === 'networkError') {
+    return { kind: 'network', retryable: true, detail: hlsErrorType }
+  }
+  if (hlsErrorType === 'mediaError') {
+    return { kind: 'decode', retryable: true, detail: hlsErrorType }
+  }
+  switch (mediaErrorCode) {
+    case 1:
+      return { kind: 'aborted', retryable: true, detail: 'MEDIA_ERR_ABORTED' }
+    case 2:
+      return { kind: 'network', retryable: true, detail: 'MEDIA_ERR_NETWORK' }
+    case 3:
+      return { kind: 'decode', retryable: true, detail: 'MEDIA_ERR_DECODE' }
+    case 4:
+      return { kind: 'unsupported', retryable: true, detail: 'MEDIA_ERR_SRC_NOT_SUPPORTED' }
+    default:
+      return { kind: 'network', retryable: true, detail: hlsErrorType ?? undefined }
+  }
+}
+
+/**
+ * 媒体互斥：视频开始播放前，立即停止页面上可能存在的 TTS 朗读与其他 `<audio>`/`<video>`。
+ */
+export function stopOtherMediaPlayback(currentVideo?: HTMLVideoElement | null): void {
+  if (typeof window === 'undefined') return
+  try {
+    if ('speechSynthesis' in window && (window.speechSynthesis.speaking || window.speechSynthesis.paused)) {
+      window.speechSynthesis.cancel()
+    }
+  } catch {
+    // ignore speechSynthesis errors
+  }
+  try {
+    window.dispatchEvent(new CustomEvent(STOP_OTHER_MEDIA_EVENT, { detail: { source: 'video' } }))
+  } catch {
+    // ignore
+  }
+  try {
+    if (typeof document !== 'undefined') {
+      document.querySelectorAll('audio, video').forEach(el => {
+        if (el !== currentVideo && el instanceof HTMLMediaElement && !el.paused) {
+          el.pause()
+        }
+      })
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export interface VideoMountOptions {
+  container: HTMLDivElement
+  playUrl: string
+  format: VideoFormat
+  playbackRate: number
+  initialSeekSec?: number
+  autoPlay?: boolean
+  onMetadata?: (durationSec: number, width: number, height: number) => void
+  onPlaying?: () => void
+  onPaused?: () => void
+  onBuffering?: () => void
+  onTimeUpdate?: (currentSec: number, durationSec: number) => void
+  onSeeked?: (currentSec: number, durationSec: number) => void
+  onEnded?: () => void
+  onAutoplayBlocked?: () => void
+  onError?: (err: VideoMediaErrorInfo) => void
+}
+
+/**
+ * 单例可控媒体加载器（封装 Artplayer + HLS.js + 原生 `<video>`）：
+ * - 按需动态加载 `artplayer` 与 `hls.js`，不污染主应用首屏包；
+ * - 每次加载或销毁严格递增代际并清理 HLS/Artplayer/`<video>` 资源，兼容 React 19 StrictMode 双挂载。
+ */
+export class VideoPlaybackController {
+  private art: Artplayer | null = null
+  private hls: Hls | null = null
+  private video: HTMLVideoElement | null = null
+  private cleanupListeners: Array<() => void> = []
+  private generation = 0
+  private destroyed = false
+
+  async mount(options: VideoMountOptions): Promise<void> {
+    if (this.destroyed) return
+    this.teardownMedia()
+    const myGen = ++this.generation
+
+    const [{ default: ArtplayerCtor }, hlsModule] = await Promise.all([
+      import('artplayer'),
+      options.format === 'hls' ? import('hls.js') : Promise.resolve(null),
+    ])
+
+    if (this.destroyed || myGen !== this.generation) return
+
+    const HlsCtor = hlsModule?.default ?? null
+    const probeVideo = document.createElement('video')
+    const canNativeHls = Boolean(probeVideo.canPlayType('application/vnd.apple.mpegurl'))
+    const hlsJsSupported = Boolean(HlsCtor && typeof HlsCtor.isSupported === 'function' && HlsCtor.isSupported())
+    const strategy = selectPlaybackStrategy(options.format, { canNativeHls, hlsJsSupported })
+
+    if (strategy === 'unsupported') {
+      options.onError?.({ kind: 'unsupported', retryable: false, detail: 'HLS_UNSUPPORTED' })
+      return
+    }
+
+    // 清空挂载点，避免 StrictMode 或切集残留旧 DOM
+    options.container.innerHTML = ''
+    let initialSeekApplied = false
+    let endedEmitted = false
+    let mediaRecoveryAttempts = 0
+    let wantAutoPlay = options.autoPlay !== false
+    let autoPlayInFlight = false
+
+    const triggerAutoPlay = (targetVideo: HTMLVideoElement | null) => {
+      if (!wantAutoPlay || autoPlayInFlight || !targetVideo) return
+      if (myGen !== this.generation || this.destroyed) return
+      if (!targetVideo.paused) {
+        wantAutoPlay = false
+        return
+      }
+      autoPlayInFlight = true
+      stopOtherMediaPlayback(targetVideo)
+      const playPromise = targetVideo.play()
+      if (playPromise && typeof playPromise.then === 'function') {
+        playPromise.then(() => {
+          autoPlayInFlight = false
+          if (myGen !== this.generation || this.destroyed) return
+          wantAutoPlay = false
+        }).catch(err => {
+          autoPlayInFlight = false
+          if (myGen !== this.generation || this.destroyed) return
+          if (isPlayAbortedError(err)) return
+          wantAutoPlay = false
+          if (isAutoplayBlockedError(err)) {
+            options.onAutoplayBlocked?.()
+          }
+        })
+      } else {
+        autoPlayInFlight = false
+      }
+    }
+
+    const art = new ArtplayerCtor({
+      container: options.container,
+      url: options.playUrl,
+      type: strategy === 'hls-js' ? 'm3u8' : '',
+      playsInline: true,
+      autoplay: false,
+      muted: false,
+      pip: false,
+      fullscreen: true,
+      fullscreenWeb: false,
+      setting: false,
+      playbackRate: false,
+      aspectRatio: false,
+      autoSize: false,
+      miniProgressBar: true,
+      theme: 'var(--accent)',
+      customType: {
+        m3u8: (videoEl: HTMLVideoElement, url: string) => {
+          if (myGen !== this.generation || this.destroyed) return
+          if (!HlsCtor) {
+            options.onError?.({ kind: 'unsupported', retryable: false, detail: 'HLS_MISSING' })
+            return
+          }
+          if (this.hls) {
+            this.hls.destroy()
+            this.hls = null
+          }
+          const hls = new HlsCtor({
+            enableWorker: true,
+            lowLatencyMode: false,
+            backBufferLength: 30,
+          })
+          this.hls = hls
+          hls.loadSource(url)
+          hls.attachMedia(videoEl)
+          hls.on(HlsCtor.Events.MANIFEST_PARSED, () => {
+            if (myGen !== this.generation || this.destroyed) return
+            triggerAutoPlay(videoEl)
+          })
+          hls.on(HlsCtor.Events.ERROR, (_event, data) => {
+            if (myGen !== this.generation || this.destroyed) return
+            if (!data.fatal) return
+            if (data.type === HlsCtor.ErrorTypes.MEDIA_ERROR && mediaRecoveryAttempts < 1) {
+              mediaRecoveryAttempts++
+              hls.recoverMediaError()
+              return
+            }
+            const offline = typeof navigator !== 'undefined' && navigator.onLine === false
+            options.onError?.(classifyVideoMediaError(null, String(data.type ?? ''), offline))
+          })
+        },
+      },
+    })
+
+    if (this.destroyed || myGen !== this.generation) {
+      art.destroy(true)
+      return
+    }
+
+    this.art = art
+    const videoEl = art.video
+    this.video = videoEl
+    videoEl.playsInline = true
+    videoEl.setAttribute('playsinline', '')
+    videoEl.setAttribute('webkit-playsinline', '')
+    videoEl.preload = 'metadata'
+    videoEl.playbackRate = options.playbackRate
+
+    const bind = <K extends keyof HTMLMediaElementEventMap>(
+      event: K,
+      handler: (ev: HTMLMediaElementEventMap[K]) => void,
+    ) => {
+      videoEl.addEventListener(event, handler)
+      this.cleanupListeners.push(() => videoEl.removeEventListener(event, handler))
+    }
+
+    const applyInitialSeekIfNeeded = () => {
+      if (initialSeekApplied) return
+      const target = options.initialSeekSec ?? 0
+      if (target > 0 && Number.isFinite(videoEl.duration) && videoEl.duration > 0) {
+        initialSeekApplied = true
+        const clamped = Math.min(target, Math.max(0, videoEl.duration - 1))
+        if (clamped > 0.25) {
+          try {
+            videoEl.currentTime = clamped
+          } catch {
+            // ignore seek failure before buffered
+          }
+        }
+      }
+    }
+
+    bind('loadedmetadata', () => {
+      if (myGen !== this.generation || this.destroyed) return
+      videoEl.playbackRate = options.playbackRate
+      applyInitialSeekIfNeeded()
+      const duration = Number.isFinite(videoEl.duration) ? videoEl.duration : 0
+      options.onMetadata?.(duration, videoEl.videoWidth || 0, videoEl.videoHeight || 0)
+    })
+
+    bind('canplay', () => {
+      if (myGen !== this.generation || this.destroyed) return
+      applyInitialSeekIfNeeded()
+      triggerAutoPlay(videoEl)
+    })
+
+    bind('playing', () => {
+      if (myGen !== this.generation || this.destroyed) return
+      wantAutoPlay = false
+      endedEmitted = false
+      stopOtherMediaPlayback(videoEl)
+      options.onPlaying?.()
+    })
+
+    bind('pause', () => {
+      if (myGen !== this.generation || this.destroyed) return
+      if (!videoEl.ended) {
+        options.onPaused?.()
+      }
+    })
+
+    bind('waiting', () => {
+      if (myGen !== this.generation || this.destroyed) return
+      options.onBuffering?.()
+    })
+
+    bind('timeupdate', () => {
+      if (myGen !== this.generation || this.destroyed) return
+      const cur = Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : 0
+      const dur = Number.isFinite(videoEl.duration) ? videoEl.duration : 0
+      options.onTimeUpdate?.(cur, dur)
+    })
+
+    bind('seeked', () => {
+      if (myGen !== this.generation || this.destroyed) return
+      const cur = Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : 0
+      const dur = Number.isFinite(videoEl.duration) ? videoEl.duration : 0
+      options.onSeeked?.(cur, dur)
+    })
+
+    bind('ended', () => {
+      if (myGen !== this.generation || this.destroyed || endedEmitted) return
+      endedEmitted = true
+      options.onEnded?.()
+    })
+
+    bind('error', () => {
+      if (myGen !== this.generation || this.destroyed) return
+      // HLS.js 致命错误由 HLS 回调统一上报，避免重复上报原生空错误
+      if (strategy === 'hls-js' && !videoEl.error) return
+      const offline = typeof navigator !== 'undefined' && navigator.onLine === false
+      options.onError?.(classifyVideoMediaError(videoEl.error?.code, null, offline))
+    })
+
+    if (strategy !== 'hls-js') {
+      triggerAutoPlay(videoEl)
+    }
+  }
+
+  getVideo(): HTMLVideoElement | null {
+    return this.video
+  }
+
+  setPlaybackRate(rate: number): void {
+    if (this.video) {
+      this.video.playbackRate = rate
+    }
+  }
+
+  async play(): Promise<'playing' | 'blocked' | 'aborted'> {
+    const v = this.video
+    if (!v) return 'aborted'
+    stopOtherMediaPlayback(v)
+    try {
+      await v.play()
+      return 'playing'
+    } catch (err) {
+      if (isPlayAbortedError(err)) return 'aborted'
+      if (isAutoplayBlockedError(err)) return 'blocked'
+      return 'aborted'
+    }
+  }
+
+  pause(): void {
+    this.video?.pause()
+  }
+
+  togglePlay(): Promise<'playing' | 'blocked' | 'aborted'> | void {
+    const v = this.video
+    if (!v) return
+    if (v.paused || v.ended) {
+      return this.play()
+    }
+    v.pause()
+  }
+
+  seekTo(seconds: number): void {
+    const v = this.video
+    if (!v) return
+    const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : Number.POSITIVE_INFINITY
+    const clamped = Math.max(0, Math.min(seconds, dur))
+    try {
+      v.currentTime = clamped
+    } catch {
+      // ignore seek failure when metadata not yet loaded
+    }
+  }
+
+  seekBy(deltaSeconds: number): void {
+    const v = this.video
+    if (!v) return
+    const current = Number.isFinite(v.currentTime) ? v.currentTime : 0
+    this.seekTo(current + deltaSeconds)
+  }
+
+  toggleFullscreen(): void {
+    if (this.art) {
+      this.art.fullscreen = !this.art.fullscreen
+      return
+    }
+    const v = this.video
+    if (!v) return
+    if (typeof document !== 'undefined' && document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => undefined)
+    } else if (typeof v.requestFullscreen === 'function') {
+      void v.requestFullscreen().catch(() => undefined)
+    }
+  }
+
+  isFullscreen(): boolean {
+    if (typeof document !== 'undefined' && Boolean(document.fullscreenElement)) return true
+    return Boolean(this.art?.fullscreen)
+  }
+
+  exitFullscreen(): void {
+    if (this.art?.fullscreen) {
+      this.art.fullscreen = false
+    }
+    if (typeof document !== 'undefined' && document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => undefined)
+    }
+  }
+
+  teardownMedia(): void {
+    this.generation++
+    for (const off of this.cleanupListeners) {
+      try {
+        off()
+      } catch {
+        // ignore
+      }
+    }
+    this.cleanupListeners = []
+
+    if (this.hls) {
+      try {
+        this.hls.destroy()
+      } catch {
+        // ignore
+      }
+      this.hls = null
+    }
+
+    if (this.video) {
+      try {
+        this.video.pause()
+        this.video.removeAttribute('src')
+        this.video.load()
+      } catch {
+        // ignore
+      }
+      this.video = null
+    }
+
+    if (this.art) {
+      try {
+        this.art.destroy(true)
+      } catch {
+        // ignore
+      }
+      this.art = null
+    }
+  }
+
+  destroy(): void {
+    this.destroyed = true
+    this.teardownMedia()
+  }
+}

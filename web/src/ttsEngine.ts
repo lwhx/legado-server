@@ -183,8 +183,20 @@ export class HttpAudioTtsEngine implements ITtsEngine {
   private recoveryAttempts = 0
   private playbackTimer: number | null = null
   private isPaused = false
+  private stopMediaBound = false
+
+  private ensureStopOtherMediaListener() {
+    if (this.stopMediaBound || typeof window === 'undefined') return
+    this.stopMediaBound = true
+    window.addEventListener('legado:stop-other-media', () => {
+      if (this.sessionId || (this.audio && !this.audio.paused)) {
+        this.stop()
+      }
+    })
+  }
 
   private getAudio(): HTMLAudioElement {
+    this.ensureStopOtherMediaListener()
     if (!this.audio) {
       this.audio = new Audio()
       this.audio.preload = 'auto'

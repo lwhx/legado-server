@@ -406,7 +406,7 @@ data class SourceLoginStateRecord(
     /** `novel` / `comic` / `audio`；搜索结果直接进入阅读器时用于选择正确屏幕。 */
     val bookKind: String? = null,
 )
-@Serializable data class BookRequest(val sourceId: String, val bookUrl: String)
+@Serializable data class BookRequest(val sourceId: String, val bookUrl: String, val forceRefresh: Boolean = false)
 @Serializable data class BookDetails(
     val sourceId: String,
     val name: String,

@@ -6,6 +6,7 @@ export type SearchGroup = {
   key: string
   name: string
   author?: string
+  bookKind?: string
   sources: SearchResult[]
 }
 
@@ -55,8 +56,18 @@ export function cleanAuthor(raw?: string): string | undefined {
   return cleaned
 }
 
+/**
+ * 剥离聚合书源频道前缀（`d:` / `d：` / `x:` / `m:` / `t:`），仅用于前端相关性评分与关键词高亮，
+ * 绝不改写实际发往服务端的原始搜索关键词。
+ */
+export function stripSearchPrefix(keyword: string): string {
+  const trimmed = (keyword ?? '').trim()
+  const stripped = trimmed.replace(/^[xtmdXTMD][:：]\s*/u, '').trim()
+  return stripped || trimmed
+}
+
 export function calculateRelevanceScore(group: SearchGroup, keyword: string): number {
-  const q = cleanTitle(keyword).trim().toLowerCase()
+  const q = cleanTitle(stripSearchPrefix(keyword)).trim().toLowerCase()
   if (!q) {
     return (group.sources.length * 10) +
       (group.sources.some(s => Boolean(s.coverUrl)) ? 5 : 0) +
@@ -144,7 +155,7 @@ export function sortSearchGroups(groups: SearchGroup[], sortMode: SortMode, keyw
         return calculateRelevanceScore(b, keyword) - calculateRelevanceScore(a, keyword)
       })
     case 'exact': {
-      const q = cleanTitle(keyword).trim().toLowerCase()
+      const q = cleanTitle(stripSearchPrefix(keyword)).trim().toLowerCase()
       const getExactRank = (g: SearchGroup) => {
         const t = cleanTitle(g.name).toLowerCase()
         if (t === q) return 0
@@ -179,7 +190,7 @@ export function filterSearchGroups(groups: SearchGroup[], filters: SearchFilters
 }
 
 export function isExactMatch(group: SearchGroup, keyword: string): boolean {
-  const q = cleanTitle(keyword).trim().toLowerCase()
+  const q = cleanTitle(stripSearchPrefix(keyword)).trim().toLowerCase()
   if (!q) return false
   const t = cleanTitle(group.name).toLowerCase()
   return t === q

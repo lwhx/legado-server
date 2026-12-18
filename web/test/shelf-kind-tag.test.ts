@@ -16,7 +16,7 @@ import type { BookshelfItem } from '../src/api'
 //
 // 组件渲染期**不读 `location`**：这里是 `renderToStaticMarkup` 的无头渲染。
 
-const TAG_CLASSES = ['shelf-card-tag-local', 'shelf-card-tag-comic', 'shelf-card-tag-audio', 'shelf-card-tag-novel'] as const
+const TAG_CLASSES = ['shelf-card-tag-local', 'shelf-card-tag-comic', 'shelf-card-tag-audio', 'shelf-card-tag-video', 'shelf-card-tag-novel'] as const
 
 type TagProps = { bookKind?: string; local?: boolean }
 
@@ -83,6 +83,12 @@ test('书架角标 - 漫画 / 听书绝不渲染小说或本地角标（右上�
     assert.ok(audio.includes('shelf-card-tag-audio'), '听书必须渲染听书角标')
     assert.ok(!audio.includes('shelf-card-tag-novel'), '听书不得再渲染小说角标（否则右上角叠两个标签）')
     assert.ok(!audio.includes('shelf-card-tag-local'), '听书不得渲染本地角标')
+
+    const video = renderToStaticMarkup(React.createElement(ShelfKindTag, { bookKind: 'video' }))
+    assert.ok(video.includes('shelf-card-tag-video'), '短剧/视频必须渲染视频角标')
+    assert.ok(video.includes('短剧'), '短剧角标文案必须是「短剧」')
+    assert.ok(!video.includes('shelf-card-tag-novel'), '短剧不得再渲染小说角标')
+    assert.ok(!video.includes('shelf-card-tag-local'), '短剧不得渲染本地角标')
   } finally {
     await changeAppLanguage('zh-CN')
   }
@@ -104,18 +110,18 @@ test('书架角标 - 任一种输入都恰好只有一个类型角标（四类�
   }
 })
 
-test('书架角标 - 四种语言的本地 / 漫画 / 听书 / 小说徽标文案都正确', async () => {
-  const expected: Array<[Parameters<typeof changeAppLanguage>[0], { local: string; comic: string; audio: string; novel: string }]> = [
-    ['zh-CN', { local: '本地', comic: '漫画', audio: '听书', novel: '小说' }],
-    ['zh-TW', { local: '本機', comic: '漫畫', audio: '聽書', novel: '小說' }],
-    ['en-US', { local: 'Local', comic: 'Comic', audio: 'Audio', novel: 'Novel' }],
-    ['ja-JP', { local: 'ローカル', comic: '漫画', audio: '朗読', novel: '小説' }],
+test('书架角标 - 四种语言的本地 / 漫画 / 听书 / 短剧 / 小说徽标文案都正确', async () => {
+  const expected: Array<[Parameters<typeof changeAppLanguage>[0], { local: string; comic: string; audio: string; video: string; novel: string }]> = [
+    ['zh-CN', { local: '本地', comic: '漫画', audio: '听书', video: '短剧', novel: '小说' }],
+    ['zh-TW', { local: '本機', comic: '漫畫', audio: '聽書', video: '短劇', novel: '小說' }],
+    ['en-US', { local: 'Local', comic: 'Comic', audio: 'Audio', video: 'Drama', novel: 'Novel' }],
+    ['ja-JP', { local: 'ローカル', comic: '漫画', audio: '朗読', video: 'ドラマ', novel: '小説' }],
   ]
 
   try {
     for (const [locale, texts] of expected) {
       await changeAppLanguage(locale)
-      for (const [bookKind, text] of [['local', texts.local], ['comic', texts.comic], ['audio', texts.audio], ['novel', texts.novel]] as const) {
+      for (const [bookKind, text] of [['local', texts.local], ['comic', texts.comic], ['audio', texts.audio], ['video', texts.video], ['novel', texts.novel]] as const) {
         const html = renderToStaticMarkup(React.createElement(ShelfKindTag, { bookKind }))
         assert.ok(html.includes(`>${text}<`), `${locale} 的 ${bookKind} 角标文案应为「${text}」`)
       }
@@ -125,8 +131,8 @@ test('书架角标 - 四种语言的本地 / 漫画 / 听书 / 小说徽标文�
   }
 })
 
-test('书架角标 - localTag / comicTag / audioTag / novelTag 四语言都存在且非空（不许再靠中文默认值兜底）', () => {
-  const keys = ['shelf.localTag', 'shelf.comicTag', 'shelf.audioTag', 'shelf.novelTag'] as const
+test('书架角标 - localTag / comicTag / audioTag / videoTag / novelTag 四语言都存在且非空（不许再靠中文默认值兜底）', () => {
+  const keys = ['shelf.localTag', 'shelf.comicTag', 'shelf.audioTag', 'shelf.videoTag', 'shelf.novelTag'] as const
 
   for (const locale of SUPPORTED_LOCALES) {
     for (const key of keys) {

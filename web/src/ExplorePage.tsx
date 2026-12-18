@@ -1,10 +1,29 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { api, type ExploreCategory, type ExploreSourceItem, type SearchResult, type BookshelfItem } from './api'
 import { Icon } from './icons'
+import { ShelfKindTag } from './ShelfKindTag'
 import { toast } from './Toast'
 import { loadSourceBook } from './searchStore'
+import { findFirstPlayableIndex, matchProgressEpisode } from './videoProgress'
 import type { OpenBook } from './ReaderScreen'
+
+/** 返回发现页时保留上次浏览的书源、分类、已加载列表与滚动位置，避免播放返回后回到顶部。 */
+let cachedExploreSnapshot: {
+  sources: ExploreSourceItem[]
+  selectedSourceId: string
+  sourceQuery: string
+  categories: ExploreCategory[]
+  selectedCategory: ExploreCategory | null
+  books: SearchResult[]
+  page: number
+  hasMore: boolean
+  scrollY: number
+} | null = null
+
+export function resetExploreViewCache(): void {
+  cachedExploreSnapshot = null
+}
 
 interface ExplorePageProps {
   onOpen: (book: OpenBook, index: number) => void
@@ -12,18 +31,22 @@ interface ExplorePageProps {
 
 export function ExplorePage({ onOpen }: ExplorePageProps) {
   const { t } = useTranslation()
+  const initialSnap = cachedExploreSnapshot
+  const restoredFromCacheRef = useRef(Boolean(initialSnap))
 
   // 书源与分类状态
-  const [sources, setSources] = useState<ExploreSourceItem[]>([])
-  const [selectedSourceId, setSelectedSourceId] = useState<string>('')
-  const [sourceQuery, setSourceQuery] = useState('')
-  const [categories, setCategories] = useState<ExploreCategory[]>([])
-  const [selectedCategory, setSelectedCategory] = useState<ExploreCategory | null>(null)
+  const [sources, setSources] = useState<ExploreSourceItem[]>(() => initialSnap?.sources ?? [])
+  const [selectedSourceId, setSelectedSourceId] = useState<string>(() => initialSnap?.selectedSourceId ?? '')
+  const [sourceQuery, setSourceQuery] = useState(() => initialSnap?.sourceQuery ?? '')
+  const [categories, setCategories] = useState<ExploreCategory[]>(() => initialSnap?.categories ?? [])
+  const [selectedCategory, setSelectedCategory] = useState<ExploreCategory | null>(() => initialSnap?.selectedCategory ?? null)
 
   // 书籍列表与分页状态
-  const [books, setBooks] = useState<SearchResult[]>([])
-  const [page, setPage] = useState(1)
-  const [hasMore, setHasMore] = useState(true)
+  const [books, setBooks] = useState<SearchResult[]>(() => initialSnap?.books ?? [])
+  const [page, setPage] = useState(() => initialSnap?.page ?? 1)
+  const [hasMore, setHasMore] = useState(() => initialSnap?.hasMore ?? true)
+  const skipNextCatFetchRef = useRef(Boolean(initialSnap && initialSnap.categories.length > 0))
+  const skipNextBookFetchRef = useRef(Boolean(initialSnap && initialSnap.books.length > 0))
 
   // 加载状态
   const [loadingSources, setLoadingSources] = useState(false)
@@ -36,10 +59,42 @@ export function ExplorePage({ onOpen }: ExplorePageProps) {
   const [shelfBooks, setShelfBooks] = useState<BookshelfItem[]>([])
   const [addingShelfMap, setAddingShelfMap] = useState<Record<string, boolean>>({})
 
+  // 同步当前发现页状态到模块快照，并在首次恢复时还原滚动位置
+  useEffect(() => {
+    cachedExploreSnapshot = {
+      sources,
+      selectedSourceId,
+      sourceQuery,
+      categories,
+      selectedCategory,
+      books,
+      page,
+      hasMore,
+      scrollY: typeof window !== 'undefined' ? window.scrollY : (cachedExploreSnapshot?.scrollY ?? 0),
+    }
+  }, [sources, selectedSourceId, sourceQuery, categories, selectedCategory, books, page, hasMore])
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    if (restoredFromCacheRef.current && initialSnap && initialSnap.scrollY > 0) {
+      restoredFromCacheRef.current = false
+      requestAnimationFrame(() => window.scrollTo(0, initialSnap.scrollY))
+    }
+    const onScroll = () => {
+      if (cachedExploreSnapshot) cachedExploreSnapshot.scrollY = window.scrollY
+    }
+    window.addEventListener('scroll', onScroll, { passive: true })
+    return () => {
+      if (cachedExploreSnapshot) cachedExploreSnapshot.scrollY = window.scrollY
+      window.removeEventListener('scroll', onScroll)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
   // 初始化加载书源与书架列表
   useEffect(() => {
     let active = true
-    setLoadingSources(true)
+    if (sources.length === 0) setLoadingSources(true)
     Promise.all([
       api.exploreSources(),
       api.bookshelf().catch(() => [] as BookshelfItem[]),
@@ -48,7 +103,7 @@ export function ExplorePage({ onOpen }: ExplorePageProps) {
         if (!active) return
         setSources(sourceList)
         setShelfBooks(shelfList)
-        if (sourceList.length > 0) {
+        if (sourceList.length > 0 && !selectedSourceId) {
           const firstEnabled = sourceList.find(s => s.enabled) || sourceList[0]
           setSelectedSourceId(firstEnabled.id)
         }
@@ -63,6 +118,7 @@ export function ExplorePage({ onOpen }: ExplorePageProps) {
     return () => {
       active = false
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [t])
 
   // 当前选中的书源对象
@@ -79,6 +135,10 @@ export function ExplorePage({ onOpen }: ExplorePageProps) {
 
   // 当选中的书源变化时，获取其分类
   useEffect(() => {
+    if (skipNextCatFetchRef.current) {
+      skipNextCatFetchRef.current = false
+      return
+    }
     if (!selectedSourceId) {
       setCategories([])
       setSelectedCategory(null)
@@ -128,6 +188,10 @@ export function ExplorePage({ onOpen }: ExplorePageProps) {
 
   // 当选中的分类变化时，重置并加载书籍列表
   useEffect(() => {
+    if (skipNextBookFetchRef.current) {
+      skipNextBookFetchRef.current = false
+      return
+    }
     if (!selectedSourceId || !selectedCategory?.url) {
       setBooks([])
       return
@@ -203,6 +267,7 @@ export function ExplorePage({ onOpen }: ExplorePageProps) {
         author: details.author || book.author,
         tocUrl: details.tocUrl,
         coverUrl: details.coverUrl || book.coverUrl,
+        bookKind: details.bookKind || book.bookKind,
       })
       setShelfBooks(prev => [...prev, saved])
       toast.success(t('shelf.addedToShelfToast', { name: book.name, defaultValue: `《${book.name}》已加入书架` }))
@@ -214,14 +279,20 @@ export function ExplorePage({ onOpen }: ExplorePageProps) {
     }
   }
 
-  // 立即开读
+  // 立即开读 / 立即播放
   const handleOpenReader = async (book: SearchResult) => {
     setOpeningBookUrl(book.bookUrl)
     try {
       const openBook = await loadSourceBook(book)
-      const resumeIndex = openBook.progress
-        ? Math.min(Math.max(openBook.progress.chapterIndex, 0), Math.max(0, openBook.chapters.length - 1))
-        : 0
+      let resumeIndex = 0
+      if (openBook.bookKind === 'video') {
+        const matched = matchProgressEpisode(openBook.chapters, openBook.progress)
+        resumeIndex = matched.kind === 'matched'
+          ? matched.index
+          : Math.max(0, findFirstPlayableIndex(openBook.chapters, 0))
+      } else if (openBook.progress) {
+        resumeIndex = Math.min(Math.max(openBook.progress.chapterIndex, 0), Math.max(0, openBook.chapters.length - 1))
+      }
       onOpen(openBook, resumeIndex)
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err)
@@ -375,6 +446,7 @@ export function ExplorePage({ onOpen }: ExplorePageProps) {
                       <div className="explore-book-cover-placeholder">
                         <span className="explore-cover-text">{book.name.slice(0, 4)}</span>
                       </div>
+                      {book.bookKind && book.bookKind !== 'novel' && <ShelfKindTag bookKind={book.bookKind} />}
                     </div>
 
                     <div className="explore-book-info">
@@ -407,10 +479,16 @@ export function ExplorePage({ onOpen }: ExplorePageProps) {
                           className="explore-action-btn primary"
                           onClick={() => handleOpenReader(book)}
                           disabled={opening}
-                          title={t('explore.readNow', '立即阅读')}
+                          title={book.bookKind === 'video' ? t('video.playNow', '立即播放') : t('explore.readNow', '立即阅读')}
                         >
-                          <Icon name="book" width={14} height={14} />
-                          <span>{opening ? t('library.reading', '正在打开...') : t('explore.readNow', '立即阅读')}</span>
+                          <Icon name={book.bookKind === 'video' ? 'play' : 'book'} width={14} height={14} />
+                          <span>
+                            {opening
+                              ? t('library.reading', '正在打开...')
+                              : book.bookKind === 'video'
+                                ? t('video.playNow', '立即播放')
+                                : t('explore.readNow', '立即阅读')}
+                          </span>
                         </button>
                       </div>
                     </div>

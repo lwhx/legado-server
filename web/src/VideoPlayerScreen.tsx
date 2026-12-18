@@ -1,0 +1,1407 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import {
+  api,
+  ApiHttpError,
+  type Chapter,
+  type ReadingProgress,
+  type SearchResult,
+  type VideoMediaResponse,
+  type VideoWebpageResponse,
+} from './api'
+import { Icon } from './icons'
+import { removeOfflineProgress } from './offlineStorage'
+import type { OpenBook } from './ReaderScreen'
+import type { ReaderTheme } from './readerSettings'
+import { SourceSwitchModal, notifySourceSwitchFallback, remapChapterAfterSourceSwitch, switchBookSource } from './sourceSwitch'
+import { toast } from './Toast'
+import {
+  VideoPlaybackController,
+  type VideoMediaErrorInfo,
+  stopOtherMediaPlayback,
+} from './videoPlayback'
+import {
+  VIDEO_EPISODE_SEGMENT_SIZE,
+  VIDEO_EPISODE_SEGMENT_THRESHOLD,
+  VIDEO_RATE_PRESETS,
+  VideoProgressSaver,
+  type VideoSyncState,
+  buildEpisodeSegments,
+  computeScrollRatio,
+  extractEpisodeId,
+  findFirstPlayableIndex,
+  findNextPlayableIndex,
+  formatVideoTime,
+  isVolumeChapter,
+  loadVideoAutoNext,
+  loadVideoPlaybackRate,
+  locateEpisodeSegment,
+  matchProgressEpisode,
+  sanitizePositionMs,
+  saveVideoAutoNext,
+  saveVideoPlaybackRate,
+  shouldOfferResumePrompt,
+} from './videoProgress'
+
+export type VideoPlayerState =
+  | 'idle'
+  | 'resolving'
+  | 'ready'
+  | 'playing'
+  | 'paused'
+  | 'buffering'
+  | 'ended'
+  | 'error'
+  | 'external'
+
+export type VideoErrorView = {
+  code: string
+  message: string
+  retryable: boolean
+  needsTocRefresh?: boolean
+  needsLogin?: boolean
+  needsSwitchSource?: boolean
+}
+
+export interface VideoPlayerScreenProps {
+  openBook: OpenBook
+  startIndex: number
+  onClose: () => void
+  theme: ReaderTheme
+}
+
+function safeHostname(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).hostname || rawUrl
+  } catch {
+    return rawUrl
+  }
+}
+
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!target || !(target instanceof HTMLElement)) return false
+  if (target.isContentEditable) return true
+  const tag = target.tagName
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'
+}
+
+export function VideoDisabledScreen({
+  bookName,
+  onClose,
+  theme,
+}: {
+  bookName: string
+  onClose: () => void
+  theme: ReaderTheme
+}) {
+  const { t } = useTranslation()
+  return (
+    <div className={`reader-workspace video-workspace theme-${theme}`}>
+      <header className="video-topbar">
+        <div className="video-topbar-left">
+          <button type="button" className="video-action-btn" onClick={onClose} aria-label={t('common.back', '返回')}>
+            <Icon name="arrowLeft" />
+            <span className="video-btn-label-desktop">{t('common.back', '返回')}</span>
+          </button>
+          <div className="video-title-stack">
+            <h2 className="video-series-title">{bookName}</h2>
+          </div>
+        </div>
+      </header>
+      <div className="video-disabled-shell">
+        <section className="video-disabled-card" role="status">
+          <h2>{t('video.disabledTitle', '视频播放功能当前已关闭')}</h2>
+          <p>{t('video.disabledDesc', '管理员已关闭视频/短剧播放开关，不会改写或删除你原有的书架条目与观看进度。开启后可随时继续观看。')}</p>
+          <div className="video-overlay-actions">
+            <button type="button" className="primary-button" onClick={onClose}>
+              {t('common.back', '返回')}
+            </button>
+          </div>
+        </section>
+      </div>
+    </div>
+  )
+}
+
+export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: VideoPlayerScreenProps) {
+  const { t } = useTranslation()
+  const [book, setBook] = useState<OpenBook>(openBook)
+
+  // 解析历史进度匹配（支持目录重排与单集下架识别，绝不把旧秒数套错集）
+  const initialMatch = useMemo(
+    () => matchProgressEpisode(openBook.chapters, openBook.progress),
+    [openBook.chapters, openBook.progress],
+  )
+
+  const initialSelectedIndex = useMemo(() => {
+    if (initialMatch.kind === 'matched') {
+      return initialMatch.index
+    }
+    const candidate = findFirstPlayableIndex(openBook.chapters, startIndex)
+    return candidate >= 0 ? candidate : 0
+  }, [initialMatch, openBook.chapters, startIndex])
+
+  const [selectedIndex, setSelectedIndex] = useState<number>(initialSelectedIndex)
+  const [playerState, setPlayerState] = useState<VideoPlayerState>('idle')
+  const [resolvedMedia, setResolvedMedia] = useState<VideoMediaResponse | null>(null)
+  const [externalWebpage, setExternalWebpage] = useState<VideoWebpageResponse | null>(null)
+  const [errorView, setErrorView] = useState<VideoErrorView | null>(null)
+  const [autoplayBlocked, setAutoplayBlocked] = useState(false)
+
+  // 播放时间与画面适配
+  const [currentSec, setCurrentSec] = useState(0)
+  const [durationSec, setDurationSec] = useState(0)
+  const [playbackRate, setPlaybackRate] = useState<number>(() => loadVideoPlaybackRate())
+  const [autoNext, setAutoNext] = useState<boolean>(() => loadVideoAutoNext())
+  const [fitMode, setFitMode] = useState<'contain' | 'cover'>('contain')
+
+  // 选集栏与弹窗状态（桌面默认展开右侧栏，窄屏默认收起）
+  const [episodePanelOpen, setEpisodePanelOpen] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return true
+    return window.innerWidth > 768
+  })
+  const [activeSegment, setActiveSegment] = useState<number>(() =>
+    locateEpisodeSegment(initialSelectedIndex, openBook.chapters.length, VIDEO_EPISODE_SEGMENT_SIZE),
+  )
+  const [showSourceSwitch, setShowSourceSwitch] = useState(false)
+  const [inShelf, setInShelf] = useState<boolean | null>(null)
+  const [shelfBusy, setShelfBusy] = useState(false)
+  const [refreshingToc, setRefreshingToc] = useState(false)
+
+  // 续播提示 / 已播完提示 / 目录变更提示
+  const [resumePrompt, setResumePrompt] = useState<{
+    index: number
+    episodeId: string
+    title: string
+    positionMs: number
+    completed: boolean
+  } | null>(() => {
+    if (initialMatch.kind !== 'matched') return null
+    if (initialMatch.completed) {
+      return {
+        index: initialMatch.index,
+        episodeId: extractEpisodeId(initialMatch.chapter.url),
+        title: initialMatch.chapter.title,
+        positionMs: initialMatch.resumePositionMs,
+        completed: true,
+      }
+    }
+    if (shouldOfferResumePrompt(initialMatch.resumePositionMs, undefined, false)) {
+      return {
+        index: initialMatch.index,
+        episodeId: extractEpisodeId(initialMatch.chapter.url),
+        title: initialMatch.chapter.title,
+        positionMs: initialMatch.resumePositionMs,
+        completed: false,
+      }
+    }
+    return null
+  })
+
+  const [tocNotice, setTocNotice] = useState<'removed' | 'reordered' | null>(() => {
+    if (initialMatch.kind === 'removed') return 'removed'
+    if (initialMatch.kind === 'matched' && initialMatch.reordered) return 'reordered'
+    return null
+  })
+
+  const [syncState, setSyncState] = useState<VideoSyncState>('idle')
+  const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null)
+
+  // Refs：并发控制、单集隔离与防重入
+  const artMountRef = useRef<HTMLDivElement | null>(null)
+  const controllerRef = useRef<VideoPlaybackController | null>(null)
+  const resolveAbortRef = useRef<AbortController | null>(null)
+  const requestSeqRef = useRef(0)
+  const endedHandledSeqRef = useRef<number>(-1)
+  const pendingSeekSecRef = useRef<number>(
+    initialMatch.kind === 'matched' && shouldOfferResumePrompt(initialMatch.resumePositionMs, undefined, initialMatch.completed)
+      ? Math.floor(initialMatch.resumePositionMs / 1000)
+      : 0,
+  )
+  // 仅记录「最近一次成功加载并播放过的真实剧集」，解析失败或打开网页入口绝不覆盖它
+  const loadedEpisodeRef = useRef<{
+    chapter: Chapter
+    index: number
+    episodeId: string
+    currentSec: number
+    durationSec: number
+    completed: boolean
+  } | null>(null)
+
+  const playbackRateRef = useRef(playbackRate)
+  playbackRateRef.current = playbackRate
+  const autoNextRef = useRef(autoNext)
+  autoNextRef.current = autoNext
+  const bookRef = useRef(book)
+  bookRef.current = book
+  const selectedIndexRef = useRef(selectedIndex)
+  selectedIndexRef.current = selectedIndex
+
+  // 串行进度保存器
+  const saverRef = useRef<VideoProgressSaver | null>(null)
+  if (!saverRef.current) {
+    saverRef.current = new VideoProgressSaver({
+      send: async (payload, options) => {
+        await api.saveVideoProgress(payload, options)
+      },
+      onStateChange: (next, syncedAt) => {
+        setSyncState(next)
+        setLastSyncedAt(syncedAt)
+      },
+    })
+  }
+
+  const currentChapter = book.chapters[selectedIndex] ?? null
+  const prevPlayableIndex = useMemo(
+    () => findNextPlayableIndex(book.chapters, selectedIndex, -1),
+    [book.chapters, selectedIndex],
+  )
+  const nextPlayableIndex = useMemo(
+    () => findNextPlayableIndex(book.chapters, selectedIndex, 1),
+    [book.chapters, selectedIndex],
+  )
+
+  const segments = useMemo(
+    () => (book.chapters.length > VIDEO_EPISODE_SEGMENT_THRESHOLD
+      ? buildEpisodeSegments(book.chapters.length, VIDEO_EPISODE_SEGMENT_SIZE)
+      : []),
+    [book.chapters.length],
+  )
+
+  const visibleChapters = useMemo(() => {
+    if (segments.length === 0) {
+      return book.chapters.map((chapter, idx) => ({ chapter, idx }))
+    }
+    const seg = segments[Math.min(activeSegment, segments.length - 1)] ?? segments[0]
+    const slice: Array<{ chapter: Chapter; idx: number }> = []
+    for (let idx = seg.start; idx <= seg.end && idx < book.chapters.length; idx++) {
+      slice.push({ chapter: book.chapters[idx], idx })
+    }
+    return slice
+  }, [book.chapters, segments, activeSegment])
+
+  // 将 loadedEpisodeRef 中的当前有效观看位置落库
+  const flushLoadedProgress = useCallback((mode: 'tick' | 'flush', options?: { completed?: boolean; keepalive?: boolean }) => {
+    const loaded = loadedEpisodeRef.current
+    const saver = saverRef.current
+    if (!loaded || !saver) return
+    const curBook = bookRef.current
+    const isCompleted = options?.completed ?? loaded.completed
+    const durationMs = loaded.durationSec > 0 ? Math.round(loaded.durationSec * 1000) : null
+    const rawPosMs = isCompleted && durationMs
+      ? durationMs
+      : sanitizePositionMs(Math.round(loaded.currentSec * 1000), durationMs)
+    const scrollPosition = computeScrollRatio(rawPosMs, durationMs, isCompleted)
+    const input = {
+      sourceId: curBook.details.sourceId,
+      bookUrl: curBook.bookUrl,
+      chapterUrl: loaded.chapter.url,
+      chapterIndex: loaded.chapter.index,
+      scrollPosition,
+      positionMs: rawPosMs,
+      chapterTitle: loaded.chapter.title,
+      episodeId: loaded.episodeId,
+      completed: isCompleted,
+    }
+    if (mode === 'tick') {
+      void saver.reportTick(input)
+    } else {
+      void saver.flushNow(input, Boolean(options?.keepalive))
+    }
+  }, [])
+
+  const formatApiError = useCallback((err: unknown): VideoErrorView => {
+    if (err instanceof ApiHttpError) {
+      switch (err.code) {
+        case 'session_expired':
+          return { code: err.code, message: err.message || t('video.errSessionExpired', '登录会话已失效，请重新登录'), retryable: false, needsLogin: true }
+        case 'video_disabled':
+          return { code: err.code, message: err.message || t('video.disabledTitle', '视频播放功能当前已关闭'), retryable: false }
+        case 'episode_changed':
+          return { code: err.code, message: err.message || t('video.errEpisodeChanged', '剧集目录已更新，请刷新目录后重试'), retryable: true, needsTocRefresh: true }
+        case 'episode_not_found':
+          return { code: err.code, message: err.message || t('video.errEpisodeNotFound', '该剧集已下架或不存在，请刷新目录或换源'), retryable: false, needsTocRefresh: true, needsSwitchSource: true }
+        case 'invalid_episode':
+          return { code: err.code, message: err.message || t('video.errInvalidEpisode', '当前条目不可播放，请选择具体剧集'), retryable: false }
+        case 'source_auth_required':
+          return { code: err.code, message: err.message || t('video.errSourceAuth', '来源要求先完成书源登录或授权后才能播放'), retryable: false, needsSwitchSource: true }
+        case 'source_disabled':
+          return { code: err.code, message: err.message || t('video.errSourceDisabled', '该书源当前已停用，请启用或切换其他来源'), retryable: false, needsSwitchSource: true }
+        case 'video_busy':
+          return { code: err.code, message: err.message || t('video.errBusy', '当前切换或刷新过于频繁，请稍后再试'), retryable: true }
+        case 'source_timeout':
+          return { code: err.code, message: err.message || t('video.errTimeout', '解析该剧集超时，请稍后重试或换源'), retryable: true, needsSwitchSource: true }
+        case 'unsupported_format':
+        case 'no_playable_media':
+          return { code: err.code, message: err.message || t('video.errNoPlayable', '当前剧集未解析到可播放视频，请尝试换源'), retryable: true, needsSwitchSource: true }
+        default:
+          return { code: err.code || 'resolve_failed', message: err.message || t('video.errResolveFailed', '解析视频地址失败，请重试或换源'), retryable: err.retryable ?? true, needsSwitchSource: true }
+      }
+    }
+    const offline = typeof navigator !== 'undefined' && navigator.onLine === false
+    if (offline) {
+      return { code: 'offline', message: t('video.errOffline', '当前网络已断开，恢复连接后点击重试'), retryable: true }
+    }
+    const message = err instanceof Error ? err.message : t('video.errResolveFailed', '解析视频地址失败，请重试或换源')
+    return { code: 'network_error', message, retryable: true, needsSwitchSource: true }
+  }, [t])
+
+  const formatMediaError = useCallback((info: VideoMediaErrorInfo): VideoErrorView => {
+    switch (info.kind) {
+      case 'offline':
+        return { code: 'offline', message: t('video.errOffline', '当前网络已断开，恢复连接后点击重试'), retryable: true }
+      case 'decode':
+        return { code: 'decode_error', message: t('video.errDecode', '视频解码失败，可能是编码格式不兼容或分片损坏，请重试或换源'), retryable: true, needsSwitchSource: true }
+      case 'unsupported':
+        return { code: 'unsupported_format', message: t('video.errUnsupported', '当前浏览器无法播放此视频流，请尝试换源或使用其他浏览器'), retryable: false, needsSwitchSource: true }
+      default:
+        return { code: 'playback_network', message: t('video.errPlaybackNetwork', '视频加载中断或网络异常，请重试或换源'), retryable: true, needsSwitchSource: true }
+    }
+  }, [t])
+
+  // 加载并解析单集（严格并发隔离：仅最新 seq 允许挂载播放与更新状态）
+  const loadEpisode = useCallback(async (
+    targetIndex: number,
+    options?: { forceRefresh?: boolean; seekSec?: number; autoPlay?: boolean; preserveResumePrompt?: boolean },
+  ) => {
+    const curBook = bookRef.current
+    const chapter = curBook.chapters[targetIndex]
+    if (!chapter || isVolumeChapter(chapter)) {
+      setErrorView({
+        code: 'invalid_episode',
+        message: t('video.errInvalidEpisode', '当前条目不可播放，请选择具体剧集'),
+        retryable: false,
+      })
+      setPlayerState('error')
+      return
+    }
+
+    // 切集前先同步当前已成功播放集的最新位置（仅当目标集不同时）
+    if (loadedEpisodeRef.current && loadedEpisodeRef.current.chapter.url !== chapter.url) {
+      flushLoadedProgress('flush')
+    }
+
+    // 取消上一个未完成请求并销毁当前播放器实例
+    resolveAbortRef.current?.abort()
+    const abortCtrl = new AbortController()
+    resolveAbortRef.current = abortCtrl
+    const mySeq = ++requestSeqRef.current
+    endedHandledSeqRef.current = -1
+
+    controllerRef.current?.teardownMedia()
+    setSelectedIndex(targetIndex)
+    setPlayerState('resolving')
+    setResolvedMedia(null)
+    setExternalWebpage(null)
+    setErrorView(null)
+    setAutoplayBlocked(false)
+    if (!options?.preserveResumePrompt) {
+      setResumePrompt(null)
+    }
+    setCurrentSec(0)
+    setDurationSec(0)
+
+    if (curBook.chapters.length > VIDEO_EPISODE_SEGMENT_THRESHOLD) {
+      setActiveSegment(locateEpisodeSegment(targetIndex, curBook.chapters.length, VIDEO_EPISODE_SEGMENT_SIZE))
+    }
+
+    const initialSeekSec = options?.seekSec ?? pendingSeekSecRef.current
+    pendingSeekSecRef.current = 0
+
+    try {
+      const result = await api.resolveVideo(
+        {
+          sourceId: curBook.details.sourceId,
+          bookUrl: curBook.bookUrl,
+          chapterUrl: chapter.url,
+          chapterIndex: chapter.index,
+          forceRefresh: Boolean(options?.forceRefresh),
+        },
+        abortCtrl.signal,
+      )
+      if (abortCtrl.signal.aborted || mySeq !== requestSeqRef.current) return
+
+      if (result.kind === 'webpage') {
+        // 网页外链入口：绝不覆盖 loadedEpisodeRef 中的最近有效进度
+        setExternalWebpage(result)
+        setPlayerState('external')
+        return
+      }
+
+      setResolvedMedia(result)
+      const mountEl = artMountRef.current
+      if (!mountEl) return
+      if (!controllerRef.current) {
+        controllerRef.current = new VideoPlaybackController()
+      }
+
+      loadedEpisodeRef.current = {
+        chapter,
+        index: targetIndex,
+        episodeId: result.episodeId || extractEpisodeId(chapter.url),
+        currentSec: initialSeekSec,
+        durationSec: 0,
+        completed: false,
+      }
+
+      setPlayerState('ready')
+      await controllerRef.current.mount({
+        container: mountEl,
+        playUrl: result.playUrl,
+        format: result.format,
+        playbackRate: playbackRateRef.current,
+        initialSeekSec,
+        autoPlay: options?.autoPlay !== false,
+        onMetadata: (durSec) => {
+          if (mySeq !== requestSeqRef.current) return
+          setDurationSec(durSec)
+          if (loadedEpisodeRef.current) {
+            loadedEpisodeRef.current.durationSec = durSec
+          }
+        },
+        onPlaying: () => {
+          if (mySeq !== requestSeqRef.current) return
+          setAutoplayBlocked(false)
+          setPlayerState('playing')
+        },
+        onPaused: () => {
+          if (mySeq !== requestSeqRef.current) return
+          setPlayerState('paused')
+          flushLoadedProgress('flush')
+        },
+        onBuffering: () => {
+          if (mySeq !== requestSeqRef.current) return
+          setPlayerState('buffering')
+        },
+        onTimeUpdate: (cur, dur) => {
+          if (mySeq !== requestSeqRef.current) return
+          setCurrentSec(cur)
+          if (dur > 0) setDurationSec(dur)
+          if (loadedEpisodeRef.current) {
+            loadedEpisodeRef.current.currentSec = cur
+            if (dur > 0) loadedEpisodeRef.current.durationSec = dur
+          }
+          flushLoadedProgress('tick')
+        },
+        onSeeked: (cur, dur) => {
+          if (mySeq !== requestSeqRef.current) return
+          setCurrentSec(cur)
+          if (dur > 0) setDurationSec(dur)
+          if (loadedEpisodeRef.current) {
+            loadedEpisodeRef.current.currentSec = cur
+            if (dur > 0) loadedEpisodeRef.current.durationSec = dur
+            loadedEpisodeRef.current.completed = false
+          }
+          flushLoadedProgress('flush')
+        },
+        onAutoplayBlocked: () => {
+          if (mySeq !== requestSeqRef.current) return
+          setAutoplayBlocked(true)
+          setPlayerState('paused')
+        },
+        onEnded: () => {
+          if (mySeq !== requestSeqRef.current) return
+          if (endedHandledSeqRef.current === mySeq) return
+          endedHandledSeqRef.current = mySeq
+
+          if (loadedEpisodeRef.current) {
+            loadedEpisodeRef.current.completed = true
+            if (loadedEpisodeRef.current.durationSec > 0) {
+              loadedEpisodeRef.current.currentSec = loadedEpisodeRef.current.durationSec
+            }
+          }
+          flushLoadedProgress('flush', { completed: true })
+
+          const nextIdx = findNextPlayableIndex(bookRef.current.chapters, targetIndex, 1)
+          if (autoNextRef.current && nextIdx !== null) {
+            setResumePrompt(null)
+            void loadEpisode(nextIdx, { seekSec: 0, autoPlay: true })
+          } else {
+            setPlayerState('ended')
+          }
+        },
+        onError: (mediaErr) => {
+          if (mySeq !== requestSeqRef.current) return
+          setErrorView(formatMediaError(mediaErr))
+          setPlayerState('error')
+        },
+      })
+    } catch (err) {
+      if (abortCtrl.signal.aborted || mySeq !== requestSeqRef.current) return
+      setErrorView(formatApiError(err))
+      setPlayerState('error')
+    }
+  }, [flushLoadedProgress, formatApiError, formatMediaError, t])
+
+  // 初次进入先向服务端拉取最新进度（防 F5 刷新 #reader 时 sessionStorage 快照过期），再解析首播剧集
+  useEffect(() => {
+    stopOtherMediaPlayback()
+    let active = true
+    const initAbort = new AbortController()
+
+    const bootstrap = async () => {
+      let targetIdx = initialSelectedIndex
+      let seekSec = pendingSeekSecRef.current
+      pendingSeekSecRef.current = 0
+
+      try {
+        const fresh = await api.progress(openBook.details.sourceId, openBook.bookUrl, initAbort.signal)
+        if (!active || initAbort.signal.aborted) return
+        if (fresh && (!openBook.progress || fresh.updatedAt > openBook.progress.updatedAt)) {
+          const freshMatch = matchProgressEpisode(openBook.chapters, fresh)
+          if (freshMatch.kind === 'matched') {
+            targetIdx = freshMatch.index
+            seekSec = shouldOfferResumePrompt(freshMatch.resumePositionMs, undefined, freshMatch.completed)
+              ? Math.floor(freshMatch.resumePositionMs / 1000)
+              : 0
+            setTocNotice(freshMatch.reordered ? 'reordered' : null)
+            if (freshMatch.completed) {
+              setResumePrompt({
+                index: freshMatch.index,
+                episodeId: extractEpisodeId(freshMatch.chapter.url),
+                title: freshMatch.chapter.title,
+                positionMs: freshMatch.resumePositionMs,
+                completed: true,
+              })
+            } else if (shouldOfferResumePrompt(freshMatch.resumePositionMs, undefined, false)) {
+              setResumePrompt({
+                index: freshMatch.index,
+                episodeId: extractEpisodeId(freshMatch.chapter.url),
+                title: freshMatch.chapter.title,
+                positionMs: freshMatch.resumePositionMs,
+                completed: false,
+              })
+            } else {
+              setResumePrompt(null)
+            }
+          } else if (freshMatch.kind === 'removed') {
+            setTocNotice('removed')
+            setResumePrompt(null)
+            const firstPlayable = findFirstPlayableIndex(openBook.chapters, 0)
+            targetIdx = firstPlayable >= 0 ? firstPlayable : 0
+            seekSec = 0
+          }
+        }
+      } catch {
+        // 离线或拉取失败时平滑回退到开书快照里的进度
+      }
+      if (!active || initAbort.signal.aborted) return
+      void loadEpisode(targetIdx, { seekSec, autoPlay: true, preserveResumePrompt: true })
+    }
+
+    void bootstrap()
+    return () => {
+      active = false
+      initAbort.abort()
+      resolveAbortRef.current?.abort()
+      requestSeqRef.current++
+      flushLoadedProgress('flush', { keepalive: true })
+      controllerRef.current?.destroy()
+      controllerRef.current = null
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // 查询书架收藏状态
+  useEffect(() => {
+    let active = true
+    void api.bookshelf()
+      .then(items => {
+        if (!active) return
+        const exists = items.some(it => it.sourceId === book.details.sourceId && it.bookUrl === book.bookUrl)
+        setInShelf(exists)
+      })
+      .catch(() => {
+        if (active) setInShelf(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [book.details.sourceId, book.bookUrl])
+
+  // 切后台 / 关闭页 / 网络恢复事件监听
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        flushLoadedProgress('flush', { keepalive: true })
+      }
+    }
+    const onPageHide = () => {
+      flushLoadedProgress('flush', { keepalive: true })
+    }
+    const onOnline = () => {
+      void saverRef.current?.retryPendingIfNeeded()
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    window.addEventListener('pagehide', onPageHide)
+    window.addEventListener('online', onOnline)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility)
+      window.removeEventListener('pagehide', onPageHide)
+      window.removeEventListener('online', onOnline)
+    }
+  }, [flushLoadedProgress])
+
+  // 键盘快捷键：Space 播放/暂停、左右 ±10s、Esc 分层退出
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (isEditableElement(event.target)) return
+      if (event.key === 'Escape') {
+        if (showSourceSwitch) {
+          setShowSourceSwitch(false)
+          return
+        }
+        if (typeof window !== 'undefined' && window.innerWidth <= 768 && episodePanelOpen) {
+          setEpisodePanelOpen(false)
+          return
+        }
+        if (controllerRef.current?.isFullscreen()) {
+          controllerRef.current.exitFullscreen()
+          return
+        }
+        flushLoadedProgress('flush')
+        onClose()
+        return
+      }
+      if (playerState === 'external' || playerState === 'error' || playerState === 'resolving') return
+      if (event.code === 'Space' || event.key === ' ') {
+        event.preventDefault()
+        void controllerRef.current?.togglePlay()
+      } else if (event.key === 'ArrowLeft') {
+        event.preventDefault()
+        controllerRef.current?.seekBy(-10)
+      } else if (event.key === 'ArrowRight') {
+        event.preventDefault()
+        controllerRef.current?.seekBy(10)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [episodePanelOpen, flushLoadedProgress, onClose, playerState, showSourceSwitch])
+
+  const handleClose = () => {
+    flushLoadedProgress('flush')
+    onClose()
+  }
+
+  const handleToggleShelf = async () => {
+    if (shelfBusy) return
+    setShelfBusy(true)
+    try {
+      if (inShelf) {
+        await api.removeFromBookshelf(book.details.sourceId, book.bookUrl)
+        setInShelf(false)
+        toast.info(t('shelf.removedFromShelfToast', { name: book.details.name, defaultValue: `《${book.details.name}》已移出书架` }))
+      } else {
+        await api.addToBookshelf({
+          sourceId: book.details.sourceId,
+          bookUrl: book.bookUrl,
+          name: book.details.name,
+          author: book.details.author,
+          tocUrl: book.details.tocUrl,
+          coverUrl: book.details.coverUrl,
+          bookKind: 'video',
+          alternateSources: book.details.alternateSources,
+        })
+        setInShelf(true)
+        toast.success(t('shelf.addedToShelfToast', { name: book.details.name, defaultValue: `《${book.details.name}》已加入书架` }))
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t('shelf.toggleShelfFailed', '操作书架失败'))
+    } finally {
+      setShelfBusy(false)
+    }
+  }
+
+  const handleClearProgress = async () => {
+    if (typeof window !== 'undefined') {
+      const ok = window.confirm(
+        t('video.clearProgressConfirm', '确定清空这部短剧的观看记录吗？书架收藏会保留。'),
+      )
+      if (!ok) return
+    }
+    try {
+      saverRef.current?.markCleared()
+      await api.deleteProgress(book.details.sourceId, book.bookUrl)
+      removeOfflineProgress(book.details.sourceId, book.bookUrl)
+      setResumePrompt(null)
+      setTocNotice(null)
+      if (loadedEpisodeRef.current) {
+        loadedEpisodeRef.current.currentSec = 0
+        loadedEpisodeRef.current.completed = false
+      }
+      controllerRef.current?.seekTo(0)
+      toast.success(t('video.clearProgressSuccess', '已清空观看记录'))
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t('video.clearProgressFailed', '清空观看记录失败'))
+    }
+  }
+
+  const handleRefreshToc = async () => {
+    if (refreshingToc) return
+    setRefreshingToc(true)
+    try {
+      let fresh = await api.chapters(book.details.sourceId, book.details.tocUrl, undefined, { forceRefresh: true })
+      if (fresh.length === 0 && book.bookUrl !== book.details.tocUrl) {
+        fresh = await api.chapters(book.details.sourceId, book.bookUrl, undefined, { forceRefresh: true })
+      }
+      if (fresh.length === 0) {
+        toast.warning(t('video.emptyEpisodes', '未获取到有效剧集列表'))
+        return
+      }
+      const prevChapter = book.chapters[selectedIndex]
+      const syntheticProgress: ReadingProgress | null = prevChapter
+        ? {
+            sourceId: book.details.sourceId,
+            bookUrl: book.bookUrl,
+            chapterUrl: prevChapter.url,
+            chapterIndex: prevChapter.index,
+            chapterTitle: prevChapter.title,
+            episodeId: extractEpisodeId(prevChapter.url),
+            scrollPosition: 0,
+            positionMs: Math.round(currentSec * 1000),
+            updatedAt: Date.now(),
+            bookKind: 'video',
+          }
+        : null
+      const matched = matchProgressEpisode(fresh, syntheticProgress)
+      const nextBook: OpenBook = { ...book, chapters: fresh }
+      bookRef.current = nextBook
+      setBook(nextBook)
+
+      if (matched.kind === 'matched') {
+        setTocNotice(matched.reordered ? 'reordered' : null)
+        void loadEpisode(matched.index, {
+          forceRefresh: true,
+          seekSec: Math.floor(matched.resumePositionMs / 1000),
+          autoPlay: true,
+        })
+      } else {
+        setTocNotice('removed')
+        const firstPlayable = findFirstPlayableIndex(fresh, 0)
+        if (firstPlayable >= 0) {
+          void loadEpisode(firstPlayable, { forceRefresh: true, seekSec: 0, autoPlay: true })
+        }
+      }
+      toast.success(t('video.tocRefreshed', '剧集目录已刷新'))
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t('video.tocRefreshFailed', '刷新目录失败'))
+    } finally {
+      setRefreshingToc(false)
+    }
+  }
+
+  const handleSourceSwitch = async (chosen: { result: SearchResult; chapters: Chapter[]; targetChapterIndex: number }) => {
+    try {
+      const switched = await switchBookSource(book, chosen, t('common.unknownBook', '未知书名'))
+      const nextBook: OpenBook = {
+        ...book,
+        ...switched.book,
+        bookKind: 'video',
+        details: { ...switched.book.details, bookKind: 'video' },
+      }
+      const targetIndex = findFirstPlayableIndex(nextBook.chapters, switched.targetChapterIndex)
+      bookRef.current = nextBook
+      setBook(nextBook)
+      setShowSourceSwitch(false)
+      setResumePrompt(null)
+      setTocNotice(null)
+      notifySourceSwitchFallback(
+        remapChapterAfterSourceSwitch(chosen.chapters, currentChapter?.title, selectedIndex),
+        t,
+      )
+      if (targetIndex >= 0) {
+        void loadEpisode(targetIndex, { forceRefresh: true, seekSec: 0, autoPlay: true })
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t('common.failed', '操作失败'))
+    }
+  }
+
+  const handleRateChange = (nextRate: number) => {
+    setPlaybackRate(nextRate)
+    saveVideoPlaybackRate(nextRate)
+    controllerRef.current?.setPlaybackRate(nextRate)
+  }
+
+  const handleAutoNextToggle = (checked: boolean) => {
+    setAutoNext(checked)
+    saveVideoAutoNext(checked)
+  }
+
+  const handleManualPlayAfterAutoplayBlock = async () => {
+    const res = await controllerRef.current?.play()
+    if (res === 'playing') {
+      setAutoplayBlocked(false)
+    }
+  }
+
+  const handleLocateCurrent = () => {
+    if (segments.length > 0) {
+      setActiveSegment(locateEpisodeSegment(selectedIndex, book.chapters.length, VIDEO_EPISODE_SEGMENT_SIZE))
+    }
+    if (typeof document !== 'undefined') {
+      const el = document.querySelector(`[data-video-episode-index="${selectedIndex}"]`)
+      el?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+    }
+  }
+
+  const syncLabel = useMemo(() => {
+    switch (syncState) {
+      case 'saving':
+        return t('video.syncSaving', '保存中')
+      case 'synced':
+        return lastSyncedAt ? t('video.syncSaved', '进度已同步') : ''
+      case 'offline_pending':
+        return t('video.syncOfflinePending', '离线待同步')
+      case 'error':
+        return t('video.syncFailed', '同步失败，将重试')
+      default:
+        return ''
+    }
+  }, [lastSyncedAt, syncState, t])
+
+  return (
+    <div className={`reader-workspace video-workspace theme-${theme}`}>
+      {/* 顶部栏 */}
+      <header className="video-topbar">
+        <div className="video-topbar-left">
+          <button type="button" className="video-action-btn" onClick={handleClose} aria-label={t('common.back', '返回')}>
+            <Icon name="arrowLeft" />
+            <span className="video-btn-label-desktop">{t('common.back', '返回')}</span>
+          </button>
+          <div className="video-title-stack">
+            <h2 className="video-series-title" title={book.details.name}>{book.details.name}</h2>
+            <span className="video-episode-subtitle" title={currentChapter?.title ?? ''}>
+              {currentChapter ? currentChapter.title : t('video.noEpisodeSelected', '未选择剧集')}
+            </span>
+          </div>
+        </div>
+
+        <div className="video-topbar-actions">
+          <button
+            type="button"
+            className={`video-action-btn ${inShelf ? 'active' : ''}`}
+            onClick={() => void handleToggleShelf()}
+            disabled={shelfBusy || inShelf === null}
+            title={inShelf ? t('shelf.removeFromShelf', '移出书架') : t('shelf.addToShelf', '加入书架')}
+          >
+            <Icon name={inShelf ? 'check' : 'plus'} />
+            <span className="video-btn-label-desktop">{inShelf ? t('shelf.inShelf', '已在书架') : t('shelf.addToShelf', '加入书架')}</span>
+          </button>
+
+          <button
+            type="button"
+            className="video-action-btn"
+            onClick={() => setShowSourceSwitch(true)}
+            title={t('source.switchSourceTitle', '切换书源')}
+          >
+            <Icon name="sliders" />
+            <span className="video-btn-label-desktop">{t('video.switchSource', '换源')}</span>
+          </button>
+
+          <button
+            type="button"
+            className="video-action-btn danger"
+            onClick={() => void handleClearProgress()}
+            title={t('video.clearProgress', '清空观看记录')}
+          >
+            <Icon name="trash" />
+            <span className="video-btn-label-desktop">{t('video.clearProgress', '清记录')}</span>
+          </button>
+
+          <button
+            type="button"
+            className={`video-action-btn ${episodePanelOpen ? 'active' : ''}`}
+            onClick={() => setEpisodePanelOpen(v => !v)}
+            aria-expanded={episodePanelOpen}
+            title={t('video.episodes', '选集')}
+          >
+            <Icon name="list" />
+            <span className="video-btn-label-desktop">{t('video.episodes', '选集')}</span>
+          </button>
+        </div>
+      </header>
+
+      {/* 续播 / 目录变更提示条 */}
+      {resumePrompt && (
+        <div className="video-banner" role="status">
+          <span>
+            {resumePrompt.completed
+              ? t('video.completedPrompt', { title: resumePrompt.title, defaultValue: `上次已看完「${resumePrompt.title}」` })
+              : t('video.resumePrompt', {
+                  title: resumePrompt.title,
+                  time: formatVideoTime(resumePrompt.positionMs),
+                  defaultValue: `上次观看到「${resumePrompt.title}」${formatVideoTime(resumePrompt.positionMs)}`,
+                })}
+          </span>
+          <div className="video-banner-actions">
+            {resumePrompt.completed ? (
+              <>
+                {nextPlayableIndex !== null && (
+                  <button
+                    type="button"
+                    className="primary-button"
+                    onClick={() => {
+                      setResumePrompt(null)
+                      void loadEpisode(nextPlayableIndex, { seekSec: 0, autoPlay: true })
+                    }}
+                  >
+                    {t('video.nextEpisode', '下一集')}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="subtle-button"
+                  onClick={() => {
+                    setResumePrompt(null)
+                    controllerRef.current?.seekTo(0)
+                    void controllerRef.current?.play()
+                  }}
+                >
+                  {t('video.replayEpisode', '重新播放')}
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="primary-button"
+                  onClick={() => {
+                    const sec = Math.floor(resumePrompt.positionMs / 1000)
+                    setResumePrompt(null)
+                    controllerRef.current?.seekTo(sec)
+                    void controllerRef.current?.play()
+                  }}
+                >
+                  {t('video.resumeAt', {
+                    time: formatVideoTime(resumePrompt.positionMs),
+                    defaultValue: `继续观看 ${formatVideoTime(resumePrompt.positionMs)}`,
+                  })}
+                </button>
+                <button
+                  type="button"
+                  className="subtle-button"
+                  onClick={() => {
+                    setResumePrompt(null)
+                    controllerRef.current?.seekTo(0)
+                    if (loadedEpisodeRef.current) {
+                      loadedEpisodeRef.current.currentSec = 0
+                    }
+                    flushLoadedProgress('flush')
+                    void controllerRef.current?.play()
+                  }}
+                >
+                  {t('video.restartFromBeginning', '从头播放')}
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {tocNotice && (
+        <div className="video-banner" role="status">
+          <span>
+            {tocNotice === 'removed'
+              ? t('video.episodeRemovedNotice', '上次观看的剧集已变更或下架，已为你重新定位选集（未套用旧断点）')
+              : t('video.episodeReorderedNotice', '剧集目录顺序已更新，已自动定位到上次观看的对应剧集')}
+          </span>
+          <button type="button" className="subtle-button" onClick={() => setTocNotice(null)}>
+            {t('common.close', '关闭')}
+          </button>
+        </div>
+      )}
+
+      {/* 主体：左播放区 + 右/底选集栏 */}
+      <div className="video-body">
+        <div className="video-stage-column">
+          <section className="video-player-stage" aria-label={t('video.playerRegion', '视频播放器')}>
+            <div
+              ref={artMountRef}
+              className={`video-art-mount ${fitMode === 'cover' ? 'fit-cover' : 'fit-contain'}`}
+            />
+
+            {/* 解析加载中 */}
+            {playerState === 'resolving' && (
+              <div className="video-overlay-card" role="status">
+                <h3>{t('video.resolvingTitle', '正在解析剧集地址...')}</h3>
+                <p>{currentChapter?.title ?? ''}</p>
+              </div>
+            )}
+
+            {/* 自动播放被浏览器策略拦截：明确显示大播放键，绝不死循环 play() */}
+            {autoplayBlocked && playerState !== 'error' && playerState !== 'external' && playerState !== 'resolving' && (
+              <div className="video-overlay-card" role="status">
+                <h3>{t('video.autoplayBlockedTitle', '浏览器已暂停自动播放')}</h3>
+                <p>{t('video.autoplayBlockedDesc', '点击下方按钮开始播放当前剧集。')}</p>
+                <div className="video-overlay-actions">
+                  <button
+                    type="button"
+                    className="video-autoplay-play-btn"
+                    onClick={() => void handleManualPlayAfterAutoplayBlock()}
+                  >
+                    <Icon name="play" width={18} height={18} />
+                    <span>{t('video.tapToPlay', '点击开始播放')}</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* 播完提示（末集或关闭自动连播时，绝不偷偷循环回第 1 集） */}
+            {playerState === 'ended' && (
+              <div className="video-overlay-card" role="status">
+                <h3>{nextPlayableIndex === null ? t('video.seriesEndedTitle', '已播完') : t('video.episodeEndedTitle', '本集已播完')}</h3>
+                <p>
+                  {nextPlayableIndex === null
+                    ? t('video.seriesEndedDesc', '这已是当前目录的最后一集。')
+                    : t('video.episodeEndedDesc', '当前未开启自动连播，可选择播放下一集或重播。')}
+                </p>
+                <div className="video-overlay-actions">
+                  {nextPlayableIndex !== null && (
+                    <button
+                      type="button"
+                      className="primary-button"
+                      onClick={() => void loadEpisode(nextPlayableIndex, { seekSec: 0, autoPlay: true })}
+                    >
+                      {t('video.nextEpisode', '下一集')}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="subtle-button"
+                    onClick={() => {
+                      controllerRef.current?.seekTo(0)
+                      void controllerRef.current?.play()
+                    }}
+                  >
+                    {t('video.replayEpisode', '重新播放')}
+                  </button>
+                  <button type="button" className="subtle-button" onClick={() => setEpisodePanelOpen(true)}>
+                    {t('video.episodes', '选集')}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* 网页播放器外链入口（单集/整剧区分，不伪装成站内播放） */}
+            {playerState === 'external' && externalWebpage && (
+              <div className="video-overlay-card" role="region" aria-label={t('video.externalEntry', '来源网页入口')}>
+                <h3>
+                  {externalWebpage.scope === 'series'
+                    ? t('video.externalSeriesTitle', '来源仅提供整剧网页播放器')
+                    : t('video.externalEpisodeTitle', '来源仅提供单集网页播放页')}
+                </h3>
+                <p>
+                  {externalWebpage.scope === 'series'
+                    ? t('video.externalSeriesDesc', '该来源返回的是整剧级网页入口，无法直接定位当前单集，也不会自动同步站内观看秒数。')
+                    : t('video.externalEpisodeDesc', '该来源未返回可站内直播的视频流，请在新标签页打开来源播放页观看（外部页面无法自动同步秒数）。')}
+                </p>
+                <div className="video-overlay-meta">
+                  {t('video.externalDomain', { domain: safeHostname(externalWebpage.pageUrl), defaultValue: `目标域名：${safeHostname(externalWebpage.pageUrl)}` })}
+                </div>
+                <div className="video-overlay-actions">
+                  <a
+                    href={externalWebpage.pageUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="primary-button"
+                  >
+                    {externalWebpage.scope === 'series'
+                      ? t('video.openSeriesPage', '打开整剧播放页')
+                      : t('video.openEpisodePage', '打开来源播放页')}
+                  </a>
+                  <button
+                    type="button"
+                    className="subtle-button"
+                    onClick={() => void loadEpisode(selectedIndex, { forceRefresh: true })}
+                  >
+                    {t('common.retry', '重试')}
+                  </button>
+                  <button type="button" className="subtle-button" onClick={() => setShowSourceSwitch(true)}>
+                    {t('video.switchSource', '换源')}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* 明确失败卡（始终可见、绝不静默黑屏） */}
+            {playerState === 'error' && errorView && (
+              <div className="video-overlay-card" role="alert">
+                <h3>{t('video.playErrorTitle', '当前剧集无法播放')}</h3>
+                <p>{errorView.message}</p>
+                <div className="video-overlay-actions">
+                  {errorView.retryable && (
+                    <button
+                      type="button"
+                      className="primary-button"
+                      onClick={() => void loadEpisode(selectedIndex, { forceRefresh: true, seekSec: Math.floor(currentSec) })}
+                    >
+                      {t('common.retry', '重试')}
+                    </button>
+                  )}
+                  {errorView.needsTocRefresh && (
+                    <button
+                      type="button"
+                      className="subtle-button"
+                      disabled={refreshingToc}
+                      onClick={() => void handleRefreshToc()}
+                    >
+                      {t('video.refreshEpisodes', '刷新目录')}
+                    </button>
+                  )}
+                  {errorView.needsSwitchSource && (
+                    <button type="button" className="subtle-button" onClick={() => setShowSourceSwitch(true)}>
+                      {t('video.switchSource', '换源')}
+                    </button>
+                  )}
+                  {nextPlayableIndex !== null && (
+                    <button
+                      type="button"
+                      className="subtle-button"
+                      onClick={() => void loadEpisode(nextPlayableIndex, { seekSec: 0, autoPlay: true })}
+                    >
+                      {t('video.nextEpisode', '下一集')}
+                    </button>
+                  )}
+                  <button type="button" className="subtle-button" onClick={handleClose}>
+                    {t('common.back', '返回')}
+                  </button>
+                </div>
+              </div>
+            )}
+          </section>
+
+          {/* 底部控制条：切集 / 播放暂停 / 快退快进 / 倍速 / 自动连播 / 适配 / 全屏 */}
+          <footer className="video-control-bar">
+            <div className="video-control-group">
+              <button
+                type="button"
+                className="video-action-btn"
+                disabled={prevPlayableIndex === null}
+                onClick={() => prevPlayableIndex !== null && void loadEpisode(prevPlayableIndex, { seekSec: 0, autoPlay: true })}
+                title={t('video.prevEpisode', '上一集')}
+                aria-label={t('video.prevEpisode', '上一集')}
+              >
+                <Icon name="skipBack" />
+                <span className="video-btn-label-desktop">{t('video.prevEpisode', '上一集')}</span>
+              </button>
+
+              <button
+                type="button"
+                className="video-action-btn"
+                disabled={!resolvedMedia || playerState === 'resolving' || playerState === 'external'}
+                onClick={() => void controllerRef.current?.togglePlay()}
+                title={playerState === 'playing' ? t('common.pause', '暂停') : t('video.play', '播放')}
+                aria-label={playerState === 'playing' ? t('common.pause', '暂停') : t('video.play', '播放')}
+              >
+                <Icon name={playerState === 'playing' ? 'pause' : 'play'} />
+              </button>
+
+              <button
+                type="button"
+                className="video-action-btn"
+                disabled={!resolvedMedia || playerState === 'resolving' || playerState === 'external'}
+                onClick={() => controllerRef.current?.seekBy(-10)}
+                title={t('video.seekBack10', '快退 10 秒')}
+              >
+                -10s
+              </button>
+
+              <button
+                type="button"
+                className="video-action-btn"
+                disabled={!resolvedMedia || playerState === 'resolving' || playerState === 'external'}
+                onClick={() => controllerRef.current?.seekBy(10)}
+                title={t('video.seekForward10', '快进 10 秒')}
+              >
+                +10s
+              </button>
+
+              <button
+                type="button"
+                className="video-action-btn"
+                disabled={nextPlayableIndex === null}
+                onClick={() => nextPlayableIndex !== null && void loadEpisode(nextPlayableIndex, { seekSec: 0, autoPlay: true })}
+                title={t('video.nextEpisode', '下一集')}
+                aria-label={t('video.nextEpisode', '下一集')}
+              >
+                <span className="video-btn-label-desktop">{t('video.nextEpisode', '下一集')}</span>
+                <Icon name="skipForward" />
+              </button>
+
+              <span className="video-time-readout" aria-live="off">
+                {formatVideoTime(currentSec * 1000)} / {formatVideoTime(durationSec * 1000)}
+              </span>
+              {syncLabel && (
+                <span className={`video-sync-badge ${syncState === 'offline_pending' || syncState === 'error' ? 'warn' : ''}`}>
+                  {syncLabel}
+                </span>
+              )}
+            </div>
+
+            <div className="video-control-group">
+              <label className="video-toggle-label">
+                <input
+                  type="checkbox"
+                  checked={autoNext}
+                  onChange={e => handleAutoNextToggle(e.target.checked)}
+                />
+                <span>{t('video.autoNext', '自动连播')}</span>
+              </label>
+
+              <select
+                className="video-rate-select"
+                aria-label={t('video.playbackRate', '倍速')}
+                value={playbackRate}
+                onChange={e => handleRateChange(Number(e.target.value))}
+              >
+                {VIDEO_RATE_PRESETS.map(r => (
+                  <option key={r} value={r}>{r}x</option>
+                ))}
+              </select>
+
+              <button
+                type="button"
+                className={`video-action-btn ${fitMode === 'cover' ? 'active' : ''}`}
+                onClick={() => setFitMode(m => (m === 'contain' ? 'cover' : 'contain'))}
+                title={fitMode === 'contain' ? t('video.fitContain', '完整画面') : t('video.fitCover', '铺满画面')}
+              >
+                <span>{fitMode === 'contain' ? t('video.fitContain', '完整') : t('video.fitCover', '铺满')}</span>
+              </button>
+
+              <button
+                type="button"
+                className="video-action-btn"
+                disabled={!resolvedMedia}
+                onClick={() => controllerRef.current?.toggleFullscreen()}
+                title={t('video.fullscreen', '全屏')}
+              >
+                <span>{t('video.fullscreen', '全屏')}</span>
+              </button>
+            </div>
+          </footer>
+        </div>
+
+        {/* 选集栏（桌面右侧可折叠；移动端底部抽屉） */}
+        {episodePanelOpen && (
+          <>
+            <div className="video-drawer-backdrop" onClick={() => setEpisodePanelOpen(false)} />
+            <aside className="video-episode-panel" aria-label={t('video.episodes', '选集')}>
+              <header className="video-episode-panel-header">
+                <h3>
+                  {t('video.episodesWithCount', {
+                    count: book.chapters.filter(c => !isVolumeChapter(c)).length,
+                    defaultValue: `选集（${book.chapters.filter(c => !isVolumeChapter(c)).length} 集）`,
+                  })}
+                </h3>
+                <div className="video-topbar-actions">
+                  <button
+                    type="button"
+                    className="video-action-btn"
+                    onClick={handleLocateCurrent}
+                    title={t('video.locateCurrent', '定位当前集')}
+                  >
+                    <span>{t('video.locateCurrent', '定位')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="video-action-btn"
+                    disabled={refreshingToc}
+                    onClick={() => void handleRefreshToc()}
+                    title={t('video.refreshEpisodes', '刷新目录')}
+                    aria-label={t('video.refreshEpisodes', '刷新目录')}
+                  >
+                    <Icon name="refresh" />
+                  </button>
+                  <button
+                    type="button"
+                    className="video-action-btn"
+                    onClick={() => setEpisodePanelOpen(false)}
+                    aria-label={t('common.close', '关闭')}
+                  >
+                    <Icon name="close" />
+                  </button>
+                </div>
+              </header>
+
+              {segments.length > 1 && (
+                <div className="video-episode-segments" role="tablist" aria-label={t('video.episodeRanges', '剧集分段')}>
+                  {segments.map(seg => (
+                    <button
+                      type="button"
+                      role="tab"
+                      key={seg.index}
+                      aria-selected={activeSegment === seg.index}
+                      className={`video-segment-tab ${activeSegment === seg.index ? 'active' : ''}`}
+                      onClick={() => setActiveSegment(seg.index)}
+                    >
+                      {seg.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div className="video-episode-list" role="list">
+                {visibleChapters.map(({ chapter, idx }) => {
+                  if (isVolumeChapter(chapter)) {
+                    return (
+                      <div key={`vol-${idx}-${chapter.title}`} className="video-episode-volume">
+                        {chapter.title}
+                      </div>
+                    )
+                  }
+                  const active = idx === selectedIndex
+                  return (
+                    <button
+                      type="button"
+                      key={`${chapter.url}-${idx}`}
+                      data-video-episode-index={idx}
+                      className={`video-episode-item ${active ? 'active' : ''}`}
+                      aria-current={active ? 'true' : undefined}
+                      onClick={() => {
+                        setResumePrompt(null)
+                        void loadEpisode(idx, { seekSec: 0, autoPlay: true })
+                        if (typeof window !== 'undefined' && window.innerWidth <= 768) {
+                          setEpisodePanelOpen(false)
+                        }
+                      }}
+                    >
+                      <span className="video-episode-item-title">{chapter.title}</span>
+                      {active && (
+                        <span className="video-episode-item-tag">
+                          {playerState === 'playing'
+                            ? t('video.playingNow', '播放中')
+                            : t('video.currentEpisode', '当前')}
+                        </span>
+                      )}
+                    </button>
+                  )
+                })}
+              </div>
+            </aside>
+          </>
+        )}
+      </div>
+
+      {/* 换源弹窗（复用既有统一组件，留在主题容器内） */}
+      {showSourceSwitch && (
+        <SourceSwitchModal
+          bookName={book.details.name}
+          author={book.details.author}
+          currentSourceId={book.details.sourceId}
+          currentBookUrl={book.bookUrl}
+          currentChapterTitle={currentChapter?.title}
+          currentChapterIndex={selectedIndex}
+          knownAlternateSources={book.details.alternateSources}
+          onSwitch={handleSourceSwitch}
+          onClose={() => setShowSourceSwitch(false)}
+        />
+      )}
+    </div>
+  )
+}
+
+export default VideoPlayerScreen

@@ -41,6 +41,11 @@ export const bookKey = (name: string, author?: string): string => {
   return `${cleanN}\u0000${cleanA}`
 }
 
+const normalizeSearchKind = (kind?: string): string => {
+  const k = (kind ?? '').trim().toLowerCase()
+  return k === 'comic' || k === 'audio' || k === 'video' ? k : 'novel'
+}
+
 export const groupSearchResults = (results: SearchResult[]): SearchGroup[] => {
   const groupsByKey = new Map<string, SearchGroup>()
   const titleToKnownAuthorKeys = new Map<string, string[]>()
@@ -49,17 +54,20 @@ export const groupSearchResults = (results: SearchResult[]): SearchGroup[] => {
   for (const result of results) {
     const rawCleanName = cleanTitle(result.name) || result.name.trim() || i18n.t('common.unknownBook', '未知书名')
     const rawCleanAuthor = cleanAuthor(result.author)
+    const kind = normalizeSearchKind(result.bookKind)
+    const kindSuffix = kind === 'novel' ? '' : `\u0000${kind}`
     const titleKey = rawCleanName.toLowerCase()
+    const scopedTitleKey = `${titleKey}${kindSuffix}`
 
     if (rawCleanAuthor) {
-      const key = `${titleKey}\u0000${rawCleanAuthor.toLowerCase()}`
+      const key = `${titleKey}\u0000${rawCleanAuthor.toLowerCase()}${kindSuffix}`
       let group = groupsByKey.get(key)
       if (!group) {
-        group = { key, name: rawCleanName, author: rawCleanAuthor, sources: [] }
+        group = { key, name: rawCleanName, author: rawCleanAuthor, bookKind: kind === 'novel' ? undefined : kind, sources: [] }
         groupsByKey.set(key, group)
-        const list = titleToKnownAuthorKeys.get(titleKey) ?? []
+        const list = titleToKnownAuthorKeys.get(scopedTitleKey) ?? []
         list.push(key)
-        titleToKnownAuthorKeys.set(titleKey, list)
+        titleToKnownAuthorKeys.set(scopedTitleKey, list)
       } else {
         if (group.name.includes('[') || group.name.includes('“') || group.name.length < rawCleanName.length) {
           group.name = rawCleanName
@@ -67,17 +75,17 @@ export const groupSearchResults = (results: SearchResult[]): SearchGroup[] => {
       }
       group.sources.push(result)
     } else {
-      const knownKeys = titleToKnownAuthorKeys.get(titleKey)
+      const knownKeys = titleToKnownAuthorKeys.get(scopedTitleKey)
       if (knownKeys && knownKeys.length === 1) {
         const targetGroup = groupsByKey.get(knownKeys[0])!
         targetGroup.sources.push(result)
       } else {
-        const unknownKey = `${titleKey}\u0000`
+        const unknownKey = `${titleKey}\u0000${kindSuffix}`
         let group = groupsByKey.get(unknownKey)
         if (!group) {
-          group = { key: unknownKey, name: rawCleanName, author: undefined, sources: [] }
+          group = { key: unknownKey, name: rawCleanName, author: undefined, bookKind: kind === 'novel' ? undefined : kind, sources: [] }
           groupsByKey.set(unknownKey, group)
-          titleToUnknownAuthorKey.set(titleKey, unknownKey)
+          titleToUnknownAuthorKey.set(scopedTitleKey, unknownKey)
         } else {
           if (group.name.includes('[') || group.name.includes('“') || group.name.length < rawCleanName.length) {
             group.name = rawCleanName
@@ -88,10 +96,10 @@ export const groupSearchResults = (results: SearchResult[]): SearchGroup[] => {
     }
   }
 
-  for (const [titleKey, unknownKey] of titleToUnknownAuthorKey.entries()) {
+  for (const [scopedTitleKey, unknownKey] of titleToUnknownAuthorKey.entries()) {
     const unknownGroup = groupsByKey.get(unknownKey)
     if (!unknownGroup) continue
-    const knownKeys = titleToKnownAuthorKeys.get(titleKey)
+    const knownKeys = titleToKnownAuthorKeys.get(scopedTitleKey)
     if (knownKeys && knownKeys.length === 1) {
       const targetGroup = groupsByKey.get(knownKeys[0])!
       targetGroup.sources.push(...unknownGroup.sources)

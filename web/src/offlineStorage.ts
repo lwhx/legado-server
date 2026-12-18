@@ -683,6 +683,11 @@ export interface OfflineProgressItem {
   chapterIndex: number
   scrollPosition: number
   updatedAt: number
+  chapterTitle?: string
+  positionMs?: number | null
+  bookKind?: string
+  episodeId?: string | null
+  completed?: boolean | null
 }
 
 export function enqueueOfflineProgress(progress: OfflineProgressItem): void {

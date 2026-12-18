@@ -1086,7 +1086,7 @@ fun Route.apiRoutes(
             }
             val cachedToc = database.getTocCache(request.sourceId, request.bookUrl)
                 ?: database.getTocCache(request.sourceId, request.bookUrl.removeSuffix("/toc") + "/toc")
-            if (cachedToc != null && cachedToc.isNotEmpty()) {
+            if (!request.forceRefresh && cachedToc != null && cachedToc.isNotEmpty()) {
                 call.respond(cachedToc)
                 return@post
             }
@@ -1111,12 +1111,15 @@ fun Route.apiRoutes(
                         // 与后台缓存**共用同一个**取目录实现（含 details 回退），杜绝"能读不能缓存"。
                         val chapters = resolveBookChapters(
                             database, runner, request.sourceId, request.bookUrl, source.json, book,
+                            forceRefresh = request.forceRefresh,
                         )
                         database.persistBookVariables(book)
                         chapters
                     }
                 } catch (error: Throwable) {
-                    if (fallbackFromContent.isNotEmpty()) {
+                    if (!cachedToc.isNullOrEmpty()) {
+                        cachedToc
+                    } else if (fallbackFromContent.isNotEmpty()) {
                         fallbackFromContent
                     } else {
                         throw (error as? RuleExecutionException ?: RuleExecutionException(error.message ?: "获取章节列表失败"))
@@ -3558,15 +3561,18 @@ internal suspend fun resolveBookChapters(
     sourceJson: String,
     bookContext: BookContext,
     tocUrlHint: String? = null,
+    forceRefresh: Boolean = false,
 ): List<Chapter> {
-    val cacheKeys = listOfNotNull(
-        bookUrl,
-        tocUrlHint?.takeIf { it.isNotBlank() && it != bookUrl },
-        bookUrl.removeSuffix("/toc") + "/toc",
-    ).distinct()
-    for (key in cacheKeys) {
-        val cached = database.getTocCache(sourceId, key)
-        if (!cached.isNullOrEmpty()) return cached
+    if (!forceRefresh) {
+        val cacheKeys = listOfNotNull(
+            bookUrl,
+            tocUrlHint?.takeIf { it.isNotBlank() && it != bookUrl },
+            bookUrl.removeSuffix("/toc") + "/toc",
+        ).distinct()
+        for (key in cacheKeys) {
+            val cached = database.getTocCache(sourceId, key)
+            if (!cached.isNullOrEmpty()) return cached
+        }
     }
 
     val candidates = listOfNotNull(

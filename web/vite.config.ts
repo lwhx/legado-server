@@ -98,6 +98,11 @@ export default defineConfig({
             handler: 'NetworkOnly',
           },
           {
+            urlPattern: ({ url }: { url: URL }) =>
+              url.pathname === '/api/books/video' || url.pathname.startsWith('/api/video/'),
+            handler: 'NetworkOnly',
+          },
+          {
             // 封面接口的真实路径是 /api/covers/<sha256>（见 Routes.kt 的 route("/api") + get("/covers/{key}")）。
             // 此处原先写的是 /api/book/cover —— **该路由不存在**，属于永不命中的死配置，
             // 导致封面既没被缓存、也没被显式排除，语义完全落空（SESSION-027 一并修正）。

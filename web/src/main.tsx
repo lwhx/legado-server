@@ -1,4 +1,4 @@
-import { FormEvent, useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react'
+import { FormEvent, lazy, Suspense, useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { createRoot } from 'react-dom/client'
 import { useTranslation } from 'react-i18next'
@@ -11,7 +11,7 @@ import { MangaReaderScreen } from './MangaReaderScreen'
 import { AudiobookPlayerScreen } from './AudiobookPlayerScreen'
 import { loadReaderSettings, ReaderSettings, ReaderTheme, saveReaderSettings } from './readerSettings'
 import { AppHeader } from './AppHeader'
-import { cleanAuthor, cleanTitle, defaultSearchFilters, filterSearchGroups, isExactMatch, isPopularMatch, SearchFilters, SearchGroup, SortMode } from './searchFilters'
+import { cleanAuthor, cleanTitle, defaultSearchFilters, filterSearchGroups, isExactMatch, isPopularMatch, SearchFilters, SearchGroup, SortMode, stripSearchPrefix } from './searchFilters'
 import { groupSearchResults, searchStore, SourceChoice, SourceChoiceStatus, useSearchStore } from './searchStore'
 import { SourceSwitchModal } from './SourceSwitchModal'
 import { GlobalSearchModal } from './GlobalSearchModal'
@@ -40,7 +40,10 @@ import { isLocalBook } from './localBook'
 import { describeShelfRemovePrompt, extractLocalLibraryBookId, isLocalLibraryBook } from './localBook'
 import { PwaManager } from './PwaManager'
 import { ErrorBoundary } from './ErrorBoundary'
-import { clearOfflineBook, flushOfflineProgress } from './offlineStorage'
+import { clearOfflineBook, flushOfflineProgress, removeOfflineProgress } from './offlineStorage'
+import { findFirstPlayableIndex, isVolumeChapter, matchProgressEpisode } from './videoProgress'
+
+const LazyVideoPlayerScreen = lazy(() => import('./VideoPlayerEntry'))
 import { ClearCacheScope, stepsForScope } from './shelfClearCache'
 import { SHELF_MODAL_SHELF, shelfModalReducer } from './shelfModalStack'
 import { SHELF_PAGE_SIZE, shelfPageView, pageSlice, nextPageTarget, prevPageTarget, pageResetNeeded } from './shelfPaging'
@@ -264,6 +267,16 @@ function BookDetailModal({
 
   const latestChapter = book.chapters.at(-1)
   const availableSources = choices.length
+  const isVideo = (book.bookKind || book.details.bookKind) === 'video'
+  const playableEpisodeCount = useMemo(
+    () => (isVideo ? book.chapters.filter(c => !isVolumeChapter(c)).length : book.chapters.length),
+    [book.chapters, isVideo],
+  )
+  const safeResumeIndex = useMemo(() => {
+    if (!isVideo) return resumeIndex
+    const found = findFirstPlayableIndex(book.chapters, resumeIndex)
+    return found >= 0 ? found : resumeIndex
+  }, [book.chapters, isVideo, resumeIndex])
 
   const runInspection = useCallback((forceRefresh = false) => {
     abortControllerRef.current?.abort()
@@ -351,6 +364,7 @@ function BookDetailModal({
           author: book.details.author,
           tocUrl: book.details.tocUrl,
           coverUrl: fallbackCover || undefined,
+          bookKind: book.bookKind || book.details.bookKind,
           alternateSources: choices.map(c => c.result).filter(s => s.sourceId !== book.details.sourceId || s.bookUrl !== book.bookUrl),
         })
         setInShelf(true)
@@ -416,11 +430,18 @@ function BookDetailModal({
               <div className="book-detail-cover-placeholder">{book.details.name.slice(0, 1)}</div>
             )}
             <div className="book-detail-info">
-              <span className="section-kicker">{t('shelf.bookDetail', '书籍详情')}</span>
+              <span className="section-kicker">
+                {isVideo ? t('video.seriesDetail', '短剧 / 视频详情') : t('shelf.bookDetail', '书籍详情')}
+                {isVideo && <span className="result-badge result-badge-video" style={{ marginLeft: 8 }}>{t('shelf.videoTag', '短剧')}</span>}
+              </span>
               <h2>{book.details.name}</h2>
               <p>{book.details.author || t('common.unknownAuthor', '未知作者')}</p>
               <div className="book-detail-stats">
-                <span>{t('reader.totalChapters', { count: book.chapters.length, defaultValue: `${book.chapters.length} 章` })}</span>
+                <span>
+                  {isVideo
+                    ? t('video.totalEpisodes', { count: playableEpisodeCount, defaultValue: `共 ${playableEpisodeCount} 集` })
+                    : t('reader.totalChapters', { count: book.chapters.length, defaultValue: `${book.chapters.length} 章` })}
+                </span>
                 <span>{t('library.availableSourcesCount', { count: availableSources || 1, defaultValue: `${availableSources || 1} 个可用书源` })}</span>
                 {latestChapter && <span>{t('library.latestChapterWithTitle', { title: latestChapter.title, defaultValue: `最新：${latestChapter.title}` })}</span>}
               </div>
@@ -437,11 +458,13 @@ function BookDetailModal({
               <Icon name="book" />
               <span>{inShelf ? t('shelf.inShelf', '已在书架') : t('shelf.addToShelf', '加入书架')}</span>
             </button>
-            <button className="primary-button read-btn" disabled={loading || Boolean(error)} onClick={() => handleOpenReader(resumeIndex)}>
-              {book.progress ? t('shelf.continueReading', '继续阅读') : t('shelf.startReading', '开始阅读')}
-              <Icon name="arrowRight" />
+            <button type="button" className="primary-button read-btn" disabled={loading || Boolean(error)} onClick={() => handleOpenReader(safeResumeIndex)}>
+              {isVideo
+                ? (book.progress ? t('video.continueWatching', '继续观看') : t('video.playNow', '立即播放'))
+                : (book.progress ? t('shelf.continueReading', '继续阅读') : t('shelf.startReading', '开始阅读'))}
+              <Icon name={isVideo ? 'play' : 'arrowRight'} />
             </button>
-            <button className="subtle-button close-btn" onClick={handleClose} aria-label={t('common.close', '关闭')}>
+            <button type="button" className="subtle-button close-btn" onClick={handleClose} aria-label={t('common.close', '关闭')}>
               <Icon name="close" />
             </button>
           </div>
@@ -481,23 +504,39 @@ function BookDetailModal({
 
           <div className="book-detail-section">
             <div className="book-detail-section-title">
-              <span>{t('reader.previewToc', '目录预览')}</span>
-              <small>{t('reader.totalChapters', { count: book.chapters.length, defaultValue: `共 ${book.chapters.length} 章` })}</small>
+              <span>{isVideo ? t('video.episodes', '选集') : t('reader.previewToc', '目录预览')}</span>
+              <small>
+                {isVideo
+                  ? t('video.totalEpisodes', { count: playableEpisodeCount, defaultValue: `共 ${playableEpisodeCount} 集` })
+                  : t('reader.totalChapters', { count: book.chapters.length, defaultValue: `共 ${book.chapters.length} 章` })}
+              </small>
             </div>
             <div className="preview-chapters">
-              {book.chapters.slice(0, 16).map(item => (
-                <button
-                  className={item.index === resumeIndex ? 'resume-chapter' : ''}
-                  key={item.url}
-                  onClick={() => handleOpenReader(item.index)}
-                >
-                  <span>{item.title}</span>
-                  {item.index === resumeIndex && book.progress && <small>{t('shelf.lastReadTag', '上次阅读')}</small>}
-                </button>
-              ))}
+              {book.chapters.slice(0, 16).map(item => {
+                const volume = isVideo && isVolumeChapter(item)
+                return (
+                  <button
+                    type="button"
+                    className={item.index === safeResumeIndex && !volume ? 'resume-chapter' : ''}
+                    key={`${item.url}-${item.index}`}
+                    disabled={volume}
+                    onClick={() => { if (!volume) handleOpenReader(item.index) }}
+                  >
+                    <span>{item.title}</span>
+                    {volume && <small>{t('video.volumeTag', '分卷')}</small>}
+                    {!volume && item.index === safeResumeIndex && book.progress && (
+                      <small>{isVideo ? t('video.lastWatchedTag', '上次观看') : t('shelf.lastReadTag', '上次阅读')}</small>
+                    )}
+                  </button>
+                )
+              })}
             </div>
             {book.chapters.length > 16 && (
-              <p className="chapter-count">{t('reader.previewTocMore', { count: book.chapters.length, defaultValue: `共 ${book.chapters.length} 章，进入阅读器查看完整目录` })}</p>
+              <p className="chapter-count">
+                {isVideo
+                  ? t('video.previewEpisodesMore', { count: playableEpisodeCount, defaultValue: `共 ${playableEpisodeCount} 集，进入播放器查看完整选集` })
+                  : t('reader.previewTocMore', { count: book.chapters.length, defaultValue: `共 ${book.chapters.length} 章，进入阅读器查看完整目录` })}
+              </p>
             )}
           </div>
           </>}
@@ -1042,7 +1081,7 @@ function SourcesPage({ selected, onSelect, onSourcesChange }: { selected: Source
 }
 
 function HighlightText({ text, keyword }: { text: string; keyword: string }) {
-  const cleanK = cleanTitle(keyword).trim()
+  const cleanK = cleanTitle(stripSearchPrefix(keyword)).trim()
   if (!cleanK || !text) return <>{text}</>
 
   const escaped = cleanK.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -1217,6 +1256,9 @@ function LibraryPage({ sources, onOpen }: { sources: SourceSummary[]; onOpen: (b
                     <span className="result-main-info">
                       <div className="result-title-row">
                         <strong><HighlightText text={group.name} keyword={search.keyword} /></strong>
+                        {group.bookKind === 'video' && <span className="result-badge result-badge-video">{t('shelf.videoTag', '短剧')}</span>}
+                        {group.bookKind === 'comic' && <span className="result-badge result-badge-comic">{t('shelf.comicTag', '漫画')}</span>}
+                        {group.bookKind === 'audio' && <span className="result-badge result-badge-audio">{t('shelf.audioTag', '听书')}</span>}
                         {isExact && <span className="result-badge result-badge-exact">{t('library.exactMatch', '精准匹配')}</span>}
                         {isPopular && <span className="result-badge result-badge-popular">{t('library.sourcesBadge', '{{count}} 源', { count: group.sources.length })}</span>}
                       </div>
@@ -1872,6 +1914,7 @@ function BookManageModal({
   const isCaching = item.cacheState === 'caching'
   const isReady = item.cacheState === 'ready'
   const isFailed = item.cacheState === 'failed'
+  const isVideo = item.bookKind === 'video'
   const percent = Math.min(100, Math.round((item.cachedChapters / Math.max(1, item.totalChapters || 1)) * 100))
 
   // ESC ≡ 点遮罩 ≡ 关闭一级（回书架）。二级有自己的 ESC（只退一级），
@@ -1910,7 +1953,19 @@ function BookManageModal({
           <div className="manage-sheet-info">
             <h3>{item.name}</h3>
             <p>{item.author || t('common.unknownAuthor', '未知作者')}</p>
-            <small>{item.completed ? t('shelf.completed', '已读完') : item.chapterIndex === undefined ? t('shelf.justAdded', '刚加入书架') : t('shelf.readingProgress', '读至：{{chapter}}', { chapter: t('shelf.chapterAt', '第 {{count}} 章', { count: item.chapterIndex + 1 }) })}</small>
+            <small>
+              {isVideo
+                ? (item.completed
+                  ? t('video.watchedAll', '已看完')
+                  : item.chapterIndex === undefined
+                    ? t('shelf.justAdded', '刚加入书架')
+                    : t('video.watchingProgress', '观看至：{{episode}}', { episode: t('video.episodeAt', '第 {{count}} 集', { count: item.chapterIndex + 1 }) }))
+                : (item.completed
+                  ? t('shelf.completed', '已读完')
+                  : item.chapterIndex === undefined
+                    ? t('shelf.justAdded', '刚加入书架')
+                    : t('shelf.readingProgress', '读至：{{chapter}}', { chapter: t('shelf.chapterAt', '第 {{count}} 章', { count: item.chapterIndex + 1 }) }))}
+            </small>
           </div>
           <button className="subtle-button close-btn" onClick={onClose} aria-label={t('common.close', '关闭')}><Icon name="close" /></button>
         </header>
@@ -1965,10 +2020,8 @@ function BookManageModal({
             </button>
           )}
 
-          {/* 「离线缓存全本 / 重新缓存 / 重试离线缓存」对本地书**整段不渲染**（issue #66 用户原话：
-              「缓存按钮也不该有」）。原因是本地书正文就是用户上传文件解析后落库的那份，
-              没有"抓取"这一步 —— 摆一个永远无事可做的缓存按钮只会误导。 */}
-          {!isLocalBook(item) && (
+          {/* 「离线缓存全本 / 重新缓存 / 重试离线缓存」对本地书与视频/短剧**整段不渲染**。 */}
+          {!isLocalBook(item) && !isVideo && (
             isCaching ? (
               <div className="manage-cache-box">
                 <div className="manage-cache-info-row">
@@ -1995,7 +2048,9 @@ function BookManageModal({
             )
           )}
 
+          {!isVideo && (
           <button
+            type="button"
             className={`manage-action-row ${recleaning ? 'is-loading' : ''}`}
             disabled={recleaning}
             aria-busy={recleaning}
@@ -2022,6 +2077,7 @@ function BookManageModal({
             </div>
             {recleaning ? <ButtonSpinner size={14} /> : <Icon name="arrowRight" />}
           </button>
+          )}
 
           {/* 本地书专用：解析器缺陷修复之后，老书需要按留存的原文件重新解析才能拿到分段正文。
               线上书源的书走不到这里（它们的正文是即时抓取的，不涉及解析器版本）。 */}
@@ -2107,7 +2163,32 @@ function BookManageModal({
               进度与封面都不动。
               本地书（issue #66 用户原话：「本地书根本不要有清除缓存的按钮」）**整行不渲染**：
               它的正文只能从留存的原文件重新解析得到，不存在"清掉再下载"这条路径。 */}
-          {!isLocalBook(item) && (
+          {isVideo && (
+            <button
+              type="button"
+              className="manage-action-row"
+              onClick={async () => {
+                if (!confirm(t('video.clearProgressConfirm', '确定清空这部短剧的观看记录吗？书架收藏会保留。'))) return
+                try {
+                  await api.deleteProgress(item.sourceId, item.bookUrl)
+                  removeOfflineProgress(item.sourceId, item.bookUrl)
+                  toast.success(t('video.clearProgressSuccess', '已清空观看记录'))
+                  onUpdateInfo({ ...item, chapterIndex: undefined, scrollPosition: undefined })
+                } catch (err) {
+                  toast.error(err instanceof Error ? err.message : t('video.clearProgressFailed', '清空观看记录失败'))
+                }
+              }}
+            >
+              <div className="action-icon"><Icon name="refresh" /></div>
+              <div className="action-text">
+                <strong>{t('video.clearProgress', '清空观看记录')}</strong>
+                <small>{t('video.clearProgressDesc', '仅清除播放集数与时间点，保留书架收藏')}</small>
+              </div>
+              <Icon name="arrowRight" />
+            </button>
+          )}
+
+          {!isLocalBook(item) && !isVideo && (
             <button className="manage-action-row danger" onClick={() => onClearCache()}>
               <div className="action-icon"><Icon name="trash" /></div>
               <div className="action-text">
@@ -3273,7 +3354,17 @@ function ShelfPage({ onOpen, theme }: { onOpen: (item: BookshelfItem, jump?: Boo
                   <p className="shelf-card-author">{item.author || t('common.unknownAuthor', '未知作者')}</p>
                   <div className="shelf-card-meta">
                     <span className={`shelf-meta-chapter ${item.completed ? 'completed' : ''}`}>
-                      {item.completed ? t('shelf.completed', '已读完') : item.chapterIndex === undefined ? t('shelf.justAdded', '刚加入书架') : t('shelf.chapterAt', '第 {{count}} 章', { count: item.chapterIndex + 1 })}
+                      {item.bookKind === 'video'
+                        ? (item.completed
+                          ? t('video.watchedAll', '已看完')
+                          : item.chapterIndex === undefined
+                            ? t('shelf.justAdded', '刚加入书架')
+                            : t('video.episodeAt', '第 {{count}} 集', { count: item.chapterIndex + 1 }))
+                        : (item.completed
+                          ? t('shelf.completed', '已读完')
+                          : item.chapterIndex === undefined
+                            ? t('shelf.justAdded', '刚加入书架')
+                            : t('shelf.chapterAt', '第 {{count}} 章', { count: item.chapterIndex + 1 }))}
                     </span>
                     {item.groupName && (
                       <span className="shelf-card-group-tag" title={item.groupName}>
@@ -3287,7 +3378,13 @@ function ShelfPage({ onOpen, theme }: { onOpen: (item: BookshelfItem, jump?: Boo
                 {!batchMode && (
                   <div className="shelf-card-footer">
                     <button type="button" className="shelf-btn-read" onClick={() => onOpen(item)}>
-                      {item.completed ? t('shelf.reRead', '重新阅读') : t('shelf.continueReading', '继续阅读')}
+                      {item.bookKind === 'video'
+                        ? (item.completed
+                          ? t('video.rewatch', '重新观看')
+                          : item.chapterIndex === undefined
+                            ? t('video.playNow', '立即播放')
+                            : t('video.continueWatching', '继续观看'))
+                        : (item.completed ? t('shelf.reRead', '重新阅读') : t('shelf.continueReading', '继续阅读'))}
                     </button>
                     <button
                       type="button"
@@ -3552,6 +3649,8 @@ function App() {
   const { t } = useTranslation()
   const [ready, setReady] = useState(false)
   const [authenticated, setAuthenticated] = useState(false)
+  const [videoEnabled, setVideoEnabled] = useState(true)
+  const pageScrollRef = useRef<Partial<Record<Page, number>>>({})
   const [settings, setSettings] = useState<ReaderSettings>(loadReaderSettings)
   /**
    * 开书快照只解析一次：`reader` 与初始 `page` 都要用它决定「能不能恢复到 #reader」。
@@ -3604,7 +3703,18 @@ function App() {
   useEffect(() => {
     const handleOnline = () => {
       void flushOfflineProgress(async (item) => {
-        await api.saveProgress(item.sourceId, item.bookUrl, item.chapterUrl, item.chapterIndex, item.scrollPosition)
+        await api.saveProgress(
+          item.sourceId,
+          item.bookUrl,
+          item.chapterUrl,
+          item.chapterIndex,
+          item.scrollPosition,
+          item.chapterTitle,
+          item.positionMs ?? undefined,
+          item.bookKind,
+          item.episodeId ?? undefined,
+          item.completed ?? undefined,
+        )
       })
     }
     window.addEventListener('online', handleOnline)
@@ -3615,6 +3725,7 @@ function App() {
     void api.session().then(async result => {
       setAuthenticated(result.authenticated)
       setCsrfToken(result.csrfToken ?? null)
+      setVideoEnabled(result.videoEnabled !== false)
       if (result.authenticated) {
         void api.sources().then(setSources).catch(() => undefined)
         try {
@@ -3686,6 +3797,9 @@ function App() {
     // ⇒ 返回书架后该书的封面永久消失（实测 2026-10-03 已因此丢掉 2 本书的封面）。
     // 开书 ≠ 加入书架；封面只在「导入 / 加入书架 / 手动修改」三种时机获取，
     // 读者想加书架请用阅读器里的「加书架」按钮或书库/搜索页的加入动作。
+    if (typeof window !== 'undefined' && origin !== 'reader') {
+      pageScrollRef.current[origin] = window.scrollY
+    }
     const value = bookmark ? { book, index, bookmark } : { book, index }
     setReader(value)
     setReaderReturnPage(origin)
@@ -3717,7 +3831,9 @@ function App() {
 
     try {
       const [initialChapters, progress] = await Promise.all([
-        api.chapters(safeDetails.sourceId, safeDetails.tocUrl),
+        item.bookKind === 'video'
+          ? api.chapters(safeDetails.sourceId, safeDetails.tocUrl, undefined, { forceRefresh: true })
+          : api.chapters(safeDetails.sourceId, safeDetails.tocUrl),
         api.progress(safeDetails.sourceId, item.bookUrl).catch(() => undefined),
       ])
       /*
@@ -3736,22 +3852,30 @@ function App() {
         chapters = await api.chapters(safeDetails.sourceId, item.bookUrl).catch(() => chapters)
       }
 
-      // 与手机端 bookProgress 文件夹合并：取「数据库」与「进度文件」中较新的一份。
-      // 失败（文件夹不存在/网络异常）时静默退回数据库进度，绝不影响开书。
+      // 与手机端 bookProgress 文件夹合并：视频/短剧跳过小说进度文件合并，直接以数据库为准。
       let mergedProgress = progress
-      try {
-        const merged = await api.mergeProgress({
-          sourceId: safeDetails.sourceId,
-          bookUrl: item.bookUrl,
-          chapters,
-          bookKind: item.bookKind,
-        })
-        if (merged?.progress) mergedProgress = merged.progress
-      } catch {
-        // 忽略：进度文件同步是增强能力，不是开书的前置条件
+      if (item.bookKind !== 'video') {
+        try {
+          const merged = await api.mergeProgress({
+            sourceId: safeDetails.sourceId,
+            bookUrl: item.bookUrl,
+            chapters,
+            bookKind: item.bookKind,
+          })
+          if (merged?.progress) mergedProgress = merged.progress
+        } catch {
+          // 忽略：进度文件同步是增强能力，不是开书的前置条件
+        }
       }
 
-      const resumeIdx = mergedProgress?.chapterIndex ?? item.chapterIndex ?? 0
+      const resumeIdx = item.bookKind === 'video'
+        ? (() => {
+            const matched = matchProgressEpisode(chapters, mergedProgress)
+            if (matched.kind === 'matched') return matched.index
+            const fallback = findFirstPlayableIndex(chapters, mergedProgress?.chapterIndex ?? item.chapterIndex ?? 0)
+            return fallback >= 0 ? fallback : 0
+          })()
+        : (mergedProgress?.chapterIndex ?? item.chapterIndex ?? 0)
       /*
        * 从「书签」页点进来时，直接开到那条书签所在的章节。
        *
@@ -3856,6 +3980,7 @@ function App() {
         <PwaManager />
         <Login onLogin={() => {
           setAuthenticated(true)
+          void api.session().then(res => setVideoEnabled(res.videoEnabled !== false)).catch(() => undefined)
           void api.sources().then(setSources).catch(() => undefined)
           void api.getLocale().then(locRes => {
             if (locRes?.locale) void changeAppLanguage(normalizeLocale(locRes.locale))
@@ -3871,7 +3996,41 @@ function App() {
       // 因此放在这里而不是各个按钮的回调里，避免漏掉某条退出路径。
       // 同样无条件上报，服务端按开关决定是否写盘；失败静默（用户此时在离开，无从提示）。
       void api.autoExportBackup('book').catch(() => undefined)
-      navigate(readerReturnPage)
+      const returnPage = readerReturnPage
+      const savedScroll = pageScrollRef.current[returnPage] ?? 0
+      navigate(returnPage)
+      if (typeof window !== 'undefined' && savedScroll > 0) {
+        requestAnimationFrame(() => window.scrollTo(0, savedScroll))
+      }
+    }
+    // 视频 / 短剧走独立的惰性加载播放器屏幕：严禁进入文本阅读器与小说进度文件同步。
+    if (reader.book.bookKind === 'video') {
+      if (!videoEnabled) {
+        return (
+          <div className={`app-shell theme-${settings.theme}`}>
+            <ToastContainer />
+            <main className="app-loading" role="status">
+              <div style={{ maxWidth: 420, padding: 24, display: 'grid', gap: 12, textAlign: 'center' }}>
+                <h2>{t('video.disabledTitle', '视频播放功能当前已关闭')}</h2>
+                <p>{t('video.disabledDesc', '管理员已关闭视频/短剧播放开关，不会改写或删除你原有的书架条目与观看进度。开启后可随时继续观看。')}</p>
+                <div>
+                  <button type="button" className="primary-button" onClick={closeReader}>
+                    {t('common.back', '返回')}
+                  </button>
+                </div>
+              </div>
+            </main>
+          </div>
+        )
+      }
+      return (
+        <div className={`app-shell theme-${settings.theme}`}>
+          <ToastContainer />
+          <Suspense fallback={<main className={`app-loading theme-${settings.theme}`}><span>{t('video.loadingPlayer', '正在加载视频播放器...')}</span></main>}>
+            <LazyVideoPlayerScreen openBook={reader.book} startIndex={reader.index} onClose={closeReader} theme={settings.theme} />
+          </Suspense>
+        </div>
+      )
     }
     // 漫画（图片书源）走独立的阅读器：没有可朗读文本、没有替换净化、
     // 但需要纵向瀑布 + 按图片序号的进度语义（见方案 E 的 E9/E10）。
