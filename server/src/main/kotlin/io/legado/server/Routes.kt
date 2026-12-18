@@ -2724,13 +2724,15 @@ fun Route.apiRoutes(
                 CoverBookRef(book.name, book.sourceId, book.bookUrl),
             )
             val source = database.getSource(book.sourceId)
-            val bookKind = BookKind.resolve(book.bookKind, book.bookUrl, source?.json, activeVideoProxy.effectiveVerifiedVideoChannels())
+            val oldKind = database.rawBookKind(request.oldSourceId, request.oldBookUrl)
+            val effectiveKindHint = book.bookKind?.trim()?.takeIf { it.isNotEmpty() } ?: oldKind
+            val bookKind = BookKind.resolve(effectiveKindHint, book.bookUrl, source?.json, activeVideoProxy.effectiveVerifiedVideoChannels())
             val bookWithKind = book.copy(bookKind = bookKind)
             bookCache.cancel(request.oldSourceId, request.oldBookUrl)
             val (item, orphan) = database.switchBookshelf(request.oldSourceId, request.oldBookUrl, bookWithKind, cover, request.alternateSources)
             orphan?.let(coverCache::delete)
             activeVideoResolver.invalidateAll()
-            if (BookKind.from(bookKind) == BookKind.NOVEL) {
+            if (BookKind.from(item.bookKind) == BookKind.NOVEL) {
                 bookCache.enqueue(CachedBookRequest(book.sourceId, book.bookUrl, book.tocUrl))
             }
             call.respond(item)
@@ -2938,15 +2940,32 @@ fun Route.apiRoutes(
             // 若该作品已执行「清空阅读/观看记录」，拦截清空前缓存的旧设备离线进度补传，避免旧记录死灰复燃
             if (resetAt > 0L && progress.updatedAt in 1L..resetAt) {
                 val existing = database.getProgress(progress.sourceId, progress.bookUrl)
-                call.respond(
-                    existing ?: progress.copy(
-                        chapterIndex = 0,
-                        scrollPosition = 0.0,
-                        positionMs = if (progress.positionMs != null) 0L else null,
-                        completed = if (progress.completed != null) false else null,
-                        updatedAt = resetAt,
-                    ),
-                )
+                if (BookKind.from(progress.bookKind) == BookKind.VIDEO) {
+                    val hist = database.getVideoWatchHistory(progress.sourceId, progress.bookUrl)
+                    call.respond(
+                        (existing ?: progress.copy(
+                            chapterIndex = 0,
+                            scrollPosition = 0.0,
+                            positionMs = 0L,
+                            completed = false,
+                            updatedAt = resetAt,
+                        )).copy(
+                            revision = hist.currentRevision,
+                            resetRevision = hist.resetRevision,
+                            resetRejected = true,
+                        ),
+                    )
+                } else {
+                    call.respond(
+                        existing ?: progress.copy(
+                            chapterIndex = 0,
+                            scrollPosition = 0.0,
+                            positionMs = if (progress.positionMs != null) 0L else null,
+                            completed = if (progress.completed != null) false else null,
+                            updatedAt = resetAt,
+                        ),
+                    )
+                }
                 return@put
             }
             if (BookKind.from(progress.bookKind) == BookKind.VIDEO) {
@@ -2955,13 +2974,19 @@ fun Route.apiRoutes(
                 } else {
                     progress
                 }
-                when (val result = database.saveVideoProgressVersioned(effectiveVideo, minUpdatedAt = if (resetAt > 0L) resetAt + 1L else 0L)) {
+                when (
+                    val result = database.saveVideoProgressVersioned(
+                        effectiveVideo,
+                        minUpdatedAt = if (resetAt > 0L) resetAt + 1L else 0L,
+                        resetAt = resetAt,
+                    )
+                ) {
                     is Database.VideoProgressSaveResult.Saved -> {
                         call.respond(result.progress)
                     }
                     is Database.VideoProgressSaveResult.RejectedReset -> {
                         call.respond(
-                            result.serverProgress ?: effectiveVideo.copy(
+                            (result.serverProgress ?: effectiveVideo.copy(
                                 chapterIndex = 0,
                                 scrollPosition = 0.0,
                                 positionMs = 0L,
@@ -2969,6 +2994,10 @@ fun Route.apiRoutes(
                                 revision = result.currentRevision,
                                 resetRevision = result.resetRevision,
                                 updatedAt = resetAt,
+                            )).copy(
+                                revision = result.currentRevision,
+                                resetRevision = result.resetRevision,
+                                resetRejected = true,
                             ),
                         )
                     }

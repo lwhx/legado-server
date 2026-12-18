@@ -143,6 +143,29 @@ export function stopOtherMediaPlayback(currentVideo?: HTMLVideoElement | null): 
   }
 }
 
+export interface VideoPlayingInfo {
+  currentSec: number
+  durationSec: number
+  readyState: number
+  videoWidth: number
+  videoHeight: number
+  initialSeekPending: boolean
+  playbackCycleId: number
+}
+
+export interface VideoTimeUpdateInfo {
+  readyState: number
+  videoWidth: number
+  videoHeight: number
+  initialSeekPending: boolean
+  paused: boolean
+}
+
+export interface VideoSeekedInfo {
+  programmatic: boolean
+  initialSeekCompleted: boolean
+}
+
 export interface VideoMountOptions {
   container: HTMLDivElement
   playUrl: string
@@ -151,12 +174,12 @@ export interface VideoMountOptions {
   initialSeekSec?: number
   autoPlay?: boolean
   onMetadata?: (durationSec: number, width: number, height: number) => void
-  onPlaying?: () => void
+  onPlaying?: (info: VideoPlayingInfo) => void
   onPaused?: () => void
   onBuffering?: () => void
-  onTimeUpdate?: (currentSec: number, durationSec: number) => void
-  onSeeked?: (currentSec: number, durationSec: number) => void
-  onEnded?: () => void
+  onTimeUpdate?: (currentSec: number, durationSec: number, info: VideoTimeUpdateInfo) => void
+  onSeeked?: (currentSec: number, durationSec: number, info: VideoSeekedInfo) => void
+  onEnded?: (info: { playbackCycleId: number }) => void
   onAutoplayBlocked?: () => void
   onPipChange?: (inPip: boolean) => void
   onError?: (err: VideoMediaErrorInfo) => void
@@ -174,11 +197,19 @@ export class VideoPlaybackController {
   private cleanupListeners: Array<() => void> = []
   private generation = 0
   private destroyed = false
+  private programmaticSeeksInFlight = 0
+  private initialSeekPending = false
+  private endedEmittedForCycle = false
+  private currentCycleId = 0
 
   async mount(options: VideoMountOptions): Promise<void> {
     if (this.destroyed) return
     this.teardownMedia()
     const myGen = ++this.generation
+    this.programmaticSeeksInFlight = 0
+    this.initialSeekPending = (options.initialSeekSec ?? 0) > 0.25
+    this.endedEmittedForCycle = false
+    this.currentCycleId += 1
 
     const [{ default: ArtplayerCtor }, hlsModule] = await Promise.all([
       import('artplayer'),
@@ -201,7 +232,6 @@ export class VideoPlaybackController {
     // 清空挂载点，避免 StrictMode 或切集残留旧 DOM
     options.container.innerHTML = ''
     let initialSeekApplied = false
-    let endedEmitted = false
     let mediaRecoveryAttempts = 0
     let wantAutoPlay = options.autoPlay !== false
     let autoPlayInFlight = false
@@ -322,15 +352,25 @@ export class VideoPlaybackController {
     const applyInitialSeekIfNeeded = () => {
       if (initialSeekApplied) return
       const target = options.initialSeekSec ?? 0
-      if (target > 0 && Number.isFinite(videoEl.duration) && videoEl.duration > 0) {
+      if (target <= 0.25) {
+        initialSeekApplied = true
+        this.initialSeekPending = false
+        return
+      }
+      if (Number.isFinite(videoEl.duration) && videoEl.duration > 0) {
         initialSeekApplied = true
         const clamped = Math.min(target, Math.max(0, videoEl.duration - 1))
-        if (clamped > 0.25) {
+        if (clamped > 0.25 && Math.abs((videoEl.currentTime || 0) - clamped) > 0.05) {
+          this.initialSeekPending = true
+          this.programmaticSeeksInFlight += 1
           try {
             videoEl.currentTime = clamped
           } catch {
-            // ignore seek failure before buffered
+            this.programmaticSeeksInFlight = Math.max(0, this.programmaticSeeksInFlight - 1)
+            this.initialSeekPending = false
           }
+        } else {
+          this.initialSeekPending = false
         }
       }
     }
@@ -352,9 +392,24 @@ export class VideoPlaybackController {
     bind('playing', () => {
       if (myGen !== this.generation || this.destroyed) return
       wantAutoPlay = false
-      endedEmitted = false
+      const cur = Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : 0
+      const dur = Number.isFinite(videoEl.duration) ? videoEl.duration : 0
+      // V6：仅当上一轮已播完且确实已回到片尾之前开始新一轮播放时，才开启新播放周期并允许重新响应 ended；
+      // 缓冲恢复或片尾重复触发绝不误重置去重状态。
+      if (this.endedEmittedForCycle && !videoEl.ended && (dur <= 0 || cur < Math.max(0, dur - 0.5))) {
+        this.endedEmittedForCycle = false
+        this.currentCycleId += 1
+      }
       stopOtherMediaPlayback(videoEl)
-      options.onPlaying?.()
+      options.onPlaying?.({
+        currentSec: cur,
+        durationSec: dur,
+        readyState: videoEl.readyState,
+        videoWidth: videoEl.videoWidth || 0,
+        videoHeight: videoEl.videoHeight || 0,
+        initialSeekPending: this.initialSeekPending,
+        playbackCycleId: this.currentCycleId,
+      })
     })
 
     bind('pause', () => {
@@ -373,20 +428,34 @@ export class VideoPlaybackController {
       if (myGen !== this.generation || this.destroyed) return
       const cur = Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : 0
       const dur = Number.isFinite(videoEl.duration) ? videoEl.duration : 0
-      options.onTimeUpdate?.(cur, dur)
+      options.onTimeUpdate?.(cur, dur, {
+        readyState: videoEl.readyState,
+        videoWidth: videoEl.videoWidth || 0,
+        videoHeight: videoEl.videoHeight || 0,
+        initialSeekPending: this.initialSeekPending,
+        paused: videoEl.paused,
+      })
     })
 
     bind('seeked', () => {
       if (myGen !== this.generation || this.destroyed) return
       const cur = Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : 0
       const dur = Number.isFinite(videoEl.duration) ? videoEl.duration : 0
-      options.onSeeked?.(cur, dur)
+      const wasInitial = this.initialSeekPending
+      const programmatic = this.programmaticSeeksInFlight > 0 || wasInitial
+      if (this.programmaticSeeksInFlight > 0) {
+        this.programmaticSeeksInFlight -= 1
+      }
+      if (wasInitial) {
+        this.initialSeekPending = false
+      }
+      options.onSeeked?.(cur, dur, { programmatic, initialSeekCompleted: wasInitial })
     })
 
     bind('ended', () => {
-      if (myGen !== this.generation || this.destroyed || endedEmitted) return
-      endedEmitted = true
-      options.onEnded?.()
+      if (myGen !== this.generation || this.destroyed || this.endedEmittedForCycle) return
+      this.endedEmittedForCycle = true
+      options.onEnded?.({ playbackCycleId: this.currentCycleId })
     })
 
     bind('error', () => {
@@ -461,16 +530,37 @@ export class VideoPlaybackController {
     v.pause()
   }
 
-  seekTo(seconds: number): void {
+  seekTo(seconds: number, options?: { programmatic?: boolean }): void {
     const v = this.video
     if (!v) return
     const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : Number.POSITIVE_INFINITY
     const clamped = Math.max(0, Math.min(seconds, dur))
+    const willMove = Math.abs((Number.isFinite(v.currentTime) ? v.currentTime : 0) - clamped) > 0.01
+    if (options?.programmatic && willMove) {
+      this.programmaticSeeksInFlight += 1
+    }
     try {
       v.currentTime = clamped
     } catch {
-      // ignore seek failure when metadata not yet loaded
+      if (options?.programmatic && willMove) {
+        this.programmaticSeeksInFlight = Math.max(0, this.programmaticSeeksInFlight - 1)
+      }
     }
+  }
+
+  /** V6：统一重播入口——推进播放周期并复位 ended 去重标记，归零后启动播放。 */
+  async replay(): Promise<{ status: 'playing' | 'blocked' | 'aborted'; playbackCycleId: number }> {
+    this.endedEmittedForCycle = false
+    this.initialSeekPending = false
+    this.currentCycleId += 1
+    const cycleId = this.currentCycleId
+    this.seekTo(0, { programmatic: true })
+    const status = await this.play()
+    return { status, playbackCycleId: cycleId }
+  }
+
+  getPlaybackCycleId(): number {
+    return this.currentCycleId
   }
 
   seekBy(deltaSeconds: number): void {
@@ -568,6 +658,9 @@ export class VideoPlaybackController {
 
   teardownMedia(): void {
     this.generation++
+    this.programmaticSeeksInFlight = 0
+    this.initialSeekPending = false
+    this.endedEmittedForCycle = false
     for (const off of this.cleanupListeners) {
       try {
         off()

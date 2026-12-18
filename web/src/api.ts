@@ -12,7 +12,11 @@ import {
   getShelfSnapshot,
   enqueueOfflineProgress,
   removeOfflineProgress,
+  updateOfflineProgressItem,
   flushOfflineProgress,
+  runSerializedProgressOp,
+  progressSerializationKey,
+  type OfflineProgressItem,
 } from './offlineStorage'
 import i18n, { getCurrentLocale } from './i18n'
 
@@ -71,6 +75,7 @@ export type ReadingProgress = {
   baseRevision?: number | null
   resetRevision?: number | null
   forceOverwrite?: boolean
+  resetRejected?: boolean | null
 }
 export type VideoResolveRequest = { sourceId: string; bookUrl: string; chapterUrl: string; chapterIndex: number; forceRefresh?: boolean }
 export type VideoMediaResponse = { kind: 'media'; episodeId: string; chapterIndex: number; title: string; format: 'mp4' | 'hls'; transport: 'direct' | 'proxy'; playUrl: string; expiresAt?: number | null; requestId: string; fallbackPageUrl?: string | null }
@@ -379,9 +384,6 @@ export type AudioPrefetchStatus = {
   lastError?: string | null
 }
 
-// Safari momentum scrolling can schedule several saves while a production request is still in flight.
-// Serialize saves per book so an older response cannot arrive after a newer position and overwrite it.
-const progressSaveQueues = new Map<string, Promise<void>>()
 export type BookshelfSourceSwitch = { oldSourceId: string; oldBookUrl: string; book: BookshelfWrite; alternateSources?: SearchResult[] }
 export type BookGroup = { id: number; name: string; sortOrder: number; bookCount: number; isPrivate: boolean }
 export type BookshelfBatchRequest = {
@@ -691,6 +693,118 @@ let csrfToken: string | null = null
 export const setCsrfToken = (token: string | null) => { csrfToken = token }
 export const getCsrfToken = (): string | null => csrfToken
 
+let currentAccountScope: string | null | undefined = undefined
+export const setCurrentAccountScope = (scope: string | null) => { currentAccountScope = scope }
+export const getCurrentAccountScope = (): string | null | undefined => currentAccountScope
+
+export type ProgressFlushListener = {
+  onSynced?: (item: OfflineProgressItem, saved: ReadingProgress) => void
+  onConflict?: (item: OfflineProgressItem, conflict: VideoProgressConflictInfo | null, error: unknown) => void
+  onResetRejected?: (item: OfflineProgressItem, serverProgress: ReadingProgress | null) => void
+}
+const progressFlushListeners = new Map<string, Set<ProgressFlushListener>>()
+
+export function registerProgressFlushListener(
+  sourceId: string,
+  bookUrl: string,
+  listener: ProgressFlushListener,
+): () => void {
+  const key = `${sourceId}\u0000${bookUrl}`
+  let set = progressFlushListeners.get(key)
+  if (!set) {
+    set = new Set()
+    progressFlushListeners.set(key, set)
+  }
+  set.add(listener)
+  return () => {
+    const cur = progressFlushListeners.get(key)
+    if (!cur) return
+    cur.delete(listener)
+    if (cur.size === 0) progressFlushListeners.delete(key)
+  }
+}
+
+function notifyProgressFlushListeners(
+  sourceId: string,
+  bookUrl: string,
+  cb: (listener: ProgressFlushListener) => void,
+): void {
+  const set = progressFlushListeners.get(`${sourceId}\u0000${bookUrl}`)
+  if (!set) return
+  for (const listener of Array.from(set)) {
+    try {
+      cb(listener)
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
+function serializeReadingProgressPayload(
+  item: Omit<OfflineProgressItem, 'opId' | 'accountScope' | 'retryCount' | 'conflictPaused'>,
+): Record<string, unknown> {
+  const body: Record<string, unknown> = {
+    sourceId: item.sourceId,
+    bookUrl: item.bookUrl,
+    chapterUrl: item.chapterUrl,
+    chapterIndex: item.chapterIndex,
+    scrollPosition: item.scrollPosition,
+    updatedAt: item.updatedAt,
+  }
+  if (item.chapterTitle !== undefined) body.chapterTitle = item.chapterTitle
+  if (item.positionMs !== undefined) body.positionMs = item.positionMs
+  if (item.durationMs !== undefined) body.durationMs = item.durationMs
+  if (item.bookKind !== undefined) body.bookKind = item.bookKind
+  if (item.episodeId !== undefined) body.episodeId = item.episodeId
+  if (item.completed !== undefined) body.completed = item.completed
+  if (item.baseRevision !== undefined) body.baseRevision = item.baseRevision
+  if (item.resetRevision !== undefined) body.resetRevision = item.resetRevision
+  if (item.forceOverwrite === true) body.forceOverwrite = true
+  return body
+}
+
+/**
+ * 统一离线进度补传调度器：
+ * - 全局 online、登录后恢复、播放器重试与普通保存后的补传均收口至此；
+ * - 复用原始完整不可变条目，走单次原始 PUT（失败必抛错，不覆盖队列、不递归触发刷新、绝不自动强制覆盖）；
+ * - 按（账号 + 来源 + 作品）单飞串行，核对 opId 仅删除已确认条目；
+ * - 遇到 409 冲突或服务端清空重置拒绝时，停止自动重试并通知活跃播放器刷新真实状态。
+ */
+export async function flushUnifiedOfflineProgress(options?: {
+  onlyBook?: { sourceId: string; bookUrl: string }
+  maxRetries?: number
+}): Promise<number> {
+  if (currentAccountScope === null) return 0
+  return flushOfflineProgress(
+    async (item) => api.putReadingProgressRaw(item),
+    {
+      accountScope: currentAccountScope,
+      onlyBook: options?.onlyBook,
+      maxRetries: options?.maxRetries,
+      inspectServerVideoState: (sourceId, bookUrl) => api.videoHistory(sourceId, bookUrl),
+      onSynced: (item, res) => {
+        if (res && typeof res === 'object') {
+          notifyProgressFlushListeners(item.sourceId, item.bookUrl, (l) => l.onSynced?.(item, res as ReadingProgress))
+        }
+      },
+      onConflict: (item, err) => {
+        const conflict =
+          err instanceof ApiHttpError
+            ? (err.conflict ?? null)
+            : err && typeof err === 'object' && 'conflict' in err
+              ? ((err as { conflict?: VideoProgressConflictInfo | null }).conflict ?? null)
+              : null
+        notifyProgressFlushListeners(item.sourceId, item.bookUrl, (l) => l.onConflict?.(item, conflict, err))
+      },
+      onResetRejected: (item, serverRes) => {
+        const serverProgress =
+          serverRes && typeof serverRes === 'object' ? (serverRes as ReadingProgress) : null
+        notifyProgressFlushListeners(item.sourceId, item.bookUrl, (l) => l.onResetRejected?.(item, serverProgress))
+      },
+    },
+  )
+}
+
 export class ApiHttpError extends Error {
   status: number
   code?: string
@@ -823,7 +937,7 @@ export type HttpTts = {
 }
 
 export const api = {
-  session: () => request<{ authenticated: boolean; csrfToken?: string; videoEnabled?: boolean }>('/api/auth/session'),
+  session: () => request<{ authenticated: boolean; csrfToken?: string; videoEnabled?: boolean; accountScope?: string | null }>('/api/auth/session'),
   login: (password: string) => request<{ csrfToken: string }>('/api/auth/login', { method: 'POST', body: JSON.stringify({ password }) }),
   logout: () => request<void>('/api/auth/logout', { method: 'POST' }),
   sources: (query = '') => request<SourceSummary[]>(`/api/sources?q=${encodeURIComponent(query)}`),
@@ -1203,6 +1317,20 @@ export const api = {
   videoDiagnostics: () => request<VideoDiagnosticsResponse>('/api/video/diagnostics'),
   deleteProgress: (sourceId: string, bookUrl: string) =>
     request<void>(`/api/reading-progress?sourceId=${encodeURIComponent(sourceId)}&bookUrl=${encodeURIComponent(bookUrl)}`, { method: 'DELETE' }),
+  /**
+   * 仅发送一次的底层进度 PUT：
+   * 接收完整不可变条目，不入队、不改写 updatedAt、不递归触发刷新、失败必抛出异常。
+   */
+  putReadingProgressRaw: async (
+    item: Omit<OfflineProgressItem, 'opId' | 'accountScope' | 'retryCount' | 'conflictPaused'>,
+    options?: { keepalive?: boolean },
+  ): Promise<ReadingProgress> => {
+    return request<ReadingProgress>('/api/reading-progress', {
+      method: 'PUT',
+      body: JSON.stringify(serializeReadingProgressPayload(item)),
+      keepalive: Boolean(options?.keepalive),
+    })
+  },
   saveVideoProgress: async (
     payload: {
       sourceId: string
@@ -1223,31 +1351,48 @@ export const api = {
     },
     options?: { keepalive?: boolean },
   ) => {
-    const offlineItem = {
-      sourceId: payload.sourceId,
-      bookUrl: payload.bookUrl,
-      chapterUrl: payload.chapterUrl,
-      chapterIndex: payload.chapterIndex,
-      scrollPosition: payload.scrollPosition,
-      positionMs: payload.positionMs,
-      durationMs: payload.durationMs,
-      chapterTitle: payload.chapterTitle,
-      bookKind: payload.bookKind ?? 'video',
-      episodeId: payload.episodeId,
-      completed: payload.completed,
-      baseRevision: payload.baseRevision,
-      resetRevision: payload.resetRevision,
-      forceOverwrite: payload.forceOverwrite,
-      updatedAt: payload.updatedAt,
-    }
-    enqueueOfflineProgress(offlineItem)
-    const res = await request<ReadingProgress>('/api/reading-progress', {
-      method: 'PUT',
-      body: JSON.stringify(offlineItem),
-      keepalive: Boolean(options?.keepalive),
+    const accountScope = currentAccountScope ?? undefined
+    const key = progressSerializationKey(payload.sourceId, payload.bookUrl, accountScope)
+    return runSerializedProgressOp(key, async () => {
+      const stored = enqueueOfflineProgress({
+        accountScope,
+        sourceId: payload.sourceId,
+        bookUrl: payload.bookUrl,
+        chapterUrl: payload.chapterUrl,
+        chapterIndex: payload.chapterIndex,
+        scrollPosition: payload.scrollPosition,
+        positionMs: payload.positionMs,
+        durationMs: payload.durationMs,
+        chapterTitle: payload.chapterTitle,
+        bookKind: payload.bookKind ?? 'video',
+        episodeId: payload.episodeId,
+        completed: payload.completed,
+        baseRevision: payload.baseRevision,
+        resetRevision: payload.resetRevision,
+        forceOverwrite: payload.forceOverwrite,
+        updatedAt: payload.updatedAt,
+      })
+      try {
+        const res = await api.putReadingProgressRaw(stored, options)
+        removeOfflineProgress(payload.sourceId, payload.bookUrl, {
+          expectedOpId: stored.opId,
+          accountScope: stored.accountScope,
+        })
+        return res
+      } catch (err) {
+        const status = err instanceof ApiHttpError ? err.status : undefined
+        if (status === 409) {
+          // 冲突交由上层处理，不再由离线队列循环重放
+          updateOfflineProgressItem(payload.sourceId, payload.bookUrl, stored.opId!, { conflictPaused: true })
+        } else if (status === 400 || status === 404 || status === 422) {
+          removeOfflineProgress(payload.sourceId, payload.bookUrl, {
+            expectedOpId: stored.opId,
+            accountScope: stored.accountScope,
+          })
+        }
+        throw err
+      }
     })
-    removeOfflineProgress(payload.sourceId, payload.bookUrl)
-    return res
   },
   progress: (sourceId: string, bookUrl: string, signal?: AbortSignal) => request<ReadingProgress | undefined>(`/api/reading-progress?sourceId=${encodeURIComponent(sourceId)}&bookUrl=${encodeURIComponent(bookUrl)}`, { signal }),
   saveProgress: async (
@@ -1262,7 +1407,9 @@ export const api = {
     episodeId?: string | null,
     completed?: boolean | null,
   ) => {
-    const progressItem = {
+    const accountScope = currentAccountScope ?? undefined
+    const progressItem: OfflineProgressItem = {
+      accountScope,
       sourceId,
       bookUrl,
       chapterUrl,
@@ -1275,35 +1422,20 @@ export const api = {
       completed,
       updatedAt: Date.now(),
     }
-    const queueKey = `${sourceId}\u0000${bookUrl}`
-    const previous = progressSaveQueues.get(queueKey) ?? Promise.resolve()
-    const operation = previous.catch(() => undefined).then(async () => {
-      enqueueOfflineProgress(progressItem)
+    const queueKey = progressSerializationKey(sourceId, bookUrl, accountScope)
+    return runSerializedProgressOp(queueKey, async () => {
+      const stored = enqueueOfflineProgress(progressItem)
       try {
         // chapterTitle 一并提交，服务端写 bookProgress 进度文件时直接用，免去回查目录缓存；
         // positionMs 只在有声书/视频里带（服务端 `position_ms`）；
         // bookKind 用于区分小说/听书/漫画/视频，避免同名作品互相覆盖；
         // updatedAt 一并提交，服务端可据此拦截清空阅读记录前的离线旧进度补传
-        const res = await request<ReadingProgress>('/api/reading-progress', {
-          method: 'PUT',
-          body: JSON.stringify({
-            sourceId,
-            bookUrl,
-            chapterUrl,
-            chapterIndex,
-            scrollPosition,
-            updatedAt: progressItem.updatedAt,
-            chapterTitle,
-            positionMs,
-            bookKind,
-            episodeId,
-            completed,
-          }),
+        const res = await api.putReadingProgressRaw(stored)
+        removeOfflineProgress(sourceId, bookUrl, {
+          expectedOpId: stored.opId,
+          accountScope: stored.accountScope,
         })
-        removeOfflineProgress(sourceId, bookUrl)
-        void flushOfflineProgress(async (item) => {
-          await request<ReadingProgress>('/api/reading-progress', { method: 'PUT', body: JSON.stringify(item) })
-        })
+        void flushUnifiedOfflineProgress()
         return res
       } catch {
         return {
@@ -1321,13 +1453,6 @@ export const api = {
         }
       }
     })
-    const marker = operation.then(() => undefined, () => undefined)
-    progressSaveQueues.set(queueKey, marker)
-    try {
-      return await operation
-    } finally {
-      if (progressSaveQueues.get(queueKey) === marker) progressSaveQueues.delete(queueKey)
-    }
   },
   /** 某本书的书签（书签按「书名 + 作者」关联，换源后仍能看到）。 */
   bookmarks: (bookName: string, bookAuthor?: string | null) =>

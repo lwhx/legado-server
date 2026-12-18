@@ -15,6 +15,7 @@ import kotlinx.serialization.json.JsonObject
     val authenticated: Boolean,
     val csrfToken: String? = null,
     val videoEnabled: Boolean = true,
+    val accountScope: String? = null,
 )
 @Serializable data class UserSession(val id: String)
 
@@ -562,6 +563,8 @@ data class SourceLoginStateRecord(
     val resetRevision: Long? = null,
     /** 第 2 阶段：用户明确选择「保留本机进度覆盖」时置 true。 */
     val forceOverwrite: Boolean = false,
+    /** 服务端因已清空观看记录（reset_revision / reset_at）拒绝本次旧进度写入时置 true。 */
+    val resetRejected: Boolean? = null,
 )
 
 // ---------------------------------------------------------------------------

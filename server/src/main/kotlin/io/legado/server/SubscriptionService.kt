@@ -7,6 +7,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.net.URI
@@ -29,7 +31,8 @@ class SubscriptionService(
     replaceRuleParser: suspend (String) -> List<ReplaceRule> = ::parseImportedReplaceRules,
     private val log: (String) -> Unit,
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scopeJob = SupervisorJob()
+    private val scope = CoroutineScope(scopeJob + Dispatchers.IO)
     private val updateMutex = Mutex()
     private val client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).followRedirects(HttpClient.Redirect.NEVER).build()
     private val importer = OnlineImport(database, ::download, replaceRuleParser)
@@ -45,7 +48,10 @@ class SubscriptionService(
         }
     }
 
-    fun stop() { scope.cancel() }
+    fun stop() {
+        scopeJob.cancel()
+        runBlocking { withTimeoutOrNull(3_000L) { scopeJob.join() } }
+    }
 
     /** 更新全部已启用的订阅（「全部更新」按钮）。 */
     suspend fun updateAll(): List<Pair<Long, Result<ImportResponse>>> = updateMutex.withLock {

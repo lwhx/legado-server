@@ -1001,4 +1001,247 @@ class VideoStage2ProxyAndHistoryTest {
             runCatching { dir.toFile().deleteRecursively() }
         }
     }
+
+    @Test
+    fun `V1 and V2 backend - blocks unversioned pre-reset video upload and preserves source history across video source switch`() {
+        val dir = Files.createTempDirectory("legado-video-v1v2-")
+        val dbPath = dir.resolve("v1v2.sqlite").toString()
+        val config = ServerConfig(
+            host = "127.0.0.1",
+            port = 0,
+            databasePath = dbPath,
+            coverCacheDirectory = dir.resolve("covers"),
+            webDavDirectory = dir.resolve("webdav"),
+            localBooksDirectory = dir.resolve("local_books"),
+            booksRootDirectory = dir.resolve("books"),
+            initialAdminPassword = "pass-v1v2",
+            secureCookies = false,
+            coverSelfHealEnabled = false,
+            videoEnabled = true,
+        )
+        try {
+            testApplication {
+                application { legadoApplication(config) }
+                val client = createClient { install(HttpCookies) }
+                val loginResp = client.post("/api/auth/login") {
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"password":"pass-v1v2"}""")
+                }
+                assertEquals(HttpStatusCode.OK, loginResp.status)
+                val csrf = json.parseToJsonElement(loginResp.bodyAsText()).jsonObject["csrfToken"]!!.jsonPrimitive.content
+
+                // 验证 /api/auth/session 携带 accountScope 供前端账号归属校验
+                val sessResp = client.get("/api/auth/session")
+                assertEquals(HttpStatusCode.OK, sessResp.status)
+                assertEquals("default", json.parseToJsonElement(sessResp.bodyAsText()).jsonObject["accountScope"]?.jsonPrimitive?.content)
+
+                val bookA = "https://source-a.example/drama/100"
+                val epA2 = "https://source-a.example/drama/100/ep/2?item_id=2"
+                val bookB = "https://source-b.example/drama/100"
+                val epB2 = "https://source-b.example/drama/100/ep/2?item_id=2"
+
+                // 1. A 源加入书架并观看第 2 集到 83 秒，B 源独立存在第 2 集 15 秒历史
+                assertEquals(
+                    HttpStatusCode.OK,
+                    client.post("/api/bookshelf") {
+                        header(AuthService.CSRF_HEADER, csrf)
+                        contentType(ContentType.Application.Json)
+                        setBody(
+                            json.encodeToString(
+                                BookshelfWriteRequest.serializer(),
+                                BookshelfWriteRequest("src-A", bookA, "霸总归来", "作者", bookA, bookKind = "video"),
+                            ),
+                        )
+                    }.status,
+                )
+                val savedA = client.put("/api/reading-progress") {
+                    header(AuthService.CSRF_HEADER, csrf)
+                    contentType(ContentType.Application.Json)
+                    setBody(
+                        json.encodeToString(
+                            ReadingProgress.serializer(),
+                            ReadingProgress(
+                                sourceId = "src-A",
+                                bookUrl = bookA,
+                                chapterUrl = epA2,
+                                chapterIndex = 1,
+                                chapterTitle = "第 2 集",
+                                scrollPosition = 0.6917,
+                                positionMs = 83_000L,
+                                durationMs = 120_000L,
+                                bookKind = "video",
+                                episodeId = "2",
+                                completed = false,
+                                updatedAt = System.currentTimeMillis(),
+                            ),
+                        ),
+                    )
+                }
+                assertEquals(HttpStatusCode.OK, savedA.status)
+                val savedADto = json.decodeFromString<ReadingProgress>(savedA.bodyAsText())
+                assertEquals(1L, savedADto.revision)
+
+                val savedB = client.put("/api/reading-progress") {
+                    header(AuthService.CSRF_HEADER, csrf)
+                    contentType(ContentType.Application.Json)
+                    setBody(
+                        json.encodeToString(
+                            ReadingProgress.serializer(),
+                            ReadingProgress(
+                                sourceId = "src-B",
+                                bookUrl = bookB,
+                                chapterUrl = epB2,
+                                chapterIndex = 1,
+                                chapterTitle = "第 2 集",
+                                scrollPosition = 0.125,
+                                positionMs = 15_000L,
+                                durationMs = 120_000L,
+                                bookKind = "video",
+                                episodeId = "2",
+                                completed = false,
+                                updatedAt = System.currentTimeMillis(),
+                            ),
+                        ),
+                    )
+                }
+                assertEquals(HttpStatusCode.OK, savedB.status)
+
+                // 2. V2：A -> B 视频换源：B 保持 video 类型、不混入 A 的 chapterUrl，且保留 A 自己的 reading_progress 与逐集历史
+                val switchAB = client.post("/api/bookshelf/switch-source") {
+                    header(AuthService.CSRF_HEADER, csrf)
+                    contentType(ContentType.Application.Json)
+                    setBody(
+                        json.encodeToString(
+                            BookshelfSourceSwitchRequest.serializer(),
+                            BookshelfSourceSwitchRequest(
+                                oldSourceId = "src-A",
+                                oldBookUrl = bookA,
+                                book = BookshelfWriteRequest(
+                                    sourceId = "src-B",
+                                    bookUrl = bookB,
+                                    name = "霸总归来",
+                                    author = "作者",
+                                    tocUrl = bookB,
+                                    bookKind = null, // 即使调用方漏传，也应沿用旧书架项的 video 类型
+                                ),
+                            ),
+                        ),
+                    )
+                }
+                assertEquals(HttpStatusCode.OK, switchAB.status)
+                val shelfItemB = json.decodeFromString<BookshelfItem>(switchAB.bodyAsText())
+                assertEquals("video", shelfItemB.bookKind)
+
+                val histB = json.decodeFromString<VideoWatchHistoryResponse>(
+                    client.get("/api/video/history?sourceId=src-B&bookUrl=${java.net.URLEncoder.encode(bookB, "UTF-8")}").bodyAsText(),
+                )
+                assertEquals(15_000L, histB.latestProgress?.positionMs)
+                assertEquals(epB2, histB.latestProgress?.chapterUrl)
+
+                // 切回 B -> A 后，A 的 83 秒位置与历史完整可恢复
+                val switchBA = client.post("/api/bookshelf/switch-source") {
+                    header(AuthService.CSRF_HEADER, csrf)
+                    contentType(ContentType.Application.Json)
+                    setBody(
+                        json.encodeToString(
+                            BookshelfSourceSwitchRequest.serializer(),
+                            BookshelfSourceSwitchRequest(
+                                oldSourceId = "src-B",
+                                oldBookUrl = bookB,
+                                book = BookshelfWriteRequest(
+                                    sourceId = "src-A",
+                                    bookUrl = bookA,
+                                    name = "霸总归来",
+                                    author = "作者",
+                                    tocUrl = bookA,
+                                    bookKind = "video",
+                                ),
+                            ),
+                        ),
+                    )
+                }
+                assertEquals(HttpStatusCode.OK, switchBA.status)
+                val histAAfter = json.decodeFromString<VideoWatchHistoryResponse>(
+                    client.get("/api/video/history?sourceId=src-A&bookUrl=${java.net.URLEncoder.encode(bookA, "UTF-8")}").bodyAsText(),
+                )
+                assertEquals(83_000L, histAAfter.latestProgress?.positionMs)
+                assertEquals(epA2, histAAfter.latestProgress?.chapterUrl)
+                assertEquals(1, histAAfter.episodes.size)
+
+                // 3. V1：清空 A 记录后，旧客户端无版本号且时间戳为 0 或清空前的补传必须返回 resetRejected=true 且绝不复活；
+                //    清空之后的新时间戳旧客户端写入仍保持兼容
+                assertEquals(
+                    HttpStatusCode.NoContent,
+                    client.delete("/api/reading-progress?sourceId=src-A&bookUrl=${java.net.URLEncoder.encode(bookA, "UTF-8")}") {
+                        header(AuthService.CSRF_HEADER, csrf)
+                    }.status,
+                )
+                val staleZeroTs = client.put("/api/reading-progress") {
+                    header(AuthService.CSRF_HEADER, csrf)
+                    contentType(ContentType.Application.Json)
+                    setBody(
+                        json.encodeToString(
+                            ReadingProgress.serializer(),
+                            ReadingProgress(
+                                sourceId = "src-A",
+                                bookUrl = bookA,
+                                chapterUrl = epA2,
+                                chapterIndex = 1,
+                                scrollPosition = 0.6917,
+                                positionMs = 83_000L,
+                                bookKind = "video",
+                                episodeId = "2",
+                                updatedAt = 0L,
+                            ),
+                        ),
+                    )
+                }
+                assertEquals(HttpStatusCode.OK, staleZeroTs.status)
+                val staleDto = json.decodeFromString<ReadingProgress>(staleZeroTs.bodyAsText())
+                assertEquals(true, staleDto.resetRejected)
+                val histAfterStale = json.decodeFromString<VideoWatchHistoryResponse>(
+                    client.get("/api/video/history?sourceId=src-A&bookUrl=${java.net.URLEncoder.encode(bookA, "UTF-8")}").bodyAsText(),
+                )
+                assertEquals(0, histAfterStale.episodes.size)
+                assertEquals(null, histAfterStale.latestProgress)
+
+                // 旧客户端在清空之后产生的新进度仍可兼容落库
+                val postResetLegacy = client.put("/api/reading-progress") {
+                    header(AuthService.CSRF_HEADER, csrf)
+                    contentType(ContentType.Application.Json)
+                    setBody(
+                        json.encodeToString(
+                            ReadingProgress.serializer(),
+                            ReadingProgress(
+                                sourceId = "src-A",
+                                bookUrl = bookA,
+                                chapterUrl = epA2,
+                                chapterIndex = 1,
+                                scrollPosition = 0.25,
+                                positionMs = 30_000L,
+                                bookKind = "video",
+                                episodeId = "2",
+                                updatedAt = System.currentTimeMillis() + 5_000L,
+                            ),
+                        ),
+                    )
+                }
+                assertEquals(HttpStatusCode.OK, postResetLegacy.status)
+                val postResetDto = json.decodeFromString<ReadingProgress>(postResetLegacy.bodyAsText())
+                assertEquals(null, postResetDto.resetRejected)
+                assertEquals(30_000L, postResetDto.positionMs)
+            }
+
+            // 4. 重启后重新校验书架项仍识别为 video
+            val reopened = Database(dbPath)
+            try {
+                reopened.initialize("pass-v1v2")
+                assertEquals("video", reopened.getBookKind("src-A", "https://source-a.example/drama/100"))
+            } finally {
+                reopened.close()
+            }
+        } finally {
+            runCatching { dir.toFile().deleteRecursively() }
+        }
+    }
 }

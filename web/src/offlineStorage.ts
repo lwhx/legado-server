@@ -677,6 +677,8 @@ export function getShelfSnapshot(): any[] | null {
  * Offline Reading Progress Queue
  */
 export interface OfflineProgressItem {
+  opId?: string
+  accountScope?: string | null
   sourceId: string
   bookUrl: string
   chapterUrl: string
@@ -692,35 +694,169 @@ export interface OfflineProgressItem {
   baseRevision?: number | null
   resetRevision?: number | null
   forceOverwrite?: boolean
+  retryCount?: number
+  conflictPaused?: boolean
 }
 
-export function enqueueOfflineProgress(progress: OfflineProgressItem): void {
+export interface OfflineProgressServerVideoState {
+  currentRevision: number
+  resetRevision: number
+  latestProgress?: {
+    chapterUrl: string
+    chapterIndex: number
+    chapterTitle?: string
+    scrollPosition: number
+    positionMs?: number | null
+    episodeId?: string | null
+    completed?: boolean | null
+    updatedAt: number
+  } | null
+}
+
+export interface FlushOfflineProgressOptions {
+  /** 当前已登录账号标识；传 null 表示未登录（暂停补传），传 string 时跳过不属于该账号的记录。 */
+  accountScope?: string | null
+  /** 单条待同步记录的自动重试上限（默认 5 次，避免 5xx/429 无限循环）。 */
+  maxRetries?: number
+  /** 仅补传指定作品（默认补传队列中全部符合条件的记录）。 */
+  onlyBook?: { sourceId: string; bookUrl: string }
+  /** 无版本号的旧版视频条目在补传前先核对服务端状态，有歧义时禁止静默覆盖。 */
+  inspectServerVideoState?: (sourceId: string, bookUrl: string) => Promise<OfflineProgressServerVideoState | null>
+  onSynced?: (item: OfflineProgressItem, response: unknown) => void
+  onConflict?: (item: OfflineProgressItem, errorOrInfo: unknown) => void
+  onResetRejected?: (item: OfflineProgressItem, serverResponse: unknown) => void
+}
+
+let offlineProgressOpSeq = 0
+const serializedProgressChains = new Map<string, Promise<unknown>>()
+
+function nextOfflineProgressOpId(): string {
+  offlineProgressOpSeq += 1
+  return `op-${Date.now()}-${offlineProgressOpSeq}-${Math.random().toString(36).slice(2, 7)}`
+}
+
+export function progressSerializationKey(
+  sourceId: string,
+  bookUrl: string,
+  accountScope?: string | null,
+): string {
+  return `${accountScope ?? 'default'}\u0000${sourceId}\u0000${bookUrl}`
+}
+
+/**
+ * 同一（账号 + 来源 + 作品）单飞串行调度：
+ * 保证在线保存、全局 online 恢复、播放器补传不会并发交错提交同一作品。
+ */
+export async function runSerializedProgressOp<T>(
+  key: string,
+  task: () => Promise<T>,
+): Promise<T> {
+  const prev = serializedProgressChains.get(key) ?? Promise.resolve()
+  const next = prev.catch(() => undefined).then(() => task())
+  const marker = next.then(() => undefined, () => undefined)
+  serializedProgressChains.set(key, marker)
+  try {
+    return await next
+  } finally {
+    if (serializedProgressChains.get(key) === marker) {
+      serializedProgressChains.delete(key)
+    }
+  }
+}
+
+export function getOfflineProgressQueue(): OfflineProgressItem[] {
   try {
     const raw = localStorage.getItem(OFFLINE_PROGRESS_QUEUE_KEY)
-    const queue: OfflineProgressItem[] = raw ? JSON.parse(raw) : []
-    // Remove older entries for same book
-    const filtered = queue.filter(
-      (item) => !(item.sourceId === progress.sourceId && item.bookUrl === progress.bookUrl)
-    )
-    filtered.push(progress)
-    localStorage.setItem(OFFLINE_PROGRESS_QUEUE_KEY, JSON.stringify(filtered))
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? (parsed as OfflineProgressItem[]) : []
+  } catch {
+    return []
+  }
+}
+
+function writeOfflineProgressQueue(queue: OfflineProgressItem[]): void {
+  try {
+    if (queue.length > 0) {
+      localStorage.setItem(OFFLINE_PROGRESS_QUEUE_KEY, JSON.stringify(queue))
+    } else {
+      localStorage.removeItem(OFFLINE_PROGRESS_QUEUE_KEY)
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function sameOfflineBookEntry(
+  a: Pick<OfflineProgressItem, 'sourceId' | 'bookUrl' | 'accountScope'>,
+  b: Pick<OfflineProgressItem, 'sourceId' | 'bookUrl' | 'accountScope'>,
+): boolean {
+  if (a.sourceId !== b.sourceId || a.bookUrl !== b.bookUrl) return false
+  if (a.accountScope && b.accountScope && a.accountScope !== b.accountScope) return false
+  return true
+}
+
+export function enqueueOfflineProgress(progress: OfflineProgressItem): OfflineProgressItem {
+  const normalized: OfflineProgressItem = {
+    ...progress,
+    opId: progress.opId || nextOfflineProgressOpId(),
+    retryCount: progress.retryCount ?? 0,
+    conflictPaused: Boolean(progress.conflictPaused),
+  }
+  try {
+    const queue = getOfflineProgressQueue()
+    const filtered = queue.filter((item) => !sameOfflineBookEntry(item, normalized))
+    filtered.push(normalized)
+    writeOfflineProgressQueue(filtered)
+  } catch {
+    // ignore
+  }
+  return normalized
+}
+
+export function removeOfflineProgress(
+  sourceId: string,
+  bookUrl: string,
+  options?: { expectedOpId?: string; accountScope?: string | null },
+): void {
+  try {
+    const queue = getOfflineProgressQueue()
+    if (!queue.length) return
+    const filtered = queue.filter((item) => {
+      if (item.sourceId !== sourceId || item.bookUrl !== bookUrl) return true
+      if (options?.accountScope && item.accountScope && item.accountScope !== options.accountScope) {
+        return true
+      }
+      if (options?.expectedOpId !== undefined) {
+        // 仅删除已确认的那一条操作，绝不误删等待期间新入队的更新
+        return item.opId !== options.expectedOpId
+      }
+      return false
+    })
+    writeOfflineProgressQueue(filtered)
   } catch {
     // ignore
   }
 }
 
-export function removeOfflineProgress(sourceId: string, bookUrl: string): void {
+export function updateOfflineProgressItem(
+  sourceId: string,
+  bookUrl: string,
+  expectedOpId: string,
+  patch: Partial<Pick<OfflineProgressItem, 'retryCount' | 'conflictPaused'>>,
+): void {
   try {
-    const raw = localStorage.getItem(OFFLINE_PROGRESS_QUEUE_KEY)
-    if (!raw) return
-    const queue: OfflineProgressItem[] = JSON.parse(raw)
-    const filtered = queue.filter(
-      (item) => !(item.sourceId === sourceId && item.bookUrl === bookUrl)
-    )
-    if (filtered.length > 0) {
-      localStorage.setItem(OFFLINE_PROGRESS_QUEUE_KEY, JSON.stringify(filtered))
-    } else {
-      localStorage.removeItem(OFFLINE_PROGRESS_QUEUE_KEY)
+    const queue = getOfflineProgressQueue()
+    let changed = false
+    const updated = queue.map((item) => {
+      if (item.sourceId === sourceId && item.bookUrl === bookUrl && item.opId === expectedOpId) {
+        changed = true
+        return { ...item, ...patch }
+      }
+      return item
+    })
+    if (changed) {
+      writeOfflineProgressQueue(updated)
     }
   } catch {
     // ignore
@@ -728,30 +864,154 @@ export function removeOfflineProgress(sourceId: string, bookUrl: string): void {
 }
 
 export async function flushOfflineProgress(
-  sendProgressApi: (item: OfflineProgressItem) => Promise<any>
+  sendProgressApi: (item: OfflineProgressItem) => Promise<any>,
+  options?: FlushOfflineProgressOptions,
 ): Promise<number> {
   try {
-    const raw = localStorage.getItem(OFFLINE_PROGRESS_QUEUE_KEY)
-    if (!raw) return 0
-    const queue: OfflineProgressItem[] = JSON.parse(raw)
-    if (!queue.length) return 0
-
-    let flushedCount = 0
-    const remaining: OfflineProgressItem[] = []
-
-    for (const item of queue) {
-      try {
-        await sendProgressApi(item)
-        flushedCount++
-      } catch {
-        remaining.push(item)
-      }
+    if (options && 'accountScope' in options && options.accountScope === null) {
+      return 0
     }
+    const snapshot = getOfflineProgressQueue()
+    if (!snapshot.length) return 0
 
-    if (remaining.length > 0) {
-      localStorage.setItem(OFFLINE_PROGRESS_QUEUE_KEY, JSON.stringify(remaining))
-    } else {
-      localStorage.removeItem(OFFLINE_PROGRESS_QUEUE_KEY)
+    const maxRetries = options?.maxRetries ?? 5
+    let flushedCount = 0
+
+    for (const entry of snapshot) {
+      if (
+        options?.onlyBook &&
+        (entry.sourceId !== options.onlyBook.sourceId || entry.bookUrl !== options.onlyBook.bookUrl)
+      ) {
+        continue
+      }
+      if (options?.accountScope && entry.accountScope && entry.accountScope !== options.accountScope) {
+        continue
+      }
+      const key = progressSerializationKey(entry.sourceId, entry.bookUrl, entry.accountScope ?? options?.accountScope)
+      await runSerializedProgressOp(key, async () => {
+        // 每次在串行锁内重读最新队列，防止旧快照覆盖等待期间的新条目
+        const latestQueue = getOfflineProgressQueue()
+        const latest = latestQueue.find((q) => sameOfflineBookEntry(q, entry))
+        if (!latest) return
+        if (options?.accountScope && latest.accountScope && latest.accountScope !== options.accountScope) {
+          return
+        }
+        if (latest.conflictPaused) return
+        const currentRetries = latest.retryCount ?? 0
+        if (currentRetries >= maxRetries) return
+
+        // 兜底给早年未带 opId 的历史缓存条目补一个稳定标识
+        let activeOpId = latest.opId
+        if (!activeOpId) {
+          const reEnqueued = enqueueOfflineProgress(latest)
+          activeOpId = reEnqueued.opId!
+        }
+
+        // 旧版无版本号视频条目：先核对服务端状态，有歧义时禁止静默覆盖
+        const isLegacyUnversionedVideo =
+          latest.bookKind === 'video' &&
+          latest.baseRevision == null &&
+          latest.resetRevision == null
+        if (isLegacyUnversionedVideo && options?.inspectServerVideoState) {
+          let serverState: OfflineProgressServerVideoState | null = null
+          try {
+            serverState = await options.inspectServerVideoState(latest.sourceId, latest.bookUrl)
+          } catch {
+            // 服务端不可达，保留原条目等待下次上线
+            updateOfflineProgressItem(latest.sourceId, latest.bookUrl, activeOpId, {
+              retryCount: currentRetries + 1,
+            })
+            return
+          }
+          if (serverState) {
+            const serverLatest = serverState.latestProgress ?? null
+            if (serverState.resetRevision > 0 && (!serverLatest || serverLatest.updatedAt >= latest.updatedAt)) {
+              removeOfflineProgress(latest.sourceId, latest.bookUrl, {
+                expectedOpId: activeOpId,
+                accountScope: latest.accountScope,
+              })
+              options.onResetRejected?.(latest, serverLatest)
+              return
+            }
+            if (serverState.currentRevision > 0 && serverLatest) {
+              const sameEpisode =
+                (serverLatest.episodeId ?? '') === (latest.episodeId ?? '') &&
+                serverLatest.chapterUrl === latest.chapterUrl
+              const samePos = (serverLatest.positionMs ?? 0) === (latest.positionMs ?? 0)
+              if (sameEpisode && samePos && serverLatest.updatedAt >= latest.updatedAt) {
+                removeOfflineProgress(latest.sourceId, latest.bookUrl, {
+                  expectedOpId: activeOpId,
+                  accountScope: latest.accountScope,
+                })
+                options.onSynced?.(latest, serverLatest)
+                return
+              }
+              // 服务端已推进或处于另一集/位置：存在歧义，停止自动覆盖并交由冲突处理
+              updateOfflineProgressItem(latest.sourceId, latest.bookUrl, activeOpId, {
+                conflictPaused: true,
+              })
+              options.onConflict?.(latest, {
+                status: 409,
+                code: 'progress_conflict',
+                conflict: {
+                  serverRevision: serverState.currentRevision,
+                  resetRevision: serverState.resetRevision,
+                  serverProgress: serverLatest,
+                },
+              })
+              return
+            }
+          }
+        }
+
+        // 离线补传复用原始完整不可变字段，绝不自动启用 forceOverwrite
+        const outbound: OfflineProgressItem = {
+          ...latest,
+          opId: activeOpId,
+          forceOverwrite: false,
+        }
+
+        try {
+          const res = await sendProgressApi(outbound)
+          // 仅删除本次已确认的 opId，绝不删除等待期间新入队的更新
+          removeOfflineProgress(latest.sourceId, latest.bookUrl, {
+            expectedOpId: activeOpId,
+            accountScope: latest.accountScope,
+          })
+          if (res && typeof res === 'object' && (res as { resetRejected?: boolean }).resetRejected === true) {
+            options?.onResetRejected?.(latest, res)
+          } else {
+            flushedCount += 1
+            options?.onSynced?.(latest, res)
+          }
+        } catch (err) {
+          const status = err && typeof err === 'object' ? (err as { status?: number }).status : undefined
+          if (status === 409) {
+            // 跨设备冲突：停止自动重试，交由冲突处理
+            updateOfflineProgressItem(latest.sourceId, latest.bookUrl, activeOpId, {
+              conflictPaused: true,
+            })
+            options?.onConflict?.(latest, err)
+            return
+          }
+          if (status === 401 || status === 403) {
+            // 鉴权失效：保留原条目不动，等待重新登录确认账号后再补传
+            return
+          }
+          if (status === 400 || status === 404 || status === 422) {
+            // 永久无效载荷：丢弃本条避免阻塞队列
+            removeOfflineProgress(latest.sourceId, latest.bookUrl, {
+              expectedOpId: activeOpId,
+              accountScope: latest.accountScope,
+            })
+            return
+          }
+          // 网络错误 / 5xx / 429：保留原始条目（含原始 updatedAt/durationMs/版本号），有限递增重试次数
+          updateOfflineProgressItem(latest.sourceId, latest.bookUrl, activeOpId, {
+            retryCount: currentRetries + 1,
+          })
+        }
+      })
     }
 
     return flushedCount

@@ -563,7 +563,7 @@ export async function switchBookSource(
     alternateSources: current.details.alternateSources,
   }
 
-  await api.switchBookshelfSource({
+  const switchedShelf = await api.switchBookshelfSource({
     oldSourceId: previous.sourceId,
     oldBookUrl: previous.bookUrl,
     book: {
@@ -573,16 +573,24 @@ export async function switchBookSource(
       author: safeDetails.author,
       tocUrl: safeDetails.tocUrl,
       coverUrl: safeDetails.coverUrl,
+      bookKind: safeDetails.bookKind,
     },
     alternateSources: current.details.alternateSources,
   })
 
+  // 若服务端返回了合并后的备选源列表（包含刚切离的旧源），则采用服务端真值；否则保留原有 alternateSources 契约
+  const nextAlternates: SearchResult[] | undefined =
+    switchedShelf?.alternateSources && switchedShelf.alternateSources.length > 0
+      ? switchedShelf.alternateSources
+      : current.details.alternateSources
+  const finalDetails: BookDetails = { ...safeDetails, alternateSources: nextAlternates }
+
   return {
     book: {
-      details: safeDetails,
+      details: finalDetails,
       bookUrl: chosen.result.bookUrl,
       chapters: chosen.chapters,
-      bookKind: safeDetails.bookKind,
+      bookKind: finalDetails.bookKind,
     },
     targetChapterIndex: chosen.targetChapterIndex,
     previous,

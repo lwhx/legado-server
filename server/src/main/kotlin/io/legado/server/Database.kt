@@ -794,10 +794,14 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
     fun saveVideoProgressVersioned(
         progress: ReadingProgress,
         minUpdatedAt: Long = 0L,
+        resetAt: Long = 0L,
         userScope: String = DEFAULT_USER_SCOPE,
     ): VideoProgressSaveResult = write { db ->
         val (currentRev, currentResetRev) = readVideoSeriesRevision(db, progress.sourceId, progress.bookUrl, userScope)
-        if (progress.resetRevision != null && progress.resetRevision < currentResetRev) {
+        val staleByResetRev = progress.resetRevision != null && progress.resetRevision < currentResetRev
+        val staleUnversionedAfterReset =
+            currentResetRev > 0L && progress.resetRevision == null && resetAt > 0L && progress.updatedAt <= resetAt
+        if (staleByResetRev || staleUnversionedAfterReset) {
             return@write VideoProgressSaveResult.RejectedReset(
                 currentRevision = currentRev,
                 resetRevision = currentResetRev,
@@ -2428,22 +2432,28 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
         try {
             var oldCover: String? = null
             var oldGroup: String? = null
-            db.prepareStatement("select cover_key, group_name from book_shelf where source_id=? and book_url=?").use {
+            var oldBookKind: String? = null
+            var oldBookKindManual = 0
+            db.prepareStatement("select cover_key, group_name, book_kind, book_kind_manual from book_shelf where source_id=? and book_url=?").use {
                 it.setString(1, oldSourceId); it.setString(2, oldBookUrl)
                 it.executeQuery().use { rs ->
                     if (rs.next()) {
                         oldCover = rs.getString(1)
                         oldGroup = rs.getString(2)
+                        oldBookKind = rs.getString(3)
+                        oldBookKindManual = rs.getInt(4)
                     }
                 }
             }
+            val effectiveBookKind = request.bookKind?.trim()?.takeIf { it.isNotEmpty() } ?: oldBookKind
+            val isVideoSwitch = BookKind.from(effectiveBookKind) == BookKind.VIDEO
             val existingAlts = db.prepareStatement("select alternate_sources from book_shelf where source_id=? and book_url=?").use {
                 it.setString(1, oldSourceId); it.setString(2, oldBookUrl)
                 it.executeQuery().use { rs ->
                     if (rs.next()) rs.getString(1)?.let { raw -> runCatching { Json.decodeFromString<List<SearchResult>>(raw) }.getOrNull() } else null
                 }
             } ?: emptyList()
-            val oldSourceResult = SearchResult(sourceId = oldSourceId, name = request.name, author = request.author, bookUrl = oldBookUrl)
+            val oldSourceResult = SearchResult(sourceId = oldSourceId, name = request.name, author = request.author, bookUrl = oldBookUrl, bookKind = effectiveBookKind)
             val incomingAlts = alternateSources ?: request.alternateSources ?: emptyList()
             val combinedAlts = (listOf(oldSourceResult) + existingAlts + incomingAlts)
                 .filter { it.sourceId != request.sourceId || it.bookUrl != request.bookUrl }
@@ -2452,16 +2462,20 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
             val cleanGroup = request.groupName?.trim()?.takeIf { it.isNotEmpty() } ?: oldGroup
 
             db.prepareStatement("delete from book_shelf where source_id=? and book_url=?").use { it.setString(1, oldSourceId); it.setString(2, oldBookUrl); it.executeUpdate() }
-            db.prepareStatement("delete from reading_progress where source_id=? and book_url=?").use { it.setString(1, oldSourceId); it.setString(2, oldBookUrl); it.executeUpdate() }
+            // V2：视频换源保留旧来源独立的 reading_progress / video_episode_history / video_series_revision，
+            // 以便用户切回原来源时可靠恢复观看位置，绝不将 A 的原始剧集地址迁入 B；其余阅读类型沿用既有契约。
+            if (!isVideoSwitch) {
+                db.prepareStatement("delete from reading_progress where source_id=? and book_url=?").use { it.setString(1, oldSourceId); it.setString(2, oldBookUrl); it.executeUpdate() }
+            }
             db.prepareStatement("delete from book_content_cache where source_id=? and book_url=?").use { it.setString(1, oldSourceId); it.setString(2, oldBookUrl); it.executeUpdate() }
             db.prepareStatement("delete from book_cache_status where source_id=? and book_url=?").use { it.setString(1, oldSourceId); it.setString(2, oldBookUrl); it.executeUpdate() }
             db.prepareStatement("delete from book_toc_cache where source_id=? and (toc_url=? or toc_url like ?)").use { it.setString(1, oldSourceId); it.setString(2, oldBookUrl); it.setString(3, "%$oldBookUrl%"); it.executeUpdate() }
             db.prepareStatement("delete from book_chapter_index where source_id=? and book_url=?").use { it.setString(1, oldSourceId); it.setString(2, oldBookUrl); it.executeUpdate() }
             cover?.let { value -> db.prepareStatement("insert into cover_cache(cache_key,content_type) values(?,?) on conflict(cache_key) do update set content_type=excluded.content_type").use { it.setString(1, value.key); it.setString(2, value.contentType); it.executeUpdate() } }
             val newCoverKey = cover?.key ?: oldCover
-            db.prepareStatement("""insert into book_shelf(source_id,book_url,name,author,toc_url,cover_url,cover_key,last_read_at,alternate_sources,group_name,book_kind) values(?,?,?,?,?,?,?,?,?,?,?)
-                on conflict(source_id,book_url) do update set name=excluded.name,author=excluded.author,toc_url=excluded.toc_url,cover_url=coalesce(excluded.cover_url,book_shelf.cover_url),cover_key=coalesce(excluded.cover_key,book_shelf.cover_key),last_read_at=excluded.last_read_at,alternate_sources=excluded.alternate_sources,group_name=coalesce(excluded.group_name,book_shelf.group_name),book_kind=coalesce(excluded.book_kind,book_shelf.book_kind)""").use {
-                it.setString(1, request.sourceId); it.setString(2, request.bookUrl); it.setString(3, request.name); it.setString(4, request.author); it.setString(5, request.tocUrl); it.setString(6, request.coverUrl); it.setString(7, newCoverKey); it.setLong(8, now); it.setString(9, altJson); it.setString(10, cleanGroup); it.setString(11, request.bookKind); it.executeUpdate()
+            db.prepareStatement("""insert into book_shelf(source_id,book_url,name,author,toc_url,cover_url,cover_key,last_read_at,alternate_sources,group_name,book_kind,book_kind_manual) values(?,?,?,?,?,?,?,?,?,?,?,?)
+                on conflict(source_id,book_url) do update set name=excluded.name,author=excluded.author,toc_url=excluded.toc_url,cover_url=coalesce(excluded.cover_url,book_shelf.cover_url),cover_key=coalesce(excluded.cover_key,book_shelf.cover_key),last_read_at=excluded.last_read_at,alternate_sources=excluded.alternate_sources,group_name=coalesce(excluded.group_name,book_shelf.group_name),book_kind=coalesce(excluded.book_kind,book_shelf.book_kind),book_kind_manual=case when excluded.book_kind_manual=1 then 1 else book_shelf.book_kind_manual end""").use {
+                it.setString(1, request.sourceId); it.setString(2, request.bookUrl); it.setString(3, request.name); it.setString(4, request.author); it.setString(5, request.tocUrl); it.setString(6, request.coverUrl); it.setString(7, newCoverKey); it.setLong(8, now); it.setString(9, altJson); it.setString(10, cleanGroup); it.setString(11, effectiveBookKind); it.setInt(12, oldBookKindManual); it.executeUpdate()
             }
             val orphan = oldCover?.takeIf { value -> value != newCoverKey && !isCoverKeyInUse(db, value) }
             orphan?.let { value -> db.prepareStatement("delete from cover_cache where cache_key=?").use { it.setString(1, value); it.executeUpdate() } }
@@ -5608,7 +5622,7 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
         return try { SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded } finally { spec.clearPassword() }
     }
     companion object {
-        private const val DEFAULT_USER_SCOPE = "default"
+        internal const val DEFAULT_USER_SCOPE = "default"
         private const val VIDEO_PROXY_SETTINGS_KEY = "video_proxy_settings_v1"
         private val videoProxyJson = kotlinx.serialization.json.Json { ignoreUnknownKeys = true; encodeDefaults = true }
         /** 供性能回归测试观测全书架扫描次数的计数器。 */

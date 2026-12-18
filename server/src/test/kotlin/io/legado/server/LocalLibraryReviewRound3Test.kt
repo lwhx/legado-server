@@ -1060,4 +1060,25 @@ class LocalLibraryReviewRound3Test {
         assertEquals(HttpStatusCode.BadRequest, badCleanup.status)
         assertTrue(badCleanup.bodyAsText().contains(""""ok":false"""))
     }
+
+    @Test
+    fun `B2 regression - stopping LocalLibraryService before db close never leaks uncaught coroutine exceptions into subsequent testApplication`() {
+        // 先执行一次 testApplication，与完整套件中已有前置协程测试的环境一致（不修改全局异常处理器）
+        testApplication { application { } }
+        repeat(25) { idx ->
+            val (_, dataDir, booksDir) = newEnv("b2-stop-race-$idx")
+            val db = Database(dataDir.resolve("legado.sqlite").toString())
+            db.initialize("admin123456789")
+            val coverCache = CoverCache(dataDir.resolve("covers"), database = db)
+            val service = LocalLibraryService(db, coverCache, booksDir, dataDir)
+            try {
+                service.start()
+            } finally {
+                service.stop()
+                db.close()
+            }
+        }
+        // 若 stop() 未等待后台协程退出即 close DB，这里会立刻以 UncaughtExceptionsBeforeTest 失败
+        testApplication { application { } }
+    }
 }

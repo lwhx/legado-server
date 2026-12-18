@@ -7,6 +7,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.nio.file.Files
@@ -166,7 +168,8 @@ class BackupExportScheduler(
     private val exporter: BackupExporter,
     private val log: (String) -> Unit,
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scopeJob = SupervisorJob()
+    private val scope = CoroutineScope(scopeJob + Dispatchers.IO)
     private val mutex = Mutex()
     private var job: Job? = null
 
@@ -183,7 +186,10 @@ class BackupExportScheduler(
         }
     }
 
-    fun stop() { scope.cancel() }
+    fun stop() {
+        scopeJob.cancel()
+        runBlocking { withTimeoutOrNull(3_000L) { scopeJob.join() } }
+    }
 
     /**
      * 判断「现在是否该导出」，该导就导。

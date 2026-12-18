@@ -123,25 +123,33 @@ class MultiEngineDbTest {
     private fun indexes(engine: DatabaseEngine) =
         DatabaseSchema.statements(engine).filter { it.startsWith("create index", ignoreCase = true) }
 
+    private val EXPECTED_TABLES = listOf(
+        "app_user", "session", "source", "reading_progress", "cover_cache", "app_setting", "book_group",
+        "bookmark", "book_cover", "book_shelf", "book_content_cache", "book_cache_status",
+        "source_subscription", "rss_source", "book_toc_cache", "book_chapter_index", "source_login_state",
+        "replace_rule", "http_tts", "manga_chapter_cache", "manga_image_cache", "audio_cache",
+        "illustration_cache",
+        "library_books", "library_files", "library_chapters", "library_categories",
+        "library_tasks", "library_scan_batch_items", "library_scan_logs", "library_settings", "library_duplicates",
+        "video_episode_history", "video_series_revision",
+    )
+
     @Test
-    fun `DDL：32 张表都生成出来，且表名与 SQLite 一致`() {
-        val expected = listOf(
-            "app_user", "session", "source", "reading_progress", "cover_cache", "app_setting", "book_group",
-            "bookmark", "book_cover", "book_shelf", "book_content_cache", "book_cache_status",
-            "source_subscription", "rss_source", "book_toc_cache", "book_chapter_index", "source_login_state",
-            "replace_rule", "http_tts", "manga_chapter_cache", "manga_image_cache", "audio_cache",
-            "illustration_cache",
-            "library_books", "library_files", "library_chapters", "library_categories",
-            "library_tasks", "library_scan_batch_items", "library_scan_logs", "library_settings", "library_duplicates",
-        )
-        assertEquals(32, expected.size)
+    fun `DDL：全部预期表都生成出来，且表名、主键与索引符合契约`() {
+        val expected = EXPECTED_TABLES
+        assertEquals("预期表名不得重复", expected.size, expected.toSet().size)
         val engine = DatabaseEngine.POSTGRES
         val names = tables(engine).map { statement ->
             Regex("""(?is)^create\s+table\s+if\s+not\s+exists\s+([\w`"]+)""").find(statement)!!.groupValues[1].trim('`', '"')
         }
-        assertEquals("$engine 表数量", 32, names.size)
+        assertEquals("$engine 表数量", expected.size, names.size)
         assertEquals("$engine 表集合", expected.toSet(), names.toSet())
-        assertTrue("$engine 索引数量异常：${indexes(engine).size}", indexes(engine).size >= 20)
+        val idxStatements = indexes(engine)
+        assertTrue("$engine 索引数量异常：${idxStatements.size}", idxStatements.size >= 20)
+        assertTrue(
+            "$engine 必须包含 idx_video_episode_history_book 索引",
+            idxStatements.any { it.contains("idx_video_episode_history_book", ignoreCase = true) },
+        )
     }
 
     @Test
@@ -249,4 +257,134 @@ class MultiEngineDbTest {
             db.close()
             runCatching { dir.toFile().deleteRecursively() }
         }
-    }}
+    }
+
+    @Test
+    fun `SQLite：新库建表、旧库升级与二次启动保留历史数据并校验视频表主键与索引`() {
+        val dir = java.nio.file.Files.createTempDirectory("legado-sqlite-video-upgrade")
+        val dbPath = dir.resolve("upgrade.sqlite").toString()
+        try {
+            // 1. 先用首次启动初始化，写入历史书架与小说进度，随后删除视频两张表模拟旧库
+            val seedDb = Database(dbPath)
+            try {
+                seedDb.initialize("pw")
+                seedDb.saveBookshelf(
+                    BookshelfWriteRequest(
+                        sourceId = "src-legacy",
+                        bookUrl = "https://legacy.example.com/book/1",
+                        name = "旧版小说",
+                        author = "作者甲",
+                        tocUrl = "https://legacy.example.com/book/1/toc",
+                        bookKind = "text",
+                    ),
+                    cover = null,
+                )
+                seedDb.saveProgress(
+                    ReadingProgress(
+                        sourceId = "src-legacy",
+                        bookUrl = "https://legacy.example.com/book/1",
+                        chapterUrl = "https://legacy.example.com/book/1/ch/5",
+                        chapterIndex = 4,
+                        chapterTitle = "第五章",
+                        scrollPosition = 0.42,
+                        updatedAt = 2000L,
+                    ),
+                )
+            } finally {
+                seedDb.close()
+            }
+            // 移除视频两张表模拟旧版数据库文件
+            java.sql.DriverManager.getConnection("jdbc:sqlite:$dbPath").use { conn ->
+                conn.createStatement().use { st ->
+                    st.executeUpdate("drop table if exists video_episode_history")
+                    st.executeUpdate("drop table if exists video_series_revision")
+                }
+            }
+
+            // 2. 第一次升级启动：自动补齐两张视频表与索引，历史书架与进度毫发无损
+            val firstUpgrade = Database(dbPath)
+            try {
+                firstUpgrade.initialize("pw")
+                val shelf = firstUpgrade.listBookshelf()
+                assertEquals(1, shelf.size)
+                assertEquals("旧版小说", shelf.first().name)
+                val novelProg = firstUpgrade.getProgress("src-legacy", "https://legacy.example.com/book/1")
+                assertEquals(4, novelProg?.chapterIndex)
+                assertEquals("第五章", novelProg?.chapterTitle)
+
+                // 核实主键列与 idx_video_episode_history_book 索引
+                java.sql.DriverManager.getConnection("jdbc:sqlite:$dbPath").use { conn ->
+                    fun primaryKeyColumns(table: String): List<String> {
+                        val cols = mutableListOf<Pair<Int, String>>()
+                        conn.createStatement().use { st ->
+                            st.executeQuery("pragma table_info($table)").use { rs ->
+                                while (rs.next()) {
+                                    val pk = rs.getInt("pk")
+                                    if (pk > 0) cols += pk to rs.getString("name")
+                                }
+                            }
+                        }
+                        return cols.sortedBy { it.first }.map { it.second }
+                    }
+                    assertEquals(
+                        listOf("user_scope", "source_id", "book_url", "episode_id"),
+                        primaryKeyColumns("video_episode_history"),
+                    )
+                    assertEquals(
+                        listOf("user_scope", "source_id", "book_url"),
+                        primaryKeyColumns("video_series_revision"),
+                    )
+                    val sqliteTables = mutableSetOf<String>()
+                    conn.createStatement().use { st ->
+                        st.executeQuery("select name from sqlite_master where type = 'table' and name not like 'sqlite_%'").use { rs ->
+                            while (rs.next()) sqliteTables += rs.getString("name")
+                        }
+                    }
+                    assertEquals("SQLite 实际建表集合", EXPECTED_TABLES.toSet(), sqliteTables)
+                    val hasVideoIdx = conn.createStatement().use { st ->
+                        st.executeQuery("select name from sqlite_master where type = 'index' and name = 'idx_video_episode_history_book'").use { rs ->
+                            rs.next()
+                        }
+                    }
+                    assertTrue("SQLite 必须存在 idx_video_episode_history_book 索引", hasVideoIdx)
+                }
+
+                // 写入一条视频观看进度用于验证二次启动持久保留
+                firstUpgrade.saveVideoProgressVersioned(
+                    ReadingProgress(
+                        sourceId = "src-legacy",
+                        bookUrl = "https://legacy.example.com/drama/1",
+                        chapterUrl = "https://legacy.example.com/drama/1/ep/1",
+                        chapterIndex = 0,
+                        chapterTitle = "第 1 集",
+                        scrollPosition = 0.5,
+                        positionMs = 30_000L,
+                        durationMs = 60_000L,
+                        episodeId = "ep-1",
+                        bookKind = "video",
+                        updatedAt = 3000L,
+                    ),
+                )
+            } finally {
+                firstUpgrade.close()
+            }
+
+            // 3. 第二次重启初始化：幂等通过，历史小说数据与新写入的视频历史均可读取
+            val secondBoot = Database(dbPath)
+            try {
+                secondBoot.initialize("pw")
+                assertEquals("旧版小说", secondBoot.listBookshelf().single().name)
+                assertEquals(4, secondBoot.getProgress("src-legacy", "https://legacy.example.com/book/1")?.chapterIndex)
+                val history = secondBoot.getVideoWatchHistory("src-legacy", "https://legacy.example.com/drama/1")
+                assertEquals(1, history.episodes.size)
+                assertEquals("ep-1", history.episodes.first().episodeId)
+                assertEquals(30_000L, history.episodes.first().positionMs)
+                assertTrue(history.currentRevision >= 1L)
+            } finally {
+                secondBoot.close()
+            }
+        } finally {
+            runCatching { dir.toFile().deleteRecursively() }
+        }
+    }
+}

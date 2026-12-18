@@ -3,6 +3,8 @@ import { useTranslation } from 'react-i18next'
 import {
   api,
   ApiHttpError,
+  flushUnifiedOfflineProgress,
+  registerProgressFlushListener,
   type Chapter,
   type ReadingProgress,
   type SearchResult,
@@ -264,17 +266,46 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
   const episodeDrawerCloseRef = useRef<HTMLButtonElement | null>(null)
   const wasMobileDrawerOpenRef = useRef(false)
   const requestSeqRef = useRef(0)
-  const endedHandledSeqRef = useRef<number>(-1)
+  // V5：统一用户操作序号（首屏初始化、手动选集、换源、清空、目录刷新、退出共享同一单调时钟）
+  const userIntentSeqRef = useRef(0)
+  // V6：按「加载序号 + 播放周期」去重 ended，重播推进新周期后可再次正常响应结束事件
+  const endedHandledCycleRef = useRef<{ requestSeq: number; cycleId: number } | null>(null)
+  const initAbortRef = useRef<AbortController | null>(null)
+  // V3：清空观看记录两阶段状态锁与「等待用户再次真实播放」守卫
+  const clearingInFlightRef = useRef(false)
+  const clearedAwaitingPlayRef = useRef(false)
+  const clearResetUserPlayedRef = useRef(true)
   const pendingSeekSecRef = useRef<number>(
     initialMatch.kind === 'matched' && shouldOfferResumePrompt(initialMatch.resumePositionMs, undefined, initialMatch.completed)
       ? Math.floor(initialMatch.resumePositionMs / 1000)
       : 0,
   )
-  // 仅记录「最近一次成功加载并播放过的真实剧集」，解析失败或打开网页入口绝不覆盖它
-  const loadedEpisodeRef = useRef<{
+  // V4：严格分离「加载中尝试（activeAttemptRef）」与「已确认真实播放（confirmedEpisodeRef）」
+  const activeAttemptRef = useRef<{
+    sourceId: string
+    bookUrl: string
     chapter: Chapter
     index: number
     episodeId: string
+    requestSeq: number
+    playbackCycleId: number
+    initialSeekTargetSec: number
+    initialSeekPending: boolean
+    hasPlayingEvent: boolean
+    playingStartSec: number
+    confirmed: boolean
+    currentSec: number
+    durationSec: number
+    completed: boolean
+  } | null>(null)
+  // 仅保存最后一次「真正进入 playing 且获得有效画面或时间推进并完成必要续播定位」的不可变快照
+  const confirmedEpisodeRef = useRef<{
+    sourceId: string
+    bookUrl: string
+    chapter: Chapter
+    index: number
+    episodeId: string
+    requestSeq: number
     currentSec: number
     durationSec: number
     completed: boolean
@@ -289,10 +320,32 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
   const selectedIndexRef = useRef(selectedIndex)
   selectedIndexRef.current = selectedIndex
 
-  // 串行进度保存器（支持第 2 阶段跨设备 revision 冲突检测与重置代数防复活）
+  // V5：首屏/换源历史元数据同步闸门——用户提前点选剧集时立即起播，但首次写入会先等版本信息返回（最多等 4s）
+  const historyMetaGateRef = useRef<{ promise: Promise<void>; resolve: () => void } | null>(null)
+  const createHistoryMetaGate = useCallback(() => {
+    let resolveFn: () => void = () => undefined
+    const p = new Promise<void>((resolve) => {
+      resolveFn = resolve
+    })
+    const timer = setTimeout(() => resolveFn(), 4000)
+    const wrappedResolve = () => {
+      clearTimeout(timer)
+      resolveFn()
+    }
+    const gate = { promise: p, resolve: wrappedResolve }
+    historyMetaGateRef.current = gate
+    return gate
+  }, [])
+  if (!historyMetaGateRef.current) {
+    createHistoryMetaGate()
+  }
+
+  // V2：为每个（sourceId, bookUrl）创建独立绑定归属的串行进度保存器，严禁跨源复用旧版本与状态
   const saverRef = useRef<VideoProgressSaver | null>(null)
-  if (!saverRef.current) {
-    saverRef.current = new VideoProgressSaver({
+  const createSaverForBook = useCallback((sourceId: string, bookUrl: string) => {
+    return new VideoProgressSaver({
+      owner: { sourceId, bookUrl },
+      readyGate: () => historyMetaGateRef.current?.promise ?? null,
       send: async (payload, options) => api.saveVideoProgress(payload, options),
       onStateChange: (next, syncedAt) => {
         setSyncState(next)
@@ -301,7 +354,25 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
       onConflict: (conflict, localPayload) => {
         setProgressConflict({ conflict, localPayload })
       },
+      onResetRejected: () => {
+        clearedAwaitingPlayRef.current = true
+        clearResetUserPlayedRef.current = false
+        confirmedEpisodeRef.current = null
+        setEpisodeHistory({})
+        setResumePrompt(null)
+        setProgressConflict(null)
+        void api.videoHistory(sourceId, bookUrl).then((hist) => {
+          if (bookRef.current.details.sourceId !== sourceId || bookRef.current.bookUrl !== bookUrl) return
+          saverRef.current?.syncServerMeta(hist.currentRevision, hist.resetRevision)
+          const map: Record<string, VideoEpisodeHistoryItem> = {}
+          for (const ep of hist.episodes) map[ep.episodeId] = ep
+          setEpisodeHistory(map)
+        }).catch(() => undefined)
+      },
     })
+  }, [])
+  if (!saverRef.current) {
+    saverRef.current = createSaverForBook(openBook.details.sourceId, openBook.bookUrl)
   }
 
   // 第 3 阶段：长按临时 2x 倍速控制器（松手/取消/失焦/切后台严格恢复原倍速）
@@ -349,50 +420,123 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
     return slice
   }, [book.chapters, segments, activeSegment])
 
-  // 将 loadedEpisodeRef 中的当前有效观看位置落库
-  const flushLoadedProgress = useCallback((mode: 'tick' | 'flush', options?: { completed?: boolean; keepalive?: boolean }) => {
-    const loaded = loadedEpisodeRef.current
-    const saver = saverRef.current
-    if (!loaded || !saver) return
+  // V4 + V3：仅当当前尝试进入 playing、完成必要初始定位、且获得有效画面或媒体时间推进时，才晋升为已确认播放快照
+  const tryConfirmActiveAttempt = useCallback((info: {
+    currentSec: number
+    durationSec: number
+    readyState: number
+    videoWidth: number
+    videoHeight: number
+    initialSeekPending: boolean
+  }): boolean => {
+    const attempt = activeAttemptRef.current
+    if (!attempt) return false
+    if (attempt.requestSeq !== requestSeqRef.current) return false
     const curBook = bookRef.current
-    const isCompleted = options?.completed ?? loaded.completed
-    const durationMs = loaded.durationSec > 0 ? Math.round(loaded.durationSec * 1000) : null
+    if (attempt.sourceId !== curBook.details.sourceId || attempt.bookUrl !== curBook.bookUrl) return false
+    if (clearingInFlightRef.current) return false
+    if (clearedAwaitingPlayRef.current && !clearResetUserPlayedRef.current) return false
+    if (!attempt.hasPlayingEvent) return false
+    if (info.initialSeekPending || attempt.initialSeekPending) return false
+
+    const hasValidFrame = info.readyState >= 2 && info.videoWidth > 0 && info.videoHeight > 0
+    const hasTimeProgress = info.currentSec > attempt.playingStartSec + 0.05 || info.currentSec > 0.05
+    if (!hasValidFrame && !hasTimeProgress) return false
+
+    if (clearedAwaitingPlayRef.current) {
+      // 清空后用户再次真实起播：若之前清空/核对失败，先从服务端核对版本再允许写入
+      const saver = saverRef.current
+      if (saver?.isReconcileRequired()) {
+        const sId = attempt.sourceId
+        const bUrl = attempt.bookUrl
+        void api.videoHistory(sId, bUrl).then((hist) => {
+          if (saverRef.current === saver && !saver.isDisposed()) {
+            saver.reconcileServerState(hist.currentRevision, hist.resetRevision)
+          }
+        }).catch(() => undefined)
+      }
+      clearedAwaitingPlayRef.current = false
+    }
+
+    attempt.confirmed = true
+    attempt.currentSec = info.currentSec
+    if (info.durationSec > 0) attempt.durationSec = info.durationSec
+    confirmedEpisodeRef.current = {
+      sourceId: attempt.sourceId,
+      bookUrl: attempt.bookUrl,
+      chapter: attempt.chapter,
+      index: attempt.index,
+      episodeId: attempt.episodeId,
+      requestSeq: attempt.requestSeq,
+      currentSec: attempt.currentSec,
+      durationSec: attempt.durationSec,
+      completed: attempt.completed,
+    }
+    return true
+  }, [])
+
+  // V2 + V3 + V4：统一提交入口——仅允许提交已确认真实播放的快照，且严格绑定快照自身的 (sourceId, bookUrl)
+  const flushLoadedProgress = useCallback((
+    mode: 'tick' | 'flush',
+    options?: {
+      completed?: boolean
+      keepalive?: boolean
+      onlyIfRequestSeq?: number
+    },
+  ): Promise<void> => {
+    if (clearingInFlightRef.current || clearedAwaitingPlayRef.current) return Promise.resolve()
+    const confirmed = confirmedEpisodeRef.current
+    const saver = saverRef.current
+    if (!confirmed || !saver || saver.isDisposed()) return Promise.resolve()
+    if (options?.onlyIfRequestSeq !== undefined && confirmed.requestSeq !== options.onlyIfRequestSeq) {
+      return Promise.resolve()
+    }
+    if (saver.owner && (saver.owner.sourceId !== confirmed.sourceId || saver.owner.bookUrl !== confirmed.bookUrl)) {
+      return Promise.resolve()
+    }
+    // 末集或已播完状态在退出/暂停/隐藏时绝不被降级覆盖为未完成
+    const isCompleted = options?.completed !== undefined ? options.completed : confirmed.completed
+    const durationMs = confirmed.durationSec > 0 ? Math.round(confirmed.durationSec * 1000) : null
     const rawPosMs = isCompleted && durationMs
       ? durationMs
-      : sanitizePositionMs(Math.round(loaded.currentSec * 1000), durationMs)
+      : sanitizePositionMs(Math.round(confirmed.currentSec * 1000), durationMs)
     const scrollPosition = computeScrollRatio(rawPosMs, durationMs, isCompleted)
     const input = {
-      sourceId: curBook.details.sourceId,
-      bookUrl: curBook.bookUrl,
-      chapterUrl: loaded.chapter.url,
-      chapterIndex: loaded.chapter.index,
+      sourceId: confirmed.sourceId,
+      bookUrl: confirmed.bookUrl,
+      chapterUrl: confirmed.chapter.url,
+      chapterIndex: confirmed.chapter.index,
       scrollPosition,
       positionMs: rawPosMs,
       durationMs,
-      chapterTitle: loaded.chapter.title,
-      episodeId: loaded.episodeId,
+      chapterTitle: confirmed.chapter.title,
+      episodeId: confirmed.episodeId,
       completed: isCompleted,
     }
-    setEpisodeHistory(prev => ({
-      ...prev,
-      [loaded.episodeId]: {
-        episodeId: loaded.episodeId,
-        chapterIndex: loaded.chapter.index,
-        chapterTitle: loaded.chapter.title,
-        chapterUrl: loaded.chapter.url,
-        positionMs: rawPosMs,
-        durationMs,
-        completed: isCompleted,
-        revision: prev[loaded.episodeId]?.revision ?? 0,
-        resetRevision: prev[loaded.episodeId]?.resetRevision ?? 0,
-        updatedAt: Date.now(),
-      },
-    }))
-    if (mode === 'tick') {
-      void saver.reportTick(input)
-    } else {
-      void saver.flushNow(input, Boolean(options?.keepalive))
+    if (
+      bookRef.current.details.sourceId === confirmed.sourceId &&
+      bookRef.current.bookUrl === confirmed.bookUrl
+    ) {
+      setEpisodeHistory(prev => ({
+        ...prev,
+        [confirmed.episodeId]: {
+          episodeId: confirmed.episodeId,
+          chapterIndex: confirmed.chapter.index,
+          chapterTitle: confirmed.chapter.title,
+          chapterUrl: confirmed.chapter.url,
+          positionMs: rawPosMs,
+          durationMs,
+          completed: isCompleted,
+          revision: prev[confirmed.episodeId]?.revision ?? 0,
+          resetRevision: prev[confirmed.episodeId]?.resetRevision ?? 0,
+          updatedAt: Date.now(),
+        },
+      }))
     }
+    if (mode === 'tick') {
+      return saver.reportTick(input)
+    }
+    return saver.flushNow(input, Boolean(options?.keepalive))
   }, [])
 
   const formatApiError = useCallback((err: unknown): VideoErrorView => {
@@ -464,9 +608,26 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
       preserveResumePrompt?: boolean
       isExpiryRefresh?: boolean
       retryAttempt?: number
+      /** 用户主动触发的选集/切集/重试：推进 userIntentSeqRef 使延迟初始化失效，并允许清空后重新记录新播放。 */
+      userInitiated?: boolean
+      /** 换源等已提前落库场景：跳过再次刷旧集。 */
+      skipFlushPrevious?: boolean
+      /** 期望的意图序号：若中途已被更新的用户操作覆盖则立即放弃。 */
+      expectedIntentSeq?: number
     },
   ) => {
+    if (options?.expectedIntentSeq !== undefined && options.expectedIntentSeq !== userIntentSeqRef.current) {
+      return
+    }
+    if (options?.userInitiated) {
+      userIntentSeqRef.current += 1
+      clearResetUserPlayedRef.current = true
+    }
+    const myIntentSeq = userIntentSeqRef.current
+
     const curBook = bookRef.current
+    const bookSourceId = curBook.details.sourceId
+    const bookUrl = curBook.bookUrl
     const chapter = curBook.chapters[targetIndex]
     if (!chapter || isVolumeChapter(chapter)) {
       setErrorView({
@@ -479,14 +640,20 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
     }
 
     const retryAttempt = options?.retryAttempt ?? 0
-    const episodeKey = `${curBook.details.sourceId}\u0000${curBook.bookUrl}\u0000${extractEpisodeId(chapter.url)}`
+    const episodeKey = `${bookSourceId}\u0000${bookUrl}\u0000${extractEpisodeId(chapter.url)}`
     if (!options?.isExpiryRefresh && retryAttempt === 0) {
       expiryRefreshedEpisodeRef.current = null
     }
 
-    // 切集前先同步当前已成功播放集的最新位置（仅当目标集不同时）
-    if (loadedEpisodeRef.current && loadedEpisodeRef.current.chapter.url !== chapter.url) {
-      flushLoadedProgress('flush')
+    // V4：切集前仅同步「此前已确认真实播放过」的剧集最新位置（同一作品且目标集不同）
+    if (
+      !options?.skipFlushPrevious &&
+      confirmedEpisodeRef.current &&
+      confirmedEpisodeRef.current.sourceId === bookSourceId &&
+      confirmedEpisodeRef.current.bookUrl === bookUrl &&
+      confirmedEpisodeRef.current.chapter.url !== chapter.url
+    ) {
+      void flushLoadedProgress('flush')
     }
 
     // 取消上一个未完成请求、挂起重试定时器、预解析请求、长按倍速并销毁当前播放器实例
@@ -500,7 +667,8 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
     const abortCtrl = new AbortController()
     resolveAbortRef.current = abortCtrl
     const mySeq = ++requestSeqRef.current
-    endedHandledSeqRef.current = -1
+    endedHandledCycleRef.current = null
+    activeAttemptRef.current = null
 
     controllerRef.current?.teardownMedia()
     setSelectedIndex(targetIndex)
@@ -542,8 +710,8 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
         prefetchedNextRef.current = null
         result = await api.resolveVideo(
           {
-            sourceId: curBook.details.sourceId,
-            bookUrl: curBook.bookUrl,
+            sourceId: bookSourceId,
+            bookUrl,
             chapterUrl: chapter.url,
             chapterIndex: chapter.index,
             forceRefresh: Boolean(options?.forceRefresh),
@@ -551,10 +719,19 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
           abortCtrl.signal,
         )
       }
-      if (abortCtrl.signal.aborted || mySeq !== requestSeqRef.current) return
+      if (
+        abortCtrl.signal.aborted ||
+        mySeq !== requestSeqRef.current ||
+        myIntentSeq !== userIntentSeqRef.current ||
+        bookRef.current.details.sourceId !== bookSourceId ||
+        bookRef.current.bookUrl !== bookUrl
+      ) {
+        return
+      }
 
       if (result.kind === 'webpage') {
-        // 网页外链入口：绝不覆盖 loadedEpisodeRef 中的最近有效进度
+        // 网页外链入口：绝不覆盖 confirmedEpisodeRef 中的最近有效进度
+        activeAttemptRef.current = null
         setExternalWebpage(result)
         setEmbedMode('card')
         setEmbedFailed(false)
@@ -564,6 +741,7 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
 
       // §07 HTTPS 混合内容显式前置检测：HTTPS 页面挂载明文 HTTP 直链会被浏览器拦截，提前明确提示并引导转发/来源页/换源
       if (isMixedContentBlockedUrl(result.playUrl, result.transport)) {
+        activeAttemptRef.current = null
         setErrorView({
           code: 'mixed_content_blocked',
           message: t(
@@ -586,10 +764,21 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
         controllerRef.current = new VideoPlaybackController()
       }
 
-      loadedEpisodeRef.current = {
+      // V4：仅写入「加载中尝试」状态，绝不在此处改写 confirmedEpisodeRef
+      const resolvedEpId = result.episodeId || extractEpisodeId(chapter.url)
+      activeAttemptRef.current = {
+        sourceId: bookSourceId,
+        bookUrl,
         chapter,
         index: targetIndex,
-        episodeId: result.episodeId || extractEpisodeId(chapter.url),
+        episodeId: resolvedEpId,
+        requestSeq: mySeq,
+        playbackCycleId: 0,
+        initialSeekTargetSec: initialSeekSec,
+        initialSeekPending: initialSeekSec > 0.25,
+        hasPlayingEvent: false,
+        playingStartSec: initialSeekSec,
+        confirmed: false,
         currentSec: initialSeekSec,
         durationSec: 0,
         completed: false,
@@ -608,8 +797,15 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
           setDurationSec(durSec)
           setIsPortraitVideo(isPortraitAspect(width, height))
           setPipSupported(Boolean(controllerRef.current?.isPipSupported()))
-          if (loadedEpisodeRef.current) {
-            loadedEpisodeRef.current.durationSec = durSec
+          if (activeAttemptRef.current && activeAttemptRef.current.requestSeq === mySeq) {
+            activeAttemptRef.current.durationSec = durSec
+            // 若视频极短导致初始定位被省略，解除 initialSeekPending
+            if (durSec > 0 && Math.min(initialSeekSec, Math.max(0, durSec - 1)) <= 0.25) {
+              activeAttemptRef.current.initialSeekPending = false
+            }
+          }
+          if (confirmedEpisodeRef.current && confirmedEpisodeRef.current.requestSeq === mySeq && durSec > 0) {
+            confirmedEpisodeRef.current = { ...confirmedEpisodeRef.current, durationSec: durSec }
           }
         },
         onPipChange: (activePip) => {
@@ -621,63 +817,156 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
               : t('video.pipExited', '已退出画中画模式'),
           )
         },
-        onPlaying: () => {
+        onPlaying: (playInfo) => {
           if (mySeq !== requestSeqRef.current) return
           setAutoplayBlocked(false)
           setPlayerState('playing')
+          const attempt = activeAttemptRef.current
+          if (attempt && attempt.requestSeq === mySeq) {
+            attempt.hasPlayingEvent = true
+            attempt.initialSeekPending = playInfo.initialSeekPending
+            // V6：若进入新的播放周期（如用户从播完状态重播），同步新周期并重置 completed
+            if (playInfo.playbackCycleId !== attempt.playbackCycleId) {
+              attempt.playbackCycleId = playInfo.playbackCycleId
+              attempt.completed = false
+              attempt.playingStartSec = playInfo.currentSec
+            }
+            if (!attempt.confirmed) {
+              attempt.playingStartSec = playInfo.currentSec
+            }
+            const confirmedNow = tryConfirmActiveAttempt({
+              currentSec: playInfo.currentSec,
+              durationSec: playInfo.durationSec,
+              readyState: playInfo.readyState,
+              videoWidth: playInfo.videoWidth,
+              videoHeight: playInfo.videoHeight,
+              initialSeekPending: playInfo.initialSeekPending,
+            })
+            if (confirmedNow && confirmedEpisodeRef.current?.requestSeq === mySeq) {
+              confirmedEpisodeRef.current = {
+                ...confirmedEpisodeRef.current,
+                currentSec: playInfo.currentSec,
+                durationSec: playInfo.durationSec > 0 ? playInfo.durationSec : confirmedEpisodeRef.current.durationSec,
+                completed: attempt.completed,
+              }
+            }
+          }
         },
         onPaused: () => {
           if (mySeq !== requestSeqRef.current) return
           setPlayerState('paused')
-          flushLoadedProgress('flush')
+          const attempt = activeAttemptRef.current
+          if (attempt && attempt.requestSeq === mySeq && attempt.confirmed) {
+            void flushLoadedProgress('flush', { onlyIfRequestSeq: mySeq })
+          }
         },
         onBuffering: () => {
           if (mySeq !== requestSeqRef.current) return
           setPlayerState('buffering')
         },
-        onTimeUpdate: (cur, dur) => {
+        onTimeUpdate: (cur, dur, timeInfo) => {
           if (mySeq !== requestSeqRef.current) return
           setCurrentSec(cur)
           if (dur > 0) setDurationSec(dur)
-          if (loadedEpisodeRef.current) {
-            loadedEpisodeRef.current.currentSec = cur
-            if (dur > 0) loadedEpisodeRef.current.durationSec = dur
+          const attempt = activeAttemptRef.current
+          if (!attempt || attempt.requestSeq !== mySeq) return
+          attempt.currentSec = cur
+          if (dur > 0) attempt.durationSec = dur
+          attempt.initialSeekPending = timeInfo.initialSeekPending
+
+          if (!attempt.confirmed) {
+            if (!timeInfo.paused) {
+              tryConfirmActiveAttempt({
+                currentSec: cur,
+                durationSec: dur,
+                readyState: timeInfo.readyState,
+                videoWidth: timeInfo.videoWidth,
+                videoHeight: timeInfo.videoHeight,
+                initialSeekPending: timeInfo.initialSeekPending,
+              })
+            }
+          } else if (confirmedEpisodeRef.current?.requestSeq === mySeq) {
+            confirmedEpisodeRef.current = {
+              ...confirmedEpisodeRef.current,
+              currentSec: cur,
+              durationSec: dur > 0 ? dur : confirmedEpisodeRef.current.durationSec,
+            }
           }
-          flushLoadedProgress('tick')
+          if (attempt.confirmed) {
+            void flushLoadedProgress('tick', { onlyIfRequestSeq: mySeq })
+          }
         },
-        onSeeked: (cur, dur) => {
+        onSeeked: (cur, dur, seekInfo) => {
           if (mySeq !== requestSeqRef.current) return
           setCurrentSec(cur)
           if (dur > 0) setDurationSec(dur)
-          if (loadedEpisodeRef.current) {
-            loadedEpisodeRef.current.currentSec = cur
-            if (dur > 0) loadedEpisodeRef.current.durationSec = dur
-            loadedEpisodeRef.current.completed = false
+          const attempt = activeAttemptRef.current
+          if (!attempt || attempt.requestSeq !== mySeq) return
+          attempt.currentSec = cur
+          if (dur > 0) attempt.durationSec = dur
+          if (seekInfo.initialSeekCompleted) {
+            attempt.initialSeekPending = false
+            attempt.playingStartSec = cur
           }
-          flushLoadedProgress('flush')
+          // V3 + V4：自动续播定位与清空归零属于程序性定位，绝不作为用户拖动上报进度
+          if (seekInfo.programmatic) return
+          if (!attempt.confirmed) return
+          attempt.completed = false
+          if (confirmedEpisodeRef.current?.requestSeq === mySeq) {
+            confirmedEpisodeRef.current = {
+              ...confirmedEpisodeRef.current,
+              currentSec: cur,
+              durationSec: dur > 0 ? dur : confirmedEpisodeRef.current.durationSec,
+              completed: false,
+            }
+          }
+          void flushLoadedProgress('flush', { completed: false, onlyIfRequestSeq: mySeq })
         },
         onAutoplayBlocked: () => {
           if (mySeq !== requestSeqRef.current) return
+          // 自动播放被拦截：绝不晋升 confirmedEpisodeRef，保留上一已播剧集位置
           setAutoplayBlocked(true)
           setPlayerState('paused')
         },
-        onEnded: () => {
+        onEnded: ({ playbackCycleId }) => {
           if (mySeq !== requestSeqRef.current) return
-          if (endedHandledSeqRef.current === mySeq) return
-          endedHandledSeqRef.current = mySeq
+          if (
+            endedHandledCycleRef.current &&
+            endedHandledCycleRef.current.requestSeq === mySeq &&
+            endedHandledCycleRef.current.cycleId === playbackCycleId
+          ) {
+            return
+          }
+          endedHandledCycleRef.current = { requestSeq: mySeq, cycleId: playbackCycleId }
 
-          if (loadedEpisodeRef.current) {
-            loadedEpisodeRef.current.completed = true
-            if (loadedEpisodeRef.current.durationSec > 0) {
-              loadedEpisodeRef.current.currentSec = loadedEpisodeRef.current.durationSec
+          const attempt = activeAttemptRef.current
+          if (attempt && attempt.requestSeq === mySeq) {
+            attempt.completed = true
+            attempt.confirmed = true
+            if (attempt.durationSec > 0) {
+              attempt.currentSec = attempt.durationSec
+            }
+            if (!clearedAwaitingPlayRef.current || clearResetUserPlayedRef.current) {
+              clearedAwaitingPlayRef.current = false
+              confirmedEpisodeRef.current = {
+                sourceId: attempt.sourceId,
+                bookUrl: attempt.bookUrl,
+                chapter: attempt.chapter,
+                index: attempt.index,
+                episodeId: attempt.episodeId,
+                requestSeq: attempt.requestSeq,
+                currentSec: attempt.currentSec,
+                durationSec: attempt.durationSec,
+                completed: true,
+              }
             }
           }
-          flushLoadedProgress('flush', { completed: true })
+          void flushLoadedProgress('flush', { completed: true, onlyIfRequestSeq: mySeq })
 
           const nextIdx = findNextPlayableIndex(bookRef.current.chapters, targetIndex, 1)
           if (autoNextRef.current && nextIdx !== null) {
             setResumePrompt(null)
-            void loadEpisode(nextIdx, { seekSec: 0, autoPlay: true })
+            void loadEpisode(nextIdx, { seekSec: 0, autoPlay: true, skipFlushPrevious: true })
           } else {
             setPlayerState('ended')
           }
@@ -689,16 +978,20 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
           // 第 2 阶段：明确过期时按原集仅自动重解析一次，并恢复原播放秒数
           if (looksExpired && expiryRefreshedEpisodeRef.current !== episodeKey) {
             expiryRefreshedEpisodeRef.current = episodeKey
-            const resumeSec = Math.max(0, Math.floor(loadedEpisodeRef.current?.currentSec ?? initialSeekSec))
+            const attemptSec = activeAttemptRef.current?.requestSeq === mySeq ? activeAttemptRef.current.currentSec : initialSeekSec
+            const resumeSec = Math.max(0, Math.floor(attemptSec))
             toast.info(t('video.refreshingExpiredUrl', '播放地址已过期，正在自动刷新并恢复原进度…'))
             void loadEpisode(targetIndex, {
               forceRefresh: true,
               seekSec: resumeSec,
               autoPlay: true,
               isExpiryRefresh: true,
+              skipFlushPrevious: true,
             })
             return
           }
+          // 媒体加载/解码失败：保留最后一次已确认播放快照，绝不以本集覆盖
+          activeAttemptRef.current = null
           setErrorView({
             ...formatMediaError(mediaErr),
             fallbackPageUrl: result.fallbackPageUrl ?? undefined,
@@ -707,7 +1000,7 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
         },
       })
     } catch (err) {
-      if (abortCtrl.signal.aborted || mySeq !== requestSeqRef.current) return
+      if (abortCtrl.signal.aborted || mySeq !== requestSeqRef.current || myIntentSeq !== userIntentSeqRef.current) return
       // 第 2 阶段：普通超时/临时上游故障最多自动重试 2 次（1s / 3s 退避）；权限/登录/用户取消绝不循环重试
       const nextAttempt = retryAttempt + 1
       const retryDelay = isRetryableVideoResolveError(err) ? computeVideoRetryDelayMs(nextAttempt) : null
@@ -721,7 +1014,7 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
           }),
         )
         retryTimerRef.current = setTimeout(() => {
-          if (mySeq !== requestSeqRef.current) return
+          if (mySeq !== requestSeqRef.current || myIntentSeq !== userIntentSeqRef.current) return
           retryTimerRef.current = null
           setRetryStatusText(null)
           void loadEpisode(targetIndex, {
@@ -731,6 +1024,8 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
             preserveResumePrompt: options?.preserveResumePrompt,
             isExpiryRefresh: options?.isExpiryRefresh,
             retryAttempt: nextAttempt,
+            skipFlushPrevious: true,
+            expectedIntentSeq: myIntentSeq,
           })
         }, retryDelay)
         return
@@ -738,13 +1033,19 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
       setErrorView(formatApiError(err))
       setPlayerState('error')
     }
-  }, [clearPendingRetryTimer, flushLoadedProgress, formatApiError, formatMediaError, t])
+  }, [clearPendingRetryTimer, flushLoadedProgress, formatApiError, formatMediaError, t, tryConfirmActiveAttempt])
 
-  // 初次进入先向服务端拉取最新进度（防 F5 刷新 #reader 时 sessionStorage 快照过期），再解析首播剧集
+  // V5：初次进入先向服务端拉取最新进度与版本元数据；若用户等待期间已手动选集/换源/清空/离开，
+  // 旧历史绝不能主动切集、跳秒或重现续播弹窗，但作品身份仍一致时仍单独同步 revision 元数据避免盲写。
   useEffect(() => {
     stopOtherMediaPlayback()
     let active = true
     const initAbort = new AbortController()
+    initAbortRef.current = initAbort
+    const bootIntentSeq = userIntentSeqRef.current
+    const bootSourceId = openBook.details.sourceId
+    const bootBookUrl = openBook.bookUrl
+    const metaGate = historyMetaGateRef.current ?? createHistoryMetaGate()
 
     const bootstrap = async () => {
       let targetIdx = initialSelectedIndex
@@ -752,22 +1053,43 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
       pendingSeekSecRef.current = 0
 
       try {
-        const historyResp = await api.videoHistory(openBook.details.sourceId, openBook.bookUrl, initAbort.signal).catch(() => null)
-        if (!active || initAbort.signal.aborted) return
-        if (historyResp) {
-          saverRef.current?.syncServerMeta(historyResp.currentRevision, historyResp.resetRevision)
-          const map: Record<string, VideoEpisodeHistoryItem> = {}
-          for (const ep of historyResp.episodes) {
-            map[ep.episodeId] = ep
-          }
-          setEpisodeHistory(map)
+        const historyResp = await api.videoHistory(bootSourceId, bootBookUrl, initAbort.signal).catch(() => null)
+        if (!active || initAbort.signal.aborted) {
+          metaGate.resolve()
+          return
         }
+        const sameBook = bookRef.current.details.sourceId === bootSourceId && bookRef.current.bookUrl === bootBookUrl
+        if (historyResp && sameBook) {
+          // 作品身份仍一致且未处于清空态时，同步服务端 revision/resetRevision 与逐集标签（不覆盖更新的本地记录）
+          if (!clearingInFlightRef.current && !clearedAwaitingPlayRef.current) {
+            saverRef.current?.syncServerMeta(historyResp.currentRevision, historyResp.resetRevision)
+            setEpisodeHistory((prev) => {
+              const merged: Record<string, VideoEpisodeHistoryItem> = { ...prev }
+              for (const ep of historyResp.episodes) {
+                const existing = merged[ep.episodeId]
+                if (!existing || ep.updatedAt >= existing.updatedAt) {
+                  merged[ep.episodeId] = ep
+                }
+              }
+              return merged
+            })
+          }
+        }
+        metaGate.resolve()
+
+        // 若用户在等待 history 返回期间已经执行过手动选集、换源、清空等操作，立即终止自动导航
+        if (!sameBook || userIntentSeqRef.current !== bootIntentSeq) return
+
         const fresh = historyResp?.latestProgress
-          ?? (await api.progress(openBook.details.sourceId, openBook.bookUrl, initAbort.signal))
+          ?? (await api.progress(bootSourceId, bootBookUrl, initAbort.signal))
         if (!active || initAbort.signal.aborted) return
-        if (fresh) {
+        const stillSameBook = bookRef.current.details.sourceId === bootSourceId && bookRef.current.bookUrl === bootBookUrl
+        if (!stillSameBook) return
+        if (fresh && !clearingInFlightRef.current && !clearedAwaitingPlayRef.current) {
           saverRef.current?.syncServerMeta(fresh.revision, fresh.resetRevision)
         }
+        if (userIntentSeqRef.current !== bootIntentSeq) return
+
         if (fresh && (!openBook.progress || fresh.updatedAt > openBook.progress.updatedAt)) {
           const freshMatch = matchProgressEpisode(openBook.chapters, fresh)
           if (freshMatch.kind === 'matched') {
@@ -804,22 +1126,33 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
           }
         }
       } catch {
+        metaGate.resolve()
         // 离线或拉取失败时平滑回退到开书快照里的进度
       }
       if (!active || initAbort.signal.aborted) return
-      void loadEpisode(targetIdx, { seekSec, autoPlay: true, preserveResumePrompt: true })
+      if (userIntentSeqRef.current !== bootIntentSeq) return
+      if (bookRef.current.details.sourceId !== bootSourceId || bookRef.current.bookUrl !== bootBookUrl) return
+      void loadEpisode(targetIdx, {
+        seekSec,
+        autoPlay: true,
+        preserveResumePrompt: true,
+        expectedIntentSeq: bootIntentSeq,
+      })
     }
 
     void bootstrap()
     return () => {
       active = false
+      userIntentSeqRef.current += 1
+      metaGate.resolve()
       initAbort.abort()
       clearPendingRetryTimer()
       longPressRef.current?.cancel()
       prefetchAbortRef.current?.abort()
       resolveAbortRef.current?.abort()
       requestSeqRef.current++
-      flushLoadedProgress('flush', { keepalive: true })
+      void flushLoadedProgress('flush', { keepalive: true })
+      saverRef.current?.dispose()
       controllerRef.current?.destroy()
       controllerRef.current = null
     }
@@ -843,6 +1176,40 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
     }
   }, [book.details.sourceId, book.bookUrl])
 
+  // V1：将当前打开作品绑定到统一离线补传监听器，online 恢复走统一单飞调度器（不再双轨竞态提交）
+  useEffect(() => {
+    const sId = book.details.sourceId
+    const bUrl = book.bookUrl
+    return registerProgressFlushListener(sId, bUrl, {
+      onSynced: (_item, saved) => {
+        saverRef.current?.notifyExternalSync(saved)
+      },
+      onConflict: (item, conflict) => {
+        if (!conflict) return
+        saverRef.current?.notifyExternalConflict(conflict, {
+          sourceId: item.sourceId,
+          bookUrl: item.bookUrl,
+          chapterUrl: item.chapterUrl,
+          chapterIndex: item.chapterIndex,
+          scrollPosition: item.scrollPosition,
+          positionMs: item.positionMs ?? 0,
+          durationMs: item.durationMs ?? null,
+          chapterTitle: item.chapterTitle ?? '',
+          bookKind: 'video',
+          episodeId: item.episodeId ?? extractEpisodeId(item.chapterUrl),
+          completed: Boolean(item.completed),
+          baseRevision: item.baseRevision,
+          resetRevision: item.resetRevision,
+          forceOverwrite: false,
+          updatedAt: item.updatedAt,
+        })
+      },
+      onResetRejected: (_item, serverProgress) => {
+        saverRef.current?.notifyExternalResetRejected(serverProgress)
+      },
+    })
+  }, [book.details.sourceId, book.bookUrl])
+
   // 切后台 / 关闭页 / 网络恢复 / 窗口失焦事件监听（同时取消长按加速与受控预解析）
   useEffect(() => {
     if (typeof window === 'undefined') return
@@ -850,7 +1217,7 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
       if (document.visibilityState === 'hidden') {
         longPressRef.current?.cancel()
         prefetchAbortRef.current?.abort()
-        flushLoadedProgress('flush', { keepalive: true })
+        void flushLoadedProgress('flush', { keepalive: true })
       }
     }
     const onBlur = () => {
@@ -861,10 +1228,12 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
     const onPageHide = () => {
       longPressRef.current?.cancel()
       prefetchAbortRef.current?.abort()
-      flushLoadedProgress('flush', { keepalive: true })
+      void flushLoadedProgress('flush', { keepalive: true })
     }
     const onOnline = () => {
-      void saverRef.current?.retryPendingIfNeeded()
+      void flushUnifiedOfflineProgress({
+        onlyBook: { sourceId: bookRef.current.details.sourceId, bookUrl: bookRef.current.bookUrl },
+      })
     }
     document.addEventListener('visibilitychange', onVisibility)
     window.addEventListener('blur', onBlur)
@@ -967,6 +1336,7 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
       if (playerState === 'external' || playerState === 'error' || playerState === 'resolving') return
       if (event.code === 'Space' || event.key === ' ') {
         event.preventDefault()
+        clearResetUserPlayedRef.current = true
         void controllerRef.current?.togglePlay()
       } else if (event.key === 'ArrowLeft') {
         event.preventDefault()
@@ -1022,29 +1392,86 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
     }
   }
 
+  // V3：清空观看记录——两阶段服务端确认，不猜测版本号，失败可恢复，成功后忽略 seeked/pause/hide/unmount 自动写回
   const handleClearProgress = async () => {
+    if (clearingInFlightRef.current) return
     if (typeof window !== 'undefined') {
       const ok = window.confirm(
         t('video.clearProgressConfirm', '确定清空这部短剧的观看记录吗？书架收藏会保留。'),
       )
       if (!ok) return
     }
-    try {
-      saverRef.current?.markCleared()
-      await api.deleteProgress(book.details.sourceId, book.bookUrl)
-      removeOfflineProgress(book.details.sourceId, book.bookUrl)
+    const curBook = bookRef.current
+    const targetSourceId = curBook.details.sourceId
+    const targetBookUrl = curBook.bookUrl
+    const targetSaver = saverRef.current
+    clearingInFlightRef.current = true
+    userIntentSeqRef.current += 1
+    controllerRef.current?.pause()
+    targetSaver?.pauseForClear()
+
+    const applyClearConfirmed = async () => {
+      removeOfflineProgress(targetSourceId, targetBookUrl)
+      try {
+        const freshHist = await api.videoHistory(targetSourceId, targetBookUrl)
+        if (saverRef.current === targetSaver && !targetSaver?.isDisposed()) {
+          targetSaver?.completeClear(freshHist.currentRevision, freshHist.resetRevision)
+        }
+      } catch {
+        // 删除成功但取版本失败：禁止盲目猜测版本号，等待下次核对服务端真实版本后再恢复写入
+        if (saverRef.current === targetSaver && !targetSaver?.isDisposed()) {
+          targetSaver?.markClearNeedsReconcile()
+        }
+      }
+      if (bookRef.current.details.sourceId !== targetSourceId || bookRef.current.bookUrl !== targetBookUrl) {
+        return
+      }
+      clearedAwaitingPlayRef.current = true
+      clearResetUserPlayedRef.current = false
+      confirmedEpisodeRef.current = null
+      if (activeAttemptRef.current) {
+        activeAttemptRef.current.confirmed = false
+        activeAttemptRef.current.hasPlayingEvent = false
+        activeAttemptRef.current.currentSec = 0
+        activeAttemptRef.current.completed = false
+      }
       setEpisodeHistory({})
       setProgressConflict(null)
       setResumePrompt(null)
       setTocNotice(null)
-      if (loadedEpisodeRef.current) {
-        loadedEpisodeRef.current.currentSec = 0
-        loadedEpisodeRef.current.completed = false
-      }
-      controllerRef.current?.seekTo(0)
+      setCurrentSec(0)
+      controllerRef.current?.seekTo(0, { programmatic: true })
       toast.success(t('video.clearProgressSuccess', '已清空观看记录'))
+    }
+
+    try {
+      await api.deleteProgress(targetSourceId, targetBookUrl)
+      await applyClearConfirmed()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t('video.clearProgressFailed', '清空观看记录失败'))
+      const definiteServerReject = err instanceof ApiHttpError && err.status >= 400
+      if (definiteServerReject) {
+        // 明确失败（如 500/403）：不递增版本、不清空本地可恢复快照、明确提示重试
+        targetSaver?.abortClearAndRestore()
+        toast.error(err instanceof Error ? err.message : t('video.clearProgressFailed', '清空观看记录失败'))
+      } else {
+        // 超时或断网（不确定服务端是否已执行删除）：先核对服务端真实状态，绝不盲写旧记录
+        try {
+          const checkHist = await api.videoHistory(targetSourceId, targetBookUrl)
+          const serverStillHasHistory = Boolean(checkHist.latestProgress) || checkHist.episodes.length > 0
+          if (!serverStillHasHistory) {
+            await applyClearConfirmed()
+          } else {
+            targetSaver?.syncServerMeta(checkHist.currentRevision, checkHist.resetRevision)
+            targetSaver?.abortClearAndRestore()
+            toast.error(err instanceof Error ? err.message : t('video.clearProgressFailed', '清空观看记录失败'))
+          }
+        } catch {
+          targetSaver?.markClearNeedsReconcile()
+          toast.error(err instanceof Error ? err.message : t('video.clearProgressFailed', '清空观看记录失败，请检查网络后重试'))
+        }
+      }
+    } finally {
+      clearingInFlightRef.current = false
     }
   }
 
@@ -1086,12 +1513,13 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
           forceRefresh: true,
           seekSec: Math.floor(matched.resumePositionMs / 1000),
           autoPlay: true,
+          userInitiated: true,
         })
       } else {
         setTocNotice('removed')
         const firstPlayable = findFirstPlayableIndex(fresh, 0)
         if (firstPlayable >= 0) {
-          void loadEpisode(firstPlayable, { forceRefresh: true, seekSec: 0, autoPlay: true })
+          void loadEpisode(firstPlayable, { forceRefresh: true, seekSec: 0, autoPlay: true, userInitiated: true })
         }
       }
       toast.success(t('video.tocRefreshed', '剧集目录已刷新'))
@@ -1102,23 +1530,113 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
     }
   }
 
+  // V2：换源严格隔离新旧作品身份、保存器、版本与历史——失败保留 A 原状，成功重置并仅按 B 自己的历史恢复确认集
   const handleSourceSwitch = async (chosen: { result: SearchResult; chapters: Chapter[]; targetChapterIndex: number }) => {
+    const prevBook = bookRef.current
+    const prevSaver = saverRef.current
     try {
-      const switched = await switchBookSource(book, chosen, t('common.unknownBook', '未知书名'))
+      // 1. 换源前暂停旧源播放并将 A 的已确认进度按 A 自己的身份落库（失败则保留在 A 的离线队列中）
+      controllerRef.current?.pause()
+      await flushLoadedProgress('flush')
+      await prevSaver?.waitForIdle()
+
+      // 2. 调用换源接口；若失败，A 的播放器、bookRef 与 saverRef 保持完好可用
+      const switched = await switchBookSource(prevBook, chosen, t('common.unknownBook', '未知书名'))
       const nextBook: OpenBook = {
-        ...book,
+        ...prevBook,
         ...switched.book,
         bookKind: 'video',
         details: { ...switched.book.details, bookKind: 'video' },
       }
       const targetIndex = findFirstPlayableIndex(nextBook.chapters, switched.targetChapterIndex)
+
+      // 3. 换源已落库：彻底隔离并销毁 A 的异步任务与保存器（绝不让 A 的延迟响应覆盖 B）
+      const myIntentSeq = ++userIntentSeqRef.current
+      requestSeqRef.current += 1
+      initAbortRef.current?.abort()
+      resolveAbortRef.current?.abort()
+      prefetchAbortRef.current?.abort()
+      clearPendingRetryTimer()
+      controllerRef.current?.teardownMedia()
+      prevSaver?.dispose()
+
+      activeAttemptRef.current = null
+      confirmedEpisodeRef.current = null
+      endedHandledCycleRef.current = null
+      expiryRefreshedEpisodeRef.current = null
+      prefetchedNextRef.current = null
+      clearedAwaitingPlayRef.current = false
+      clearResetUserPlayedRef.current = true
+
+      // 4. 为 B 创建全新的独立保存器与元数据闸门，重置冲突、历史、重试状态
+      const nextMetaGate = createHistoryMetaGate()
+      const nextSaver = createSaverForBook(nextBook.details.sourceId, nextBook.bookUrl)
+      saverRef.current = nextSaver
       bookRef.current = nextBook
       setBook(nextBook)
       setShowSourceSwitch(false)
+      setEpisodeHistory({})
+      setProgressConflict(null)
+      setRetryStatusText(null)
       setResumePrompt(null)
       setTocNotice(null)
+      setSyncState('idle')
+      setLastSyncedAt(null)
+
+      // 5. 读取 B 自己的 revision / resetRevision 与逐集历史；仅当确认为用户选定的同一集才恢复 B 的秒数
+      let targetSeekSec = 0
+      try {
+        const bHistory = await api.videoHistory(nextBook.details.sourceId, nextBook.bookUrl)
+        if (
+          myIntentSeq === userIntentSeqRef.current &&
+          bookRef.current.details.sourceId === nextBook.details.sourceId &&
+          bookRef.current.bookUrl === nextBook.bookUrl
+        ) {
+          nextSaver.syncServerMeta(bHistory.currentRevision, bHistory.resetRevision)
+          const bMap: Record<string, VideoEpisodeHistoryItem> = {}
+          for (const ep of bHistory.episodes) {
+            bMap[ep.episodeId] = ep
+          }
+          setEpisodeHistory(bMap)
+          const targetChapter = targetIndex >= 0 ? nextBook.chapters[targetIndex] : undefined
+          if (targetChapter) {
+            const targetEpId = extractEpisodeId(targetChapter.url)
+            const matchedEp = bMap[targetEpId]
+              ?? (bHistory.latestProgress &&
+                (bHistory.latestProgress.episodeId === targetEpId || bHistory.latestProgress.chapterUrl === targetChapter.url)
+                ? {
+                    episodeId: targetEpId,
+                    chapterIndex: bHistory.latestProgress.chapterIndex,
+                    chapterTitle: bHistory.latestProgress.chapterTitle,
+                    chapterUrl: bHistory.latestProgress.chapterUrl,
+                    positionMs: bHistory.latestProgress.positionMs ?? 0,
+                    durationMs: bHistory.latestProgress.durationMs ?? null,
+                    completed: Boolean(bHistory.latestProgress.completed),
+                    revision: bHistory.currentRevision,
+                    resetRevision: bHistory.resetRevision,
+                    updatedAt: bHistory.latestProgress.updatedAt,
+                  }
+                : null)
+            if (matchedEp && !matchedEp.completed && shouldOfferResumePrompt(matchedEp.positionMs, matchedEp.durationMs ?? undefined, false)) {
+              targetSeekSec = Math.floor(matchedEp.positionMs / 1000)
+            }
+          }
+        }
+      } catch {
+        // 离线或拉取 B 历史失败：B 从头播放
+      } finally {
+        nextMetaGate.resolve()
+      }
+
+      if (myIntentSeq !== userIntentSeqRef.current) return
       if (targetIndex >= 0) {
-        void loadEpisode(targetIndex, { forceRefresh: true, seekSec: 0, autoPlay: true })
+        void loadEpisode(targetIndex, {
+          forceRefresh: true,
+          seekSec: targetSeekSec,
+          autoPlay: true,
+          skipFlushPrevious: true,
+          expectedIntentSeq: myIntentSeq,
+        })
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t('common.failed', '操作失败'))
@@ -1216,7 +1734,7 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
       if (nextPlayableIndex !== null) {
         const nextTitle = bookRef.current.chapters[nextPlayableIndex]?.title ?? ''
         setLiveAnnouncement(t('video.switchingToEpisode', { title: nextTitle, defaultValue: `切换到 ${nextTitle}` }))
-        void loadEpisode(nextPlayableIndex, { seekSec: 0, autoPlay: true })
+        void loadEpisode(nextPlayableIndex, { seekSec: 0, autoPlay: true, userInitiated: true })
       } else {
         toast.info(t('video.alreadyLastEpisode', '已是最后一集'))
       }
@@ -1224,7 +1742,7 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
       if (prevPlayableIndex !== null) {
         const prevTitle = bookRef.current.chapters[prevPlayableIndex]?.title ?? ''
         setLiveAnnouncement(t('video.switchingToEpisode', { title: prevTitle, defaultValue: `切换到 ${prevTitle}` }))
-        void loadEpisode(prevPlayableIndex, { seekSec: 0, autoPlay: true })
+        void loadEpisode(prevPlayableIndex, { seekSec: 0, autoPlay: true, userInitiated: true })
       } else {
         toast.info(t('video.alreadyFirstEpisode', '已是第一集'))
       }
@@ -1240,10 +1758,46 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
   }
 
   const handleManualPlayAfterAutoplayBlock = async () => {
+    userIntentSeqRef.current += 1
+    clearResetUserPlayedRef.current = true
     const res = await controllerRef.current?.play()
     if (res === 'playing') {
       setAutoplayBlocked(false)
     }
+  }
+
+  // V6：统一重播入口（横幅「重新播放」与播完遮罩「重新播放」共用），推进播放周期并复位完成态，使新一轮播完再次生效
+  const handleReplayEpisode = async () => {
+    userIntentSeqRef.current += 1
+    clearResetUserPlayedRef.current = true
+    setResumePrompt(null)
+    const ctrl = controllerRef.current
+    const attempt = activeAttemptRef.current
+    if (ctrl && ctrl.getVideo() && attempt && attempt.requestSeq === requestSeqRef.current) {
+      const { status, playbackCycleId } = await ctrl.replay()
+      attempt.playbackCycleId = playbackCycleId
+      attempt.completed = false
+      attempt.currentSec = 0
+      attempt.initialSeekPending = false
+      attempt.playingStartSec = 0
+      setCurrentSec(0)
+      if (status === 'blocked') {
+        setAutoplayBlocked(true)
+        setPlayerState('paused')
+      } else if (status === 'playing') {
+        setAutoplayBlocked(false)
+        setPlayerState('playing')
+        if (confirmedEpisodeRef.current && confirmedEpisodeRef.current.requestSeq === attempt.requestSeq) {
+          confirmedEpisodeRef.current = {
+            ...confirmedEpisodeRef.current,
+            currentSec: 0,
+            completed: false,
+          }
+        }
+      }
+      return
+    }
+    void loadEpisode(selectedIndexRef.current, { seekSec: 0, autoPlay: true, userInitiated: true })
   }
 
   const handleLocateCurrent = () => {
@@ -1357,7 +1911,7 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
                     className="primary-button"
                     onClick={() => {
                       setResumePrompt(null)
-                      void loadEpisode(nextPlayableIndex, { seekSec: 0, autoPlay: true })
+                      void loadEpisode(nextPlayableIndex, { seekSec: 0, autoPlay: true, userInitiated: true })
                     }}
                   >
                     {t('video.nextEpisode', '下一集')}
@@ -1366,11 +1920,7 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
                 <button
                   type="button"
                   className="subtle-button"
-                  onClick={() => {
-                    setResumePrompt(null)
-                    controllerRef.current?.seekTo(0)
-                    void controllerRef.current?.play()
-                  }}
+                  onClick={() => void handleReplayEpisode()}
                 >
                   {t('video.replayEpisode', '重新播放')}
                 </button>
@@ -1381,9 +1931,11 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
                   type="button"
                   className="primary-button"
                   onClick={() => {
+                    userIntentSeqRef.current += 1
+                    clearResetUserPlayedRef.current = true
                     const sec = Math.floor(resumePrompt.positionMs / 1000)
                     setResumePrompt(null)
-                    controllerRef.current?.seekTo(sec)
+                    controllerRef.current?.seekTo(sec, { programmatic: true })
                     void controllerRef.current?.play()
                   }}
                 >
@@ -1396,13 +1948,7 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
                   type="button"
                   className="subtle-button"
                   onClick={() => {
-                    setResumePrompt(null)
-                    controllerRef.current?.seekTo(0)
-                    if (loadedEpisodeRef.current) {
-                      loadedEpisodeRef.current.currentSec = 0
-                    }
-                    flushLoadedProgress('flush')
-                    void controllerRef.current?.play()
+                    void handleReplayEpisode()
                   }}
                 >
                   {t('video.restartFromBeginning', '从头播放')}
@@ -1450,7 +1996,7 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
                   const matched = matchProgressEpisode(book.chapters, conflict.serverProgress)
                   if (matched.kind === 'matched') {
                     const seekSec = matched.completed ? 0 : Math.floor(matched.resumePositionMs / 1000)
-                    void loadEpisode(matched.index, { seekSec, autoPlay: true })
+                    void loadEpisode(matched.index, { seekSec, autoPlay: true, userInitiated: true })
                   }
                 }
               }}
@@ -1564,7 +2110,7 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
                     <button
                       type="button"
                       className="primary-button"
-                      onClick={() => void loadEpisode(nextPlayableIndex, { seekSec: 0, autoPlay: true })}
+                      onClick={() => void loadEpisode(nextPlayableIndex, { seekSec: 0, autoPlay: true, userInitiated: true })}
                     >
                       {t('video.nextEpisode', '下一集')}
                     </button>
@@ -1572,10 +2118,7 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
                   <button
                     type="button"
                     className="subtle-button"
-                    onClick={() => {
-                      controllerRef.current?.seekTo(0)
-                      void controllerRef.current?.play()
-                    }}
+                    onClick={() => void handleReplayEpisode()}
                   >
                     {t('video.replayEpisode', '重新播放')}
                   </button>
@@ -1671,7 +2214,7 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
                     <button
                       type="button"
                       className="subtle-button"
-                      onClick={() => void loadEpisode(selectedIndex, { forceRefresh: true })}
+                      onClick={() => void loadEpisode(selectedIndex, { forceRefresh: true, userInitiated: true })}
                     >
                       {t('common.retry', '重试')}
                     </button>
@@ -1712,7 +2255,7 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
                     <button
                       type="button"
                       className={errorView.fallbackPageUrl ? 'subtle-button' : 'primary-button'}
-                      onClick={() => void loadEpisode(selectedIndex, { forceRefresh: true, seekSec: Math.floor(currentSec) })}
+                      onClick={() => void loadEpisode(selectedIndex, { forceRefresh: true, seekSec: Math.floor(currentSec), userInitiated: true })}
                     >
                       {t('common.retry', '重试')}
                     </button>
@@ -1736,7 +2279,7 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
                     <button
                       type="button"
                       className="subtle-button"
-                      onClick={() => void loadEpisode(nextPlayableIndex, { seekSec: 0, autoPlay: true })}
+                      onClick={() => void loadEpisode(nextPlayableIndex, { seekSec: 0, autoPlay: true, userInitiated: true })}
                     >
                       {t('video.nextEpisode', '下一集')}
                     </button>
@@ -1756,7 +2299,7 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
                 type="button"
                 className="video-action-btn"
                 disabled={prevPlayableIndex === null}
-                onClick={() => prevPlayableIndex !== null && void loadEpisode(prevPlayableIndex, { seekSec: 0, autoPlay: true })}
+                onClick={() => prevPlayableIndex !== null && void loadEpisode(prevPlayableIndex, { seekSec: 0, autoPlay: true, userInitiated: true })}
                 title={t('video.prevEpisode', '上一集')}
                 aria-label={t('video.prevEpisode', '上一集')}
               >
@@ -1768,7 +2311,10 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
                 type="button"
                 className="video-action-btn"
                 disabled={!resolvedMedia || playerState === 'resolving' || playerState === 'external'}
-                onClick={() => void controllerRef.current?.togglePlay()}
+                onClick={() => {
+                  clearResetUserPlayedRef.current = true
+                  void controllerRef.current?.togglePlay()
+                }}
                 title={playerState === 'playing' ? t('common.pause', '暂停') : t('video.play', '播放')}
                 aria-label={playerState === 'playing' ? t('common.pause', '暂停') : t('video.play', '播放')}
               >
@@ -1799,7 +2345,7 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
                 type="button"
                 className="video-action-btn"
                 disabled={nextPlayableIndex === null}
-                onClick={() => nextPlayableIndex !== null && void loadEpisode(nextPlayableIndex, { seekSec: 0, autoPlay: true })}
+                onClick={() => nextPlayableIndex !== null && void loadEpisode(nextPlayableIndex, { seekSec: 0, autoPlay: true, userInitiated: true })}
                 title={t('video.nextEpisode', '下一集')}
                 aria-label={t('video.nextEpisode', '下一集')}
               >
@@ -1992,7 +2538,7 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
                       aria-current={active ? 'true' : undefined}
                       onClick={() => {
                         setResumePrompt(null)
-                        void loadEpisode(idx, { seekSec: 0, autoPlay: true })
+                        void loadEpisode(idx, { seekSec: 0, autoPlay: true, userInitiated: true })
                         if (typeof window !== 'undefined' && window.innerWidth <= 768) {
                           setEpisodePanelOpen(false)
                         }

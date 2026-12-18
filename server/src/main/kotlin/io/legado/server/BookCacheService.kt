@@ -11,6 +11,8 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -34,7 +36,8 @@ class BookCacheService(
     /** ⚠️ 必须**留在最后**：既有调用点大量使用尾随 lambda 传 `log`。 */
     private val log: (String) -> Unit,
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scopeJob = SupervisorJob()
+    private val scope = CoroutineScope(scopeJob + Dispatchers.IO)
     private val jobs = ConcurrentHashMap<String, kotlinx.coroutines.Job>()
 
     /**
@@ -62,7 +65,10 @@ class BookCacheService(
             }
         }
     }
-    fun stop() { scope.cancel() }
+    fun stop() {
+        scopeJob.cancel()
+        runBlocking { withTimeoutOrNull(3_000L) { scopeJob.join() } }
+    }
 
     private fun isLocalBook(sourceId: String, bookUrl: String): Boolean {
         return sourceId == LocalBookParser.LOC_BOOK_SOURCE_ID ||

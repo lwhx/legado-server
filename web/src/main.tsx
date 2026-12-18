@@ -2,7 +2,7 @@ import { FormEvent, lazy, Suspense, useCallback, useEffect, useMemo, useReducer,
 import { createPortal } from 'react-dom'
 import { createRoot } from 'react-dom/client'
 import { useTranslation } from 'react-i18next'
-import { api, BookDetails, BookGroup, BookshelfItem, Chapter, LocalSearchHit, NetworkImportPreview, SearchResult, SearchStreamEvent, setCsrfToken, SourceGroupSummary, SourceRecord, SourceSummary, streamSearch, UNGROUPED_SOURCE_GROUP } from './api'
+import { api, BookDetails, BookGroup, BookshelfItem, Chapter, flushUnifiedOfflineProgress, LocalSearchHit, NetworkImportPreview, SearchResult, SearchStreamEvent, setCsrfToken, setCurrentAccountScope, SourceGroupSummary, SourceRecord, SourceSummary, streamSearch, UNGROUPED_SOURCE_GROUP } from './api'
 import { Icon } from './icons'
 import { Logo } from './Logo'
 import { Login } from './Login'
@@ -40,7 +40,7 @@ import { isLocalBook } from './localBook'
 import { describeShelfRemovePrompt, extractLocalLibraryBookId, isLocalLibraryBook } from './localBook'
 import { PwaManager } from './PwaManager'
 import { ErrorBoundary } from './ErrorBoundary'
-import { clearOfflineBook, flushOfflineProgress, removeOfflineProgress } from './offlineStorage'
+import { clearOfflineBook, removeOfflineProgress } from './offlineStorage'
 import { detectAmbiguousLegacyVideoKind, findFirstPlayableIndex, isVolumeChapter, matchProgressEpisode } from './videoProgress'
 
 const LazyVideoPlayerScreen = lazy(() => import('./VideoPlayerEntry'))
@@ -3727,20 +3727,7 @@ function App() {
 
   useEffect(() => {
     const handleOnline = () => {
-      void flushOfflineProgress(async (item) => {
-        await api.saveProgress(
-          item.sourceId,
-          item.bookUrl,
-          item.chapterUrl,
-          item.chapterIndex,
-          item.scrollPosition,
-          item.chapterTitle,
-          item.positionMs ?? undefined,
-          item.bookKind,
-          item.episodeId ?? undefined,
-          item.completed ?? undefined,
-        )
-      })
+      void flushUnifiedOfflineProgress()
     }
     window.addEventListener('online', handleOnline)
     return () => window.removeEventListener('online', handleOnline)
@@ -3750,8 +3737,12 @@ function App() {
     void api.session().then(async result => {
       setAuthenticated(result.authenticated)
       setCsrfToken(result.csrfToken ?? null)
+      setCurrentAccountScope(result.authenticated ? (result.accountScope ?? 'default') : null)
       setVideoEnabled(result.videoEnabled !== false)
       if (result.authenticated) {
+        if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+          void flushUnifiedOfflineProgress()
+        }
         void api.sources().then(setSources).catch(() => undefined)
         void api.videoProxySettings().then(cfg => {
           verifiedVideoChannelsRef.current = [
@@ -4022,6 +4013,7 @@ function App() {
       await api.logout()
     } finally {
       setCsrfToken(null)
+      setCurrentAccountScope(null)
       setAuthenticated(false)
     }
   }
@@ -4034,7 +4026,13 @@ function App() {
         <PwaManager />
         <Login onLogin={() => {
           setAuthenticated(true)
-          void api.session().then(res => setVideoEnabled(res.videoEnabled !== false)).catch(() => undefined)
+          void api.session().then(res => {
+            setVideoEnabled(res.videoEnabled !== false)
+            setCurrentAccountScope(res.authenticated ? (res.accountScope ?? 'default') : null)
+            if (res.authenticated && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+              void flushUnifiedOfflineProgress()
+            }
+          }).catch(() => undefined)
           void api.sources().then(setSources).catch(() => undefined)
           void api.getLocale().then(locRes => {
             if (locRes?.locale) void changeAppLanguage(normalizeLocale(locRes.locale))

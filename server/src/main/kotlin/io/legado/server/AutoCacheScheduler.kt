@@ -7,6 +7,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.time.Duration
@@ -203,7 +205,8 @@ class AutoCacheScheduler(
     private val audioRunning: () -> Set<String> = { emptySet() },
     private val log: (String) -> Unit = {},
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scopeJob = SupervisorJob()
+    private val scope = CoroutineScope(scopeJob + Dispatchers.IO)
     private val mutex = Mutex()
     private var job: Job? = null
 
@@ -220,7 +223,10 @@ class AutoCacheScheduler(
         }
     }
 
-    fun stop() { scope.cancel() }
+    fun stop() {
+        scopeJob.cancel()
+        runBlocking { withTimeoutOrNull(3_000L) { scopeJob.join() } }
+    }
 
     /**
      * 手动触发一轮（`POST /api/auto-cache/run-now`，便于验收）：忽略间隔，但**仍尊重启用开关**

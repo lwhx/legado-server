@@ -81,7 +81,14 @@ fun Route.authRoutes(
         get("/session") {
             val session = call.sessions.get<UserSession>()
             val csrf = session?.let(auth::csrf)
-            call.respond(SessionResponse(csrf != null, csrf, videoEnabled = videoEnabled))
+            call.respond(
+                SessionResponse(
+                    authenticated = csrf != null,
+                    csrfToken = csrf,
+                    videoEnabled = videoEnabled,
+                    accountScope = if (csrf != null) Database.DEFAULT_USER_SCOPE else null,
+                ),
+            )
         }
         post("/login") {
             val remote = call.request.origin.remoteHost

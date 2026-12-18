@@ -15,7 +15,10 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -64,7 +67,8 @@ class LocalLibraryService(
         get() = cacheManager.cacheQuotaBytesOverride
         set(value) { cacheManager.cacheQuotaBytesOverride = value }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scopeJob = SupervisorJob()
+    private val scope = CoroutineScope(scopeJob + Dispatchers.IO)
     private val paused = AtomicBoolean(false)
     private val scanCanceled = AtomicBoolean(false)
     private val lowDiskSpacePaused = AtomicBoolean(false)
@@ -303,7 +307,13 @@ class LocalLibraryService(
         stabilityWatcherJob?.cancel()
         maintenanceJob?.cancel()
         currentScanJob?.cancel()
-        scope.cancel()
+        synchronized(activeParseJobs) { activeParseJobs.values.toList() }.forEach { it.cancel() }
+        scopeJob.cancel()
+        runBlocking {
+            withTimeoutOrNull(5_000L) {
+                scopeJob.join()
+            }
+        }
     }
 
     // ==================== 配置与目录安全校验 ====================

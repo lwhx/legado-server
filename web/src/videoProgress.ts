@@ -461,35 +461,48 @@ export interface VideoProgressPayload {
 export type VideoSyncState = 'idle' | 'saving' | 'synced' | 'offline_pending' | 'error' | 'conflict'
 
 export interface VideoProgressSaverOptions {
+  /** 绑定归属作品，严禁将另一来源/作品的进度混写进当前保存器（V2）。 */
+  owner?: { sourceId: string; bookUrl: string }
   saveIntervalMs?: number
   now?: () => number
+  /** 首屏历史仍在加载时等待版本同步完成（V5），避免以未知版本盲写。 */
+  readyGate?: () => Promise<void> | null
   send: (payload: VideoProgressPayload, options: { keepalive: boolean }) => Promise<ReadingProgress | void>
   onStateChange?: (state: VideoSyncState, lastSyncedAt: number | null) => void
   onConflict?: (conflict: VideoProgressConflictInfo, localPayload: VideoProgressPayload) => void
+  onResetRejected?: (serverProgress: ReadingProgress | null) => void
 }
 
 /**
- * 视频进度串行落库器（覆盖 A05 / A06 / A09 及第 2 阶段跨设备冲突与重置代数）：
+ * 视频进度串行落库器（覆盖 A05 / A06 / A09、第 2 阶段冲突与重置代数，以及 V1/V2/V3/V5 隔离与一致性）：
+ * - 绑定独立作品归属（`owner`），换源销毁后绝不再影响新作品状态或混写旧源版本；
  * - 播放中按 10s 合并节流；暂停 / 拖动 / 切集 / 播完 / 切后台 / 退出立即提交；
  * - 严格单调递增 `updatedAt`，避免同毫秒或网络乱序导致旧集覆盖新集；
  * - 携带服务端 `baseRevision` 与 `resetRevision`，发生跨设备 409 冲突时暂停自动覆盖并通知用户选择；
- * - 清空记录或切到更新集后，丢弃更早的待发/重试任务；
+ * - 清空记录支持两阶段确认：清空前暂停写入并保留可恢复快照，仅在服务端确认并回读真实版本后才推进水位，绝不猜测版本号；
  * - 离线或请求失败时不虚报已同步，保留待重试状态并在恢复在线后重放最新一条。
  */
 export class VideoProgressSaver {
+  readonly owner?: { sourceId: string; bookUrl: string }
   private readonly saveIntervalMs: number
   private readonly now: () => number
+  private readonly readyGate?: VideoProgressSaverOptions['readyGate']
   private readonly send: VideoProgressSaverOptions['send']
   private readonly onStateChange?: VideoProgressSaverOptions['onStateChange']
   private readonly onConflict?: VideoProgressSaverOptions['onConflict']
+  private readonly onResetRejected?: VideoProgressSaverOptions['onResetRejected']
 
   private lastSentAt = 0
   private lastClientTs = 0
   private clearedAt = 0
   private latestSeq = 0
+  private clearEpoch = 0
   private serverRevision: number | null = null
   private resetRevision: number | null = null
   private conflictPaused = false
+  private clearPaused = false
+  private reconcileRequired = false
+  private disposed = false
   private pending: { seq: number; payload: VideoProgressPayload; keepalive: boolean } | null = null
   private failedPayload: { seq: number; payload: VideoProgressPayload } | null = null
   private inFlight: Promise<void> | null = null
@@ -497,15 +510,36 @@ export class VideoProgressSaver {
   private lastSyncedAt: number | null = null
 
   constructor(options: VideoProgressSaverOptions) {
+    this.owner = options.owner
     this.saveIntervalMs = options.saveIntervalMs ?? VIDEO_PROGRESS_SAVE_INTERVAL_MS
     this.now = options.now ?? (() => Date.now())
+    this.readyGate = options.readyGate
     this.send = options.send
     this.onStateChange = options.onStateChange
     this.onConflict = options.onConflict
+    this.onResetRejected = options.onResetRejected
+  }
+
+  private matchesOwner(input: { sourceId: string; bookUrl: string }): boolean {
+    if (!this.owner) return true
+    return input.sourceId === this.owner.sourceId && input.bookUrl === this.owner.bookUrl
+  }
+
+  /** 换源或卸载后销毁当前保存器：禁止后续任何回调触碰新来源 UI，且不再接收新写入。 */
+  dispose(): void {
+    this.disposed = true
+    this.pending = null
+    this.failedPayload = null
+    this.latestSeq++
+  }
+
+  isDisposed(): boolean {
+    return this.disposed
   }
 
   /** 同步服务端已知的 revision / resetRevision（首屏拉取历史或采用服务端最新进度后调用）。 */
   syncServerMeta(revision?: number | null, resetRevision?: number | null): void {
+    if (this.disposed) return
     if (typeof revision === 'number' && Number.isFinite(revision) && revision >= 0) {
       this.serverRevision = revision
     }
@@ -514,11 +548,48 @@ export class VideoProgressSaver {
     }
   }
 
+  /** 统一离线补传成功同步到活跃播放器时，更新版本基线并消除待重试状态（不重复发 PUT）。 */
+  notifyExternalSync(saved: ReadingProgress): void {
+    if (this.disposed || this.clearPaused || this.reconcileRequired) return
+    if (!this.matchesOwner(saved)) return
+    this.syncServerMeta(saved.revision, saved.resetRevision)
+    this.failedPayload = null
+    this.conflictPaused = false
+    this.setState('synced', this.now())
+  }
+
+  /** 统一离线补传触发跨设备 409 冲突时，挂起自动覆盖并交由页面弹窗处理。 */
+  notifyExternalConflict(conflict: VideoProgressConflictInfo, localPayload: VideoProgressPayload): void {
+    if (this.disposed || this.clearPaused) return
+    if (!this.matchesOwner(localPayload)) return
+    this.conflictPaused = true
+    this.failedPayload = null
+    this.setState('conflict', this.lastSyncedAt)
+    this.onConflict?.(conflict, localPayload)
+  }
+
+  /** 统一离线补传被服务端清空代数拒绝时，丢弃旧队列并同步真实版本。 */
+  notifyExternalResetRejected(serverProgress: ReadingProgress | null): void {
+    if (this.disposed) return
+    if (serverProgress) {
+      this.syncServerMeta(serverProgress.revision, serverProgress.resetRevision)
+    }
+    this.clearedAt = this.nextTs()
+    this.latestSeq++
+    this.pending = null
+    this.failedPayload = null
+    this.conflictPaused = false
+    this.setState('idle', null)
+    this.onResetRejected?.(serverProgress)
+  }
+
   /** 用户明确选择「采用另一台设备的最新进度」：推进版本基线并解除冲突挂起。 */
   adoptServerProgress(serverRevision: number, resetRevision: number): void {
+    if (this.disposed) return
     this.serverRevision = serverRevision
     this.resetRevision = resetRevision
     this.conflictPaused = false
+    this.reconcileRequired = false
     this.pending = null
     this.failedPayload = null
     this.latestSeq++
@@ -531,10 +602,88 @@ export class VideoProgressSaver {
     serverRevision: number,
     resetRevision: number,
   ): Promise<void> {
+    if (this.disposed || !this.matchesOwner(input)) return Promise.resolve()
     this.serverRevision = serverRevision
     this.resetRevision = resetRevision
     this.conflictPaused = false
+    this.reconcileRequired = false
     return this.enqueue(input, { keepalive: false, forceOverwrite: true })
+  }
+
+  /**
+   * V3 第一阶段：发起 DELETE 前暂停写入并推进 clearEpoch 隔离旧请求，
+   * 保留当前可恢复快照与原版本号（请求失败时不漂移版本、不丢快照）。
+   */
+  pauseForClear(): {
+    snapshot: VideoProgressPayload | null
+    prevServerRevision: number | null
+    prevResetRevision: number | null
+  } {
+    this.clearPaused = true
+    this.clearEpoch++
+    const snapshot = this.pending?.payload ?? this.failedPayload?.payload ?? null
+    return {
+      snapshot,
+      prevServerRevision: this.serverRevision,
+      prevResetRevision: this.resetRevision,
+    }
+  }
+
+  /** V3 第二阶段（成功）：仅在 DELETE 204 并从服务端核对真实版本后推进水位与版本号，绝不猜测 += 1。 */
+  completeClear(serverRevision: number | null, resetRevision: number | null): void {
+    if (this.disposed) return
+    this.clearedAt = this.nextTs()
+    this.latestSeq++
+    this.clearEpoch++
+    this.clearPaused = false
+    this.reconcileRequired = false
+    this.conflictPaused = false
+    this.pending = null
+    this.failedPayload = null
+    this.lastSentAt = 0
+    if (typeof serverRevision === 'number' && Number.isFinite(serverRevision) && serverRevision >= 0) {
+      this.serverRevision = serverRevision
+    }
+    if (typeof resetRevision === 'number' && Number.isFinite(resetRevision) && resetRevision >= 0) {
+      this.resetRevision = resetRevision
+    }
+    this.setState('idle', null)
+  }
+
+  /** V3 第二阶段（明确失败）：恢复写入能力与原版本，不错误递增版本号。 */
+  abortClearAndRestore(): void {
+    if (this.disposed) return
+    this.clearPaused = false
+  }
+
+  /** V3 第二阶段（超时或回读版本失败）：在重新核对服务端真实状态前禁止盲目提交。 */
+  markClearNeedsReconcile(): void {
+    if (this.disposed) return
+    this.clearPaused = false
+    this.reconcileRequired = true
+    this.clearEpoch++
+    this.latestSeq++
+    this.pending = null
+    this.failedPayload = null
+    this.setState('error', this.lastSyncedAt)
+  }
+
+  /** 核对服务端真实版本后解除清空后的核对锁定。 */
+  reconcileServerState(serverRevision: number, resetRevision: number): void {
+    if (this.disposed) return
+    this.serverRevision = serverRevision
+    this.resetRevision = resetRevision
+    this.reconcileRequired = false
+    this.clearPaused = false
+  }
+
+  isReconcileRequired(): boolean {
+    return this.reconcileRequired
+  }
+
+  /** 等待当前正在飞行中的保存（如换源前等待旧源最后一次保存落定）。 */
+  waitForIdle(): Promise<void> {
+    return this.inFlight ? this.inFlight.catch(() => undefined) : Promise.resolve()
   }
 
   private nextTs(): number {
@@ -544,6 +693,7 @@ export class VideoProgressSaver {
   }
 
   private setState(next: VideoSyncState, syncedAt: number | null = this.lastSyncedAt): void {
+    if (this.disposed) return
     this.syncState = next
     this.lastSyncedAt = syncedAt
     this.onStateChange?.(next, syncedAt)
@@ -555,6 +705,8 @@ export class VideoProgressSaver {
     hasPendingRetry: boolean
     serverRevision: number | null
     resetRevision: number | null
+    reconcileRequired: boolean
+    clearPaused: boolean
   } {
     return {
       state: this.syncState,
@@ -562,14 +714,17 @@ export class VideoProgressSaver {
       hasPendingRetry: Boolean(this.failedPayload || this.pending),
       serverRevision: this.serverRevision,
       resetRevision: this.resetRevision,
+      reconcileRequired: this.reconcileRequired,
+      clearPaused: this.clearPaused,
     }
   }
 
   /**
-   * 播放中的周期上报：未满节流间隔不发送网络请求；存在未决跨设备冲突时暂停自动覆写。
+   * 播放中的周期上报：未满节流间隔不发送网络请求；存在未决跨设备冲突或清空锁定时暂停自动覆写。
    */
   reportTick(input: Omit<VideoProgressPayload, 'updatedAt' | 'bookKind'>): Promise<void> {
-    if (this.conflictPaused) return Promise.resolve()
+    if (this.disposed || this.conflictPaused || this.clearPaused || this.reconcileRequired) return Promise.resolve()
+    if (!this.matchesOwner(input)) return Promise.resolve()
     const currentNow = this.now()
     if (this.lastSentAt > 0 && currentNow - this.lastSentAt < this.saveIntervalMs) {
       return Promise.resolve()
@@ -584,6 +739,8 @@ export class VideoProgressSaver {
     input: Omit<VideoProgressPayload, 'updatedAt' | 'bookKind'>,
     keepalive = false,
   ): Promise<void> {
+    if (this.disposed || this.clearPaused || this.reconcileRequired) return Promise.resolve()
+    if (!this.matchesOwner(input)) return Promise.resolve()
     if (this.conflictPaused && !input.forceOverwrite) {
       return Promise.resolve()
     }
@@ -609,10 +766,12 @@ export class VideoProgressSaver {
   }
 
   /**
-   * 网络恢复时重试最近一次失败的进度（前提：未被更新的提交或清空操作覆盖，且未处于冲突挂起）。
+   * 网络恢复时重试最近一次失败的进度（前提：未被更新的提交或清空操作覆盖，且未处于冲突/清空挂起）。
    */
   retryPendingIfNeeded(): Promise<void> {
-    if (!this.failedPayload || this.conflictPaused) return Promise.resolve()
+    if (this.disposed || !this.failedPayload || this.conflictPaused || this.clearPaused || this.reconcileRequired) {
+      return Promise.resolve()
+    }
     if (this.failedPayload.seq < this.latestSeq || this.failedPayload.payload.updatedAt <= this.clearedAt) {
       this.failedPayload = null
       return Promise.resolve()
@@ -623,12 +782,15 @@ export class VideoProgressSaver {
   }
 
   /**
-   * 清空观看记录：丢弃一切待发/失败队列，推进清理水位与重置代数阻止更早请求覆盖。
+   * 兼容既有单测的同步清空水位接口；在线 UI 请使用 pauseForClear + DELETE + GET /api/video/history + completeClear。
    */
   markCleared(): void {
     this.clearedAt = this.nextTs()
     this.latestSeq++
+    this.clearEpoch++
     this.conflictPaused = false
+    this.clearPaused = false
+    this.reconcileRequired = false
     this.pending = null
     this.failedPayload = null
     this.lastSentAt = 0
@@ -645,11 +807,21 @@ export class VideoProgressSaver {
     if (this.inFlight) return this.inFlight
     const run = async (): Promise<void> => {
       while (this.pending) {
+        if (this.disposed || this.clearPaused || this.reconcileRequired) {
+          return
+        }
+        const gate = this.readyGate?.()
+        if (gate) {
+          await gate.catch(() => undefined)
+          if (this.disposed || this.clearPaused || this.reconcileRequired) return
+        }
         const job = this.pending
+        if (!job) break
         this.pending = null
         if (job.seq < this.latestSeq || job.payload.updatedAt <= this.clearedAt) {
           continue
         }
+        const myClearEpoch = this.clearEpoch
         this.setState('saving')
         const outboundPayload: VideoProgressPayload = {
           ...job.payload,
@@ -658,14 +830,30 @@ export class VideoProgressSaver {
         }
         try {
           const saved = await this.send(outboundPayload, { keepalive: job.keepalive })
+          if (this.disposed || myClearEpoch !== this.clearEpoch) {
+            return
+          }
           if (saved && typeof saved === 'object') {
             this.syncServerMeta(saved.revision, saved.resetRevision)
+            if (saved.resetRejected === true) {
+              this.clearedAt = this.nextTs()
+              this.latestSeq++
+              this.pending = null
+              this.failedPayload = null
+              this.conflictPaused = false
+              this.setState('idle', null)
+              this.onResetRejected?.(saved)
+              return
+            }
           }
           if (job.seq === this.latestSeq && job.payload.updatedAt > this.clearedAt) {
             this.conflictPaused = false
             this.setState('synced', this.now())
           }
         } catch (err) {
+          if (this.disposed || myClearEpoch !== this.clearEpoch) {
+            return
+          }
           if (job.seq === this.latestSeq && job.payload.updatedAt > this.clearedAt) {
             if (err instanceof ApiHttpError && err.status === 409 && err.code === 'progress_conflict' && err.conflict) {
               this.conflictPaused = true
@@ -674,7 +862,8 @@ export class VideoProgressSaver {
               this.onConflict?.(err.conflict, outboundPayload)
               return
             }
-            this.failedPayload = { seq: job.seq, payload: job.payload }
+            // 保留包含原始版本号与时间的完整载荷以便重试
+            this.failedPayload = { seq: job.seq, payload: outboundPayload }
             const offline = typeof navigator !== 'undefined' && navigator.onLine === false
             this.setState(offline ? 'offline_pending' : 'error', this.lastSyncedAt)
           }
@@ -683,7 +872,7 @@ export class VideoProgressSaver {
     }
     this.inFlight = run().finally(() => {
       this.inFlight = null
-      if (this.pending && !this.conflictPaused) {
+      if (this.pending && !this.disposed && !this.conflictPaused && !this.clearPaused && !this.reconcileRequired) {
         void this.drain()
       }
     })
