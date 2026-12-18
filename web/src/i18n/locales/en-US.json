@@ -1694,6 +1694,25 @@
     "diagHandles": "Active handles: {{count}}",
     "diagForwarded": "Forwarded: {{size}}",
     "diagFirstByte": "Avg TTFB: {{ms}} ms",
-    "diagCache": "Resolve cache hit/miss: {{hits}}/{{misses}}"
+    "diagCache": "Resolve cache hit/miss: {{hits}}/{{misses}}",
+    "longPressBoostActive": "2x speed (hold)",
+    "longPressBoostEnded": "Restored {{rate}}x speed",
+    "pipEntered": "Entered Picture-in-Picture",
+    "pipExited": "Exited Picture-in-Picture",
+    "portraitSwipeEnabledToast": "Portrait vertical swipe enabled",
+    "portraitSwipeDisabledToast": "Portrait vertical swipe disabled",
+    "switchingToEpisode": "Switching to {{title}}",
+    "alreadyLastEpisode": "Already on the last episode",
+    "alreadyFirstEpisode": "Already on the first episode",
+    "swipeReleaseNext": "Release for next episode",
+    "swipeReleasePrev": "Release for previous episode",
+    "prefetchNextHint": "Pre-resolves next episode metadata only; disabled on Data Saver, slow network, or buffering",
+    "prefetchNext": "Prefetch next",
+    "portraitSwipeTitle": "Swipe up/down to switch episodes in portrait mode",
+    "portraitSwipe": "Swipe",
+    "exitPip": "Exit PiP",
+    "enterPip": "PiP",
+    "hardwareVolumeHint": "Use hardware volume buttons on this device",
+    "hardwareVolumeShort": "HW Volume"
   }
 }

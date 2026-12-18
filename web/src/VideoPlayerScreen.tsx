@@ -27,6 +27,7 @@ import {
   VIDEO_EPISODE_SEGMENT_THRESHOLD,
   VIDEO_RATE_PRESETS,
   VideoProgressSaver,
+  type PortraitSwipePreference,
   type VideoProgressPayload,
   type VideoSyncState,
   buildEpisodeSegments,
@@ -39,14 +40,28 @@ import {
   isRetryableVideoResolveError,
   isVolumeChapter,
   loadVideoAutoNext,
+  loadVideoNextPrefetch,
   loadVideoPlaybackRate,
+  loadVideoPortraitSwipePref,
   locateEpisodeSegment,
   matchProgressEpisode,
   sanitizePositionMs,
   saveVideoAutoNext,
+  saveVideoNextPrefetch,
   saveVideoPlaybackRate,
+  saveVideoPortraitSwipePref,
   shouldOfferResumePrompt,
 } from './videoProgress'
+import {
+  LongPressSpeedController,
+  evaluatePortraitSwipe,
+  isHardwareVolumeOnlyDevice,
+  isPortraitAspect,
+  isSystemEdgeTouch,
+  readNetworkHint,
+  shouldIgnoreStageGestureTarget,
+  shouldPrefetchNextEpisode,
+} from './videoGestures'
 
 export type VideoPlayerState =
   | 'idle'
@@ -159,6 +174,17 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
   const [playbackRate, setPlaybackRate] = useState<number>(() => loadVideoPlaybackRate())
   const [autoNext, setAutoNext] = useState<boolean>(() => loadVideoAutoNext())
   const [fitMode, setFitMode] = useState<'contain' | 'cover'>('contain')
+  // 第 3 阶段：竖屏手势、长按 2x、画中画（不支持自动隐藏）、受控预解析与无障碍播报
+  const [isPortraitVideo, setIsPortraitVideo] = useState(false)
+  const [portraitSwipePref, setPortraitSwipePref] = useState<PortraitSwipePreference>(() => loadVideoPortraitSwipePref())
+  const [nextPrefetchEnabled, setNextPrefetchEnabled] = useState<boolean>(() => loadVideoNextPrefetch())
+  const [pipSupported, setPipSupported] = useState(false)
+  const [inPip, setInPip] = useState(false)
+  const [longPressBoosted, setLongPressBoosted] = useState(false)
+  const [swipeCue, setSwipeCue] = useState<'next' | 'prev' | null>(null)
+  const [liveAnnouncement, setLiveAnnouncement] = useState('')
+  const hardwareVolumeOnly = useMemo(() => isHardwareVolumeOnlyDevice(), [])
+  const portraitSwipeActive = portraitSwipePref === 'on' || (portraitSwipePref === 'auto' && isPortraitVideo)
 
   // 选集栏与弹窗状态（桌面默认展开右侧栏，窄屏默认收起）
   const [episodePanelOpen, setEpisodePanelOpen] = useState<boolean>(() => {
@@ -218,12 +244,19 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
   } | null>(null)
   const [retryStatusText, setRetryStatusText] = useState<string | null>(null)
 
-  // Refs：并发控制、单集隔离、过期单次刷新与退避重试取消
+  // Refs：并发控制、单集隔离、过期单次刷新、退避重试取消、第 3 阶段手势与受控预解析
   const artMountRef = useRef<HTMLDivElement | null>(null)
   const controllerRef = useRef<VideoPlaybackController | null>(null)
   const resolveAbortRef = useRef<AbortController | null>(null)
+  const prefetchAbortRef = useRef<AbortController | null>(null)
+  const prefetchedNextRef = useRef<{ key: string; response: VideoMediaResponse; cachedAt: number } | null>(null)
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const expiryRefreshedEpisodeRef = useRef<string | null>(null)
+  const stagePointerRef = useRef<{ pointerId: number; startX: number; startY: number } | null>(null)
+  const longPressRef = useRef<LongPressSpeedController | null>(null)
+  const episodeToggleBtnRef = useRef<HTMLButtonElement | null>(null)
+  const episodeDrawerCloseRef = useRef<HTMLButtonElement | null>(null)
+  const wasMobileDrawerOpenRef = useRef(false)
   const requestSeqRef = useRef(0)
   const endedHandledSeqRef = useRef<number>(-1)
   const pendingSeekSecRef = useRef<number>(
@@ -261,6 +294,22 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
       },
       onConflict: (conflict, localPayload) => {
         setProgressConflict({ conflict, localPayload })
+      },
+    })
+  }
+
+  // 第 3 阶段：长按临时 2x 倍速控制器（松手/取消/失焦/切后台严格恢复原倍速）
+  if (!longPressRef.current) {
+    longPressRef.current = new LongPressSpeedController({
+      onBoostStart: (rate) => {
+        setLongPressBoosted(true)
+        controllerRef.current?.setPlaybackRate(rate)
+        setLiveAnnouncement(t('video.longPressBoostActive', '长按 2x 快进中'))
+      },
+      onBoostEnd: (restoredRate) => {
+        setLongPressBoosted(false)
+        controllerRef.current?.setPlaybackRate(restoredRate)
+        setLiveAnnouncement(t('video.longPressBoostEnded', { rate: restoredRate, defaultValue: `已恢复 ${restoredRate}x 倍速` }))
       },
     })
   }
@@ -434,8 +483,13 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
       flushLoadedProgress('flush')
     }
 
-    // 取消上一个未完成请求、挂起重试定时器并销毁当前播放器实例
+    // 取消上一个未完成请求、挂起重试定时器、预解析请求、长按倍速并销毁当前播放器实例
     clearPendingRetryTimer()
+    longPressRef.current?.cancel()
+    stagePointerRef.current = null
+    setSwipeCue(null)
+    prefetchAbortRef.current?.abort()
+    prefetchAbortRef.current = null
     resolveAbortRef.current?.abort()
     const abortCtrl = new AbortController()
     resolveAbortRef.current = abortCtrl
@@ -449,6 +503,8 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
     setExternalWebpage(null)
     setErrorView(null)
     setAutoplayBlocked(false)
+    setPipSupported(false)
+    setInPip(false)
     if (!options?.preserveResumePrompt) {
       setResumePrompt(null)
     }
@@ -463,16 +519,30 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
     pendingSeekSecRef.current = 0
 
     try {
-      const result = await api.resolveVideo(
-        {
-          sourceId: curBook.details.sourceId,
-          bookUrl: curBook.bookUrl,
-          chapterUrl: chapter.url,
-          chapterIndex: chapter.index,
-          forceRefresh: Boolean(options?.forceRefresh),
-        },
-        abortCtrl.signal,
-      )
+      // 若第 3 阶段已对本集做过受控预解析且尚未过期，则单次复用并清掉缓存
+      let result: VideoMediaResponse | VideoWebpageResponse
+      const cachedPrefetch = prefetchedNextRef.current
+      const prefetchValid = !options?.forceRefresh
+        && cachedPrefetch !== null
+        && cachedPrefetch.key === episodeKey
+        && Date.now() - cachedPrefetch.cachedAt < 45_000
+        && (!cachedPrefetch.response.expiresAt || Date.now() < cachedPrefetch.response.expiresAt - 15_000)
+      if (prefetchValid && cachedPrefetch) {
+        prefetchedNextRef.current = null
+        result = cachedPrefetch.response
+      } else {
+        prefetchedNextRef.current = null
+        result = await api.resolveVideo(
+          {
+            sourceId: curBook.details.sourceId,
+            bookUrl: curBook.bookUrl,
+            chapterUrl: chapter.url,
+            chapterIndex: chapter.index,
+            forceRefresh: Boolean(options?.forceRefresh),
+          },
+          abortCtrl.signal,
+        )
+      }
       if (abortCtrl.signal.aborted || mySeq !== requestSeqRef.current) return
 
       if (result.kind === 'webpage') {
@@ -506,12 +576,23 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
         playbackRate: playbackRateRef.current,
         initialSeekSec,
         autoPlay: options?.autoPlay !== false,
-        onMetadata: (durSec) => {
+        onMetadata: (durSec, width, height) => {
           if (mySeq !== requestSeqRef.current) return
           setDurationSec(durSec)
+          setIsPortraitVideo(isPortraitAspect(width, height))
+          setPipSupported(Boolean(controllerRef.current?.isPipSupported()))
           if (loadedEpisodeRef.current) {
             loadedEpisodeRef.current.durationSec = durSec
           }
+        },
+        onPipChange: (activePip) => {
+          if (mySeq !== requestSeqRef.current) return
+          setInPip(activePip)
+          setLiveAnnouncement(
+            activePip
+              ? t('video.pipEntered', '已进入画中画模式')
+              : t('video.pipExited', '已退出画中画模式'),
+          )
         },
         onPlaying: () => {
           if (mySeq !== requestSeqRef.current) return
@@ -704,6 +785,8 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
       active = false
       initAbort.abort()
       clearPendingRetryTimer()
+      longPressRef.current?.cancel()
+      prefetchAbortRef.current?.abort()
       resolveAbortRef.current?.abort()
       requestSeqRef.current++
       flushLoadedProgress('flush', { keepalive: true })
@@ -730,29 +813,104 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
     }
   }, [book.details.sourceId, book.bookUrl])
 
-  // 切后台 / 关闭页 / 网络恢复事件监听
+  // 切后台 / 关闭页 / 网络恢复 / 窗口失焦事件监听（同时取消长按加速与受控预解析）
   useEffect(() => {
     if (typeof window === 'undefined') return
     const onVisibility = () => {
       if (document.visibilityState === 'hidden') {
+        longPressRef.current?.cancel()
+        prefetchAbortRef.current?.abort()
         flushLoadedProgress('flush', { keepalive: true })
       }
     }
+    const onBlur = () => {
+      longPressRef.current?.cancel()
+      stagePointerRef.current = null
+      setSwipeCue(null)
+    }
     const onPageHide = () => {
+      longPressRef.current?.cancel()
+      prefetchAbortRef.current?.abort()
       flushLoadedProgress('flush', { keepalive: true })
     }
     const onOnline = () => {
       void saverRef.current?.retryPendingIfNeeded()
     }
     document.addEventListener('visibilitychange', onVisibility)
+    window.addEventListener('blur', onBlur)
     window.addEventListener('pagehide', onPageHide)
     window.addEventListener('online', onOnline)
     return () => {
       document.removeEventListener('visibilitychange', onVisibility)
+      window.removeEventListener('blur', onBlur)
       window.removeEventListener('pagehide', onPageHide)
       window.removeEventListener('online', onOnline)
     }
   }, [flushLoadedProgress])
+
+  // 第 3 阶段：受控下一集元信息预解析（仅在用户开启、非省流、非弱网、页面可见且稳定播放中触发；绝不改动进度/书架/触发外跳）
+  useEffect(() => {
+    if (nextPlayableIndex === null) return
+    const nextChapter = book.chapters[nextPlayableIndex]
+    if (!nextChapter || isVolumeChapter(nextChapter)) return
+    const nextKey = `${book.details.sourceId}\u0000${book.bookUrl}\u0000${extractEpisodeId(nextChapter.url)}`
+    const net = readNetworkHint()
+    const allowed = shouldPrefetchNextEpisode({
+      userEnabled: nextPrefetchEnabled,
+      documentHidden: typeof document !== 'undefined' && document.visibilityState === 'hidden',
+      saveData: net.saveData,
+      effectiveType: net.effectiveType,
+      playerState,
+      hasNextEpisode: true,
+      alreadyPrefetched: prefetchedNextRef.current?.key === nextKey,
+    })
+    if (!allowed) {
+      if (playerState === 'buffering' || playerState === 'error') {
+        prefetchAbortRef.current?.abort()
+        prefetchAbortRef.current = null
+      }
+      return
+    }
+    const ctrl = new AbortController()
+    prefetchAbortRef.current?.abort()
+    prefetchAbortRef.current = ctrl
+    const timer = setTimeout(() => {
+      void api.resolveVideo(
+        {
+          sourceId: book.details.sourceId,
+          bookUrl: book.bookUrl,
+          chapterUrl: nextChapter.url,
+          chapterIndex: nextChapter.index,
+          forceRefresh: false,
+        },
+        ctrl.signal,
+      ).then(res => {
+        if (ctrl.signal.aborted) return
+        if (res.kind === 'media') {
+          prefetchedNextRef.current = { key: nextKey, response: res, cachedAt: Date.now() }
+        }
+      }).catch(() => {
+        // 预解析失败静默忽略，不影响当前播放
+      })
+    }, 2000)
+    return () => {
+      clearTimeout(timer)
+      ctrl.abort()
+    }
+  }, [book.bookUrl, book.chapters, book.details.sourceId, nextPlayableIndex, nextPrefetchEnabled, playerState])
+
+  // 第 3 阶段无障碍：移动端抽屉打开聚焦关闭键，关闭后焦点归还顶栏选集按钮
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const isNarrow = window.innerWidth <= 768
+    if (episodePanelOpen && isNarrow) {
+      wasMobileDrawerOpenRef.current = true
+      episodeDrawerCloseRef.current?.focus()
+    } else if (!episodePanelOpen && wasMobileDrawerOpenRef.current) {
+      wasMobileDrawerOpenRef.current = false
+      episodeToggleBtnRef.current?.focus()
+    }
+  }, [episodePanelOpen])
 
   // 键盘快捷键：Space 播放/暂停、左右 ±10s、Esc 分层退出
   useEffect(() => {
@@ -944,6 +1102,109 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
     saveVideoAutoNext(checked)
   }
 
+  const handleTogglePortraitSwipe = () => {
+    const next: PortraitSwipePreference = portraitSwipeActive ? 'off' : 'on'
+    setPortraitSwipePref(next)
+    saveVideoPortraitSwipePref(next)
+    setLiveAnnouncement(
+      next === 'on'
+        ? t('video.portraitSwipeEnabledToast', '已开启竖屏上下滑切集')
+        : t('video.portraitSwipeDisabledToast', '已关闭竖屏上下滑切集'),
+    )
+  }
+
+  const handleToggleNextPrefetch = (checked: boolean) => {
+    setNextPrefetchEnabled(checked)
+    saveVideoNextPrefetch(checked)
+    if (!checked) {
+      prefetchAbortRef.current?.abort()
+      prefetchedNextRef.current = null
+    }
+  }
+
+  const handleTogglePip = async () => {
+    const active = await controllerRef.current?.togglePip()
+    if (typeof active === 'boolean') {
+      setInPip(active)
+    }
+  }
+
+  const handleStagePointerDown = (e: React.PointerEvent<HTMLElement>) => {
+    if (!resolvedMedia || playerState === 'resolving' || playerState === 'external' || playerState === 'error') return
+    if (e.pointerType === 'mouse' && e.button !== 0) return
+    if (shouldIgnoreStageGestureTarget(e.target)) return
+    stagePointerRef.current = { pointerId: e.pointerId, startX: e.clientX, startY: e.clientY }
+    longPressRef.current?.start(e.clientX, e.clientY, playbackRateRef.current)
+  }
+
+  const handleStagePointerMove = (e: React.PointerEvent<HTMLElement>) => {
+    const tracked = stagePointerRef.current
+    if (!tracked || tracked.pointerId !== e.pointerId) return
+    longPressRef.current?.move(e.clientX, e.clientY)
+    if (!portraitSwipeActive || longPressRef.current?.isBoosted()) {
+      setSwipeCue(null)
+      return
+    }
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 0
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 0
+    if (isSystemEdgeTouch(tracked.startX, tracked.startY, vw, vh)) {
+      setSwipeCue(null)
+      return
+    }
+    const dx = e.clientX - tracked.startX
+    const dy = e.clientY - tracked.startY
+    if (Math.abs(dy) >= 40 && Math.abs(dy) >= Math.abs(dx) * 1.4) {
+      setSwipeCue(dy < 0 ? 'next' : 'prev')
+    } else {
+      setSwipeCue(null)
+    }
+  }
+
+  const handleStagePointerUp = (e: React.PointerEvent<HTMLElement>) => {
+    const tracked = stagePointerRef.current
+    if (!tracked || tracked.pointerId !== e.pointerId) return
+    stagePointerRef.current = null
+    setSwipeCue(null)
+    const wasBoosted = longPressRef.current?.end() ?? false
+    if (!portraitSwipeActive || wasBoosted) return
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 0
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 0
+    const dir = evaluatePortraitSwipe({
+      startX: tracked.startX,
+      startY: tracked.startY,
+      endX: e.clientX,
+      endY: e.clientY,
+      viewportWidth: vw,
+      viewportHeight: vh,
+      wasLongPressBoosted: wasBoosted,
+    })
+    if (dir === 'next') {
+      if (nextPlayableIndex !== null) {
+        const nextTitle = bookRef.current.chapters[nextPlayableIndex]?.title ?? ''
+        setLiveAnnouncement(t('video.switchingToEpisode', { title: nextTitle, defaultValue: `切换到 ${nextTitle}` }))
+        void loadEpisode(nextPlayableIndex, { seekSec: 0, autoPlay: true })
+      } else {
+        toast.info(t('video.alreadyLastEpisode', '已是最后一集'))
+      }
+    } else if (dir === 'prev') {
+      if (prevPlayableIndex !== null) {
+        const prevTitle = bookRef.current.chapters[prevPlayableIndex]?.title ?? ''
+        setLiveAnnouncement(t('video.switchingToEpisode', { title: prevTitle, defaultValue: `切换到 ${prevTitle}` }))
+        void loadEpisode(prevPlayableIndex, { seekSec: 0, autoPlay: true })
+      } else {
+        toast.info(t('video.alreadyFirstEpisode', '已是第一集'))
+      }
+    }
+  }
+
+  const handleStagePointerCancel = (e: React.PointerEvent<HTMLElement>) => {
+    const tracked = stagePointerRef.current
+    if (tracked && tracked.pointerId !== e.pointerId) return
+    stagePointerRef.current = null
+    setSwipeCue(null)
+    longPressRef.current?.cancel()
+  }
+
   const handleManualPlayAfterAutoplayBlock = async () => {
     const res = await controllerRef.current?.play()
     if (res === 'playing') {
@@ -1028,6 +1289,7 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
           </button>
 
           <button
+            ref={episodeToggleBtnRef}
             type="button"
             className={`video-action-btn ${episodePanelOpen ? 'active' : ''}`}
             onClick={() => setEpisodePanelOpen(v => !v)}
@@ -1191,14 +1453,42 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
         </div>
       )}
 
+      {/* 无障碍屏幕阅读器实时播报区 */}
+      <div className="video-sr-only" aria-live="polite" aria-atomic="true">
+        {liveAnnouncement}
+      </div>
+
       {/* 主体：左播放区 + 右/底选集栏 */}
       <div className="video-body">
         <div className="video-stage-column">
-          <section className="video-player-stage" aria-label={t('video.playerRegion', '视频播放器')}>
+          <section
+            className={`video-player-stage ${portraitSwipeActive ? 'portrait-swipe-active' : ''}`}
+            aria-label={t('video.playerRegion', '视频播放器')}
+            onPointerDown={handleStagePointerDown}
+            onPointerMove={handleStagePointerMove}
+            onPointerUp={handleStagePointerUp}
+            onPointerCancel={handleStagePointerCancel}
+          >
             <div
               ref={artMountRef}
               className={`video-art-mount ${fitMode === 'cover' ? 'fit-cover' : 'fit-contain'}`}
             />
+
+            {/* 第 3 阶段：长按临时 2x 倍速浮标 */}
+            {longPressBoosted && (
+              <div className="video-gesture-pill" role="status">
+                {t('video.longPressBoostActive', '长按 2x 快进中')}
+              </div>
+            )}
+
+            {/* 第 3 阶段：竖屏滑动切集方向提示 */}
+            {!longPressBoosted && swipeCue && (
+              <div className="video-gesture-pill" role="status">
+                {swipeCue === 'next'
+                  ? (nextPlayableIndex !== null ? t('video.swipeReleaseNext', '松手切换下一集') : t('video.alreadyLastEpisode', '已是最后一集'))
+                  : (prevPlayableIndex !== null ? t('video.swipeReleasePrev', '松手切换上一集') : t('video.alreadyFirstEpisode', '已是第一集'))}
+              </div>
+            )}
 
             {/* 解析加载中 */}
             {playerState === 'resolving' && (
@@ -1428,6 +1718,15 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
                 <span>{t('video.autoNext', '自动连播')}</span>
               </label>
 
+              <label className="video-toggle-label" title={t('video.prefetchNextHint', '仅预解析下一集元信息，省流模式、弱网或卡顿时自动停用')}>
+                <input
+                  type="checkbox"
+                  checked={nextPrefetchEnabled}
+                  onChange={e => handleToggleNextPrefetch(e.target.checked)}
+                />
+                <span>{t('video.prefetchNext', '预解析下集')}</span>
+              </label>
+
               <select
                 className="video-rate-select"
                 aria-label={t('video.playbackRate', '倍速')}
@@ -1439,6 +1738,18 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
                 ))}
               </select>
 
+              {(isPortraitVideo || portraitSwipePref === 'on') && (
+                <button
+                  type="button"
+                  className={`video-action-btn ${portraitSwipeActive ? 'active' : ''}`}
+                  onClick={handleTogglePortraitSwipe}
+                  aria-pressed={portraitSwipeActive}
+                  title={t('video.portraitSwipeTitle', '竖屏上下滑动切换上一集/下一集')}
+                >
+                  <span>{t('video.portraitSwipe', '滑切')}</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 className={`video-action-btn ${fitMode === 'cover' ? 'active' : ''}`}
@@ -1447,6 +1758,24 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
               >
                 <span>{fitMode === 'contain' ? t('video.fitContain', '完整') : t('video.fitCover', '铺满')}</span>
               </button>
+
+              {pipSupported && resolvedMedia && (
+                <button
+                  type="button"
+                  className={`video-action-btn ${inPip ? 'active' : ''}`}
+                  onClick={() => void handleTogglePip()}
+                  aria-pressed={inPip}
+                  title={inPip ? t('video.exitPip', '退出画中画') : t('video.enterPip', '画中画')}
+                >
+                  <span>{inPip ? t('video.exitPip', '退画中画') : t('video.enterPip', '画中画')}</span>
+                </button>
+              )}
+
+              {hardwareVolumeOnly && (
+                <span className="video-sync-badge" title={t('video.hardwareVolumeHint', '当前设备请使用物理音量键调节音量')}>
+                  {t('video.hardwareVolumeShort', '实体音量键')}
+                </span>
+              )}
 
               <button
                 type="button"
@@ -1465,7 +1794,12 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
         {episodePanelOpen && (
           <>
             <div className="video-drawer-backdrop" onClick={() => setEpisodePanelOpen(false)} />
-            <aside className="video-episode-panel" aria-label={t('video.episodes', '选集')}>
+            <aside
+              className="video-episode-panel"
+              role={typeof window !== 'undefined' && window.innerWidth <= 768 ? 'dialog' : undefined}
+              aria-modal={typeof window !== 'undefined' && window.innerWidth <= 768 ? true : undefined}
+              aria-label={t('video.episodes', '选集')}
+            >
               <header className="video-episode-panel-header">
                 <h3>
                   {t('video.episodesWithCount', {
@@ -1493,6 +1827,7 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
                     <Icon name="refresh" />
                   </button>
                   <button
+                    ref={episodeDrawerCloseRef}
                     type="button"
                     className="video-action-btn"
                     onClick={() => setEpisodePanelOpen(false)}

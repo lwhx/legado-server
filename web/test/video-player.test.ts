@@ -408,6 +408,42 @@ test('第 2 阶段 - 退避重试判定、过期错误识别、跨设备 409 冲
   assert.equal(saver.getState().state, 'synced')
   assert.equal(saver.getState().serverRevision, 5)
 
+  // 4b. 同一设备连续触发 seeked + pause 两次 flushNow 时，第二条必须在发送时取到最新 serverRevision，绝不产生自冲突
+  let serverRev = 10
+  const seenBaseRevs: Array<number | null | undefined> = []
+  let selfConflict = false
+  const serialSaver = new VideoProgressSaver({
+    now: () => (now += 10),
+    send: async (payload) => {
+      seenBaseRevs.push(payload.baseRevision)
+      await new Promise(r => setTimeout(r, 15))
+      if (payload.baseRevision !== null && payload.baseRevision !== undefined && payload.baseRevision < serverRev) {
+        throw new ApiHttpError('self conflict', 409, 'progress_conflict', false, 'req-sc', {
+          serverRevision: serverRev,
+          resetRevision: 0,
+          serverProgress: null,
+        })
+      }
+      serverRev += 1
+      return { ...payload, revision: serverRev, resetRevision: 0 }
+    },
+    onConflict: () => {
+      selfConflict = true
+    },
+  })
+  serialSaver.syncServerMeta(10, 0)
+  const pA = serialSaver.flushNow({
+    sourceId: 's', bookUrl: 'b', chapterUrl: makeEpisodeUrl('102'), chapterIndex: 1,
+    scrollPosition: 0.25, positionMs: 30_000, durationMs: 120_000, chapterTitle: '第 2 集', episodeId: '102', completed: false,
+  })
+  const pB = serialSaver.flushNow({
+    sourceId: 's', bookUrl: 'b', chapterUrl: makeEpisodeUrl('102'), chapterIndex: 1,
+    scrollPosition: 0.25, positionMs: 30_000, durationMs: 120_000, chapterTitle: '第 2 集', episodeId: '102', completed: false,
+  })
+  await Promise.all([pA, pB])
+  assert.equal(selfConflict, false, '同设备连续保存绝不得触发自冲突')
+  assert.deepEqual(seenBaseRevs, [10, 11], '第二条待发请求必须在发送时刻使用第一条返回的最新 revision')
+
   // 5. WebDavSettingsPage 无头渲染包含受控转发设置区
   const settingsHtml = renderToStaticMarkup(React.createElement(WebDavSettingsPage))
   assert.ok(settingsHtml.includes('视频与短剧受控转发'), '后台设置页必须包含视频受控转发配置区')

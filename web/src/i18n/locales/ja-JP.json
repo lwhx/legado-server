@@ -1694,6 +1694,25 @@
     "diagHandles": "有効ハンドル: {{count}}",
     "diagForwarded": "転送済み: {{size}}",
     "diagFirstByte": "平均初回応答: {{ms}} ms",
-    "diagCache": "解決キャッシュ ヒット/ミス: {{hits}}/{{misses}}"
+    "diagCache": "解決キャッシュ ヒット/ミス: {{hits}}/{{misses}}",
+    "longPressBoostActive": "長押し 2x 早送り中",
+    "longPressBoostEnded": "{{rate}}x 速度に戻しました",
+    "pipEntered": "ピクチャーインピクチャーを開始しました",
+    "pipExited": "ピクチャーインピクチャーを終了しました",
+    "portraitSwipeEnabledToast": "縦画面スワイプ切替を有効にしました",
+    "portraitSwipeDisabledToast": "縦画面スワイプ切替を無効にしました",
+    "switchingToEpisode": "{{title}} に切り替えています",
+    "alreadyLastEpisode": "最終話です",
+    "alreadyFirstEpisode": "第 1 話です",
+    "swipeReleaseNext": "指を離して次の話へ",
+    "swipeReleasePrev": "指を離して前の話へ",
+    "prefetchNextHint": "次話のメタ情報のみ先読み（省データ・低速回線・バッファ中は自動停止）",
+    "prefetchNext": "次話先読み",
+    "portraitSwipeTitle": "縦画面で上下スワイプして話数を切り替え",
+    "portraitSwipe": "スワイプ",
+    "exitPip": "PiP終了",
+    "enterPip": "PiP",
+    "hardwareVolumeHint": "この端末では本体の音量ボタンで調整してください",
+    "hardwareVolumeShort": "本体音量"
   }
 }

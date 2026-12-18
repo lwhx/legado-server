@@ -1694,6 +1694,25 @@
     "diagHandles": "有效控制代碼：{{count}}",
     "diagForwarded": "已轉發：{{size}}",
     "diagFirstByte": "平均首位元組：{{ms}} ms",
-    "diagCache": "解析快取命中/未命中：{{hits}}/{{misses}}"
+    "diagCache": "解析快取命中/未命中：{{hits}}/{{misses}}",
+    "longPressBoostActive": "長按 2x 快轉中",
+    "longPressBoostEnded": "已恢復 {{rate}}x 倍速",
+    "pipEntered": "已進入子母畫面模式",
+    "pipExited": "已退出子母畫面模式",
+    "portraitSwipeEnabledToast": "已開啟直式上下滑切集",
+    "portraitSwipeDisabledToast": "已關閉直式上下滑切集",
+    "switchingToEpisode": "切換到 {{title}}",
+    "alreadyLastEpisode": "已是最後一集",
+    "alreadyFirstEpisode": "已是第一集",
+    "swipeReleaseNext": "放開切換下一集",
+    "swipeReleasePrev": "放開切換上一集",
+    "prefetchNextHint": "僅預解析下一集資訊，省流模式、弱網或卡頓時自動停用",
+    "prefetchNext": "預解析下集",
+    "portraitSwipeTitle": "直式上下滑動切換上一集/下一集",
+    "portraitSwipe": "滑切",
+    "exitPip": "退子母畫面",
+    "enterPip": "子母畫面",
+    "hardwareVolumeHint": "目前裝置請使用實體音量鍵調整音量",
+    "hardwareVolumeShort": "實體音量鍵"
   }
 }

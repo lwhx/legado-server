@@ -1694,6 +1694,25 @@
     "diagHandles": "有效句柄：{{count}}",
     "diagForwarded": "已转发：{{size}}",
     "diagFirstByte": "平均首字节：{{ms}} ms",
-    "diagCache": "解析缓存命中/未命中：{{hits}}/{{misses}}"
+    "diagCache": "解析缓存命中/未命中：{{hits}}/{{misses}}",
+    "longPressBoostActive": "长按 2x 快进中",
+    "longPressBoostEnded": "已恢复 {{rate}}x 倍速",
+    "pipEntered": "已进入画中画模式",
+    "pipExited": "已退出画中画模式",
+    "portraitSwipeEnabledToast": "已开启竖屏上下滑切集",
+    "portraitSwipeDisabledToast": "已关闭竖屏上下滑切集",
+    "switchingToEpisode": "切换到 {{title}}",
+    "alreadyLastEpisode": "已是最后一集",
+    "alreadyFirstEpisode": "已是第一集",
+    "swipeReleaseNext": "松手切换下一集",
+    "swipeReleasePrev": "松手切换上一集",
+    "prefetchNextHint": "仅预解析下一集元信息，省流模式、弱网或卡顿时自动停用",
+    "prefetchNext": "预解析下集",
+    "portraitSwipeTitle": "竖屏上下滑动切换上一集/下一集",
+    "portraitSwipe": "滑切",
+    "exitPip": "退画中画",
+    "enterPip": "画中画",
+    "hardwareVolumeHint": "当前设备请使用物理音量键调节音量",
+    "hardwareVolumeShort": "实体音量键"
   }
 }

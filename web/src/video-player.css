@@ -146,6 +146,40 @@
   z-index: 1;
 }
 
+.video-player-stage.portrait-swipe-active {
+  touch-action: pan-x;
+}
+
+.video-gesture-pill {
+  position: absolute;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 110;
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--accent);
+  background: var(--surface);
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 650;
+  box-shadow: var(--shadow);
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.video-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 .video-art-mount {
   width: 100%;
   height: 100%;
@@ -519,5 +553,12 @@
     z-index: 80;
     background: var(--scrim, var(--line));
     opacity: 0.45;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .video-action-btn,
+  .video-episode-item {
+    transition: none;
   }
 }

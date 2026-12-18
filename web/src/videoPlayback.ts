@@ -1,5 +1,6 @@
 import type Artplayer from 'artplayer'
 import type Hls from 'hls.js'
+import { detectPipSupport } from './videoGestures'
 
 export type VideoFormat = 'mp4' | 'hls'
 export type VideoPlaybackStrategy = 'native-mp4' | 'hls-js' | 'native-hls' | 'unsupported'
@@ -125,6 +126,7 @@ export interface VideoMountOptions {
   onSeeked?: (currentSec: number, durationSec: number) => void
   onEnded?: () => void
   onAutoplayBlocked?: () => void
+  onPipChange?: (inPip: boolean) => void
   onError?: (err: VideoMediaErrorInfo) => void
 }
 
@@ -240,16 +242,23 @@ export class VideoPlaybackController {
             if (myGen !== this.generation || this.destroyed) return
             triggerAutoPlay(videoEl)
           })
+          let expiryNotified = false
           hls.on(HlsCtor.Events.ERROR, (_event, data) => {
             if (myGen !== this.generation || this.destroyed) return
+            const offline = typeof navigator !== 'undefined' && navigator.onLine === false
+            const httpStatus = (data as { response?: { code?: number } }).response?.code ?? null
+            // 分片或清单明确返回 410/403（地址过期/句柄失效）：不等 hls.js 反复非致命重试，立即触发单次自动续签
+            if ((httpStatus === 410 || httpStatus === 403) && !expiryNotified) {
+              expiryNotified = true
+              options.onError?.(classifyVideoMediaError(null, String(data.type ?? ''), offline, httpStatus))
+              return
+            }
             if (!data.fatal) return
             if (data.type === HlsCtor.ErrorTypes.MEDIA_ERROR && mediaRecoveryAttempts < 1) {
               mediaRecoveryAttempts++
               hls.recoverMediaError()
               return
             }
-            const offline = typeof navigator !== 'undefined' && navigator.onLine === false
-            const httpStatus = (data as { response?: { code?: number } }).response?.code ?? null
             options.onError?.(classifyVideoMediaError(null, String(data.type ?? ''), offline, httpStatus))
           })
         },
@@ -356,6 +365,28 @@ export class VideoPlaybackController {
       options.onError?.(classifyVideoMediaError(videoEl.error?.code, null, offline))
     })
 
+    const onEnterPip = () => {
+      if (myGen !== this.generation || this.destroyed) return
+      options.onPipChange?.(true)
+    }
+    const onLeavePip = () => {
+      if (myGen !== this.generation || this.destroyed) return
+      options.onPipChange?.(false)
+    }
+    videoEl.addEventListener('enterpictureinpicture', onEnterPip)
+    videoEl.addEventListener('leavepictureinpicture', onLeavePip)
+    const onSafariPresentation = () => {
+      if (myGen !== this.generation || this.destroyed) return
+      const mode = (videoEl as HTMLVideoElement & { webkitPresentationMode?: string }).webkitPresentationMode
+      options.onPipChange?.(mode === 'picture-in-picture')
+    }
+    videoEl.addEventListener('webkitpresentationmodechanged', onSafariPresentation)
+    this.cleanupListeners.push(() => {
+      videoEl.removeEventListener('enterpictureinpicture', onEnterPip)
+      videoEl.removeEventListener('leavepictureinpicture', onLeavePip)
+      videoEl.removeEventListener('webkitpresentationmodechanged', onSafariPresentation)
+    })
+
     if (strategy !== 'hls-js') {
       triggerAutoPlay(videoEl)
     }
@@ -445,6 +476,64 @@ export class VideoPlaybackController {
     }
   }
 
+  isPipSupported(): boolean {
+    return detectPipSupport(this.video)
+  }
+
+  isInPip(): boolean {
+    if (!this.video || typeof document === 'undefined') return false
+    if (document.pictureInPictureElement === this.video) return true
+    const safariMode = (this.video as HTMLVideoElement & { webkitPresentationMode?: string }).webkitPresentationMode
+    return safariMode === 'picture-in-picture'
+  }
+
+  async togglePip(): Promise<boolean> {
+    const v = this.video
+    if (!v || !detectPipSupport(v)) return false
+    const safariVideo = v as HTMLVideoElement & {
+      webkitSupportsPresentationMode?: (mode: string) => boolean
+      webkitPresentationMode?: string
+      webkitSetPresentationMode?: (mode: string) => void
+    }
+    try {
+      if (typeof document !== 'undefined' && document.pictureInPictureElement === v) {
+        await document.exitPictureInPicture()
+        return false
+      }
+      if (typeof v.requestPictureInPicture === 'function' && document.pictureInPictureEnabled && !v.disablePictureInPicture) {
+        await v.requestPictureInPicture()
+        return true
+      }
+      if (typeof safariVideo.webkitSetPresentationMode === 'function' && safariVideo.webkitSupportsPresentationMode?.('picture-in-picture')) {
+        const nextMode = safariVideo.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture'
+        safariVideo.webkitSetPresentationMode(nextMode)
+        return nextMode === 'picture-in-picture'
+      }
+    } catch {
+      return this.isInPip()
+    }
+    return false
+  }
+
+  exitPipIfActive(): void {
+    const v = this.video
+    if (!v) return
+    try {
+      if (typeof document !== 'undefined' && document.pictureInPictureElement === v) {
+        void document.exitPictureInPicture().catch(() => undefined)
+      }
+      const safariVideo = v as HTMLVideoElement & {
+        webkitPresentationMode?: string
+        webkitSetPresentationMode?: (mode: string) => void
+      }
+      if (safariVideo.webkitPresentationMode === 'picture-in-picture' && typeof safariVideo.webkitSetPresentationMode === 'function') {
+        safariVideo.webkitSetPresentationMode('inline')
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   teardownMedia(): void {
     this.generation++
     for (const off of this.cleanupListeners) {
@@ -488,6 +577,7 @@ export class VideoPlaybackController {
 
   destroy(): void {
     this.destroyed = true
+    this.exitPipIfActive()
     this.teardownMedia()
   }
 }

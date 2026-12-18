@@ -12,7 +12,9 @@ export const VIDEO_EPISODE_SEGMENT_SIZE = 50
 
 const RATE_STORAGE_KEY = 'legado_video_playback_rate_v1'
 const AUTO_NEXT_STORAGE_KEY = 'legado_video_auto_next_v1'
-export const VIDEO_RATE_PRESETS = [0.5, 0.75, 1, 1.25, 1.5, 2] as const
+const PORTRAIT_SWIPE_STORAGE_KEY = 'legado_video_portrait_swipe_v1'
+const NEXT_PREFETCH_STORAGE_KEY = 'legado_video_next_prefetch_v1'
+export const VIDEO_RATE_PRESETS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3] as const
 
 export function loadVideoPlaybackRate(): number {
   try {
@@ -54,6 +56,50 @@ export function saveVideoAutoNext(enabled: boolean): void {
   try {
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem(AUTO_NEXT_STORAGE_KEY, enabled ? 'true' : 'false')
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export type PortraitSwipePreference = 'auto' | 'on' | 'off'
+
+export function loadVideoPortraitSwipePref(): PortraitSwipePreference {
+  try {
+    if (typeof localStorage === 'undefined') return 'auto'
+    const raw = localStorage.getItem(PORTRAIT_SWIPE_STORAGE_KEY)
+    if (raw === 'on' || raw === 'off' || raw === 'auto') return raw
+  } catch {
+    // ignore
+  }
+  return 'auto'
+}
+
+export function saveVideoPortraitSwipePref(pref: PortraitSwipePreference): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(PORTRAIT_SWIPE_STORAGE_KEY, pref)
+    }
+  } catch {
+    // ignore
+  }
+}
+
+/** 第 3 阶段受控下一集预解析偏好（默认关闭以节省移动流量，§5.3）。 */
+export function loadVideoNextPrefetch(): boolean {
+  try {
+    if (typeof localStorage === 'undefined') return false
+    return localStorage.getItem(NEXT_PREFETCH_STORAGE_KEY) === 'true'
+  } catch {
+    // ignore
+  }
+  return false
+}
+
+export function saveVideoNextPrefetch(enabled: boolean): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(NEXT_PREFETCH_STORAGE_KEY, enabled ? 'true' : 'false')
     }
   } catch {
     // ignore
@@ -554,8 +600,6 @@ export class VideoProgressSaver {
     const payload: VideoProgressPayload = {
       ...input,
       bookKind: 'video',
-      baseRevision: input.baseRevision !== undefined ? input.baseRevision : this.serverRevision,
-      resetRevision: input.resetRevision !== undefined ? input.resetRevision : this.resetRevision,
       forceOverwrite: opts.forceOverwrite,
       updatedAt: ts,
     }
@@ -607,8 +651,13 @@ export class VideoProgressSaver {
           continue
         }
         this.setState('saving')
+        const outboundPayload: VideoProgressPayload = {
+          ...job.payload,
+          baseRevision: job.payload.baseRevision !== undefined ? job.payload.baseRevision : this.serverRevision,
+          resetRevision: job.payload.resetRevision !== undefined ? job.payload.resetRevision : this.resetRevision,
+        }
         try {
-          const saved = await this.send(job.payload, { keepalive: job.keepalive })
+          const saved = await this.send(outboundPayload, { keepalive: job.keepalive })
           if (saved && typeof saved === 'object') {
             this.syncServerMeta(saved.revision, saved.resetRevision)
           }
@@ -622,7 +671,7 @@ export class VideoProgressSaver {
               this.conflictPaused = true
               this.failedPayload = null
               this.setState('conflict', this.lastSyncedAt)
-              this.onConflict?.(err.conflict, job.payload)
+              this.onConflict?.(err.conflict, outboundPayload)
               return
             }
             this.failedPayload = { seq: job.seq, payload: job.payload }
