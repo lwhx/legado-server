@@ -41,7 +41,7 @@ import { describeShelfRemovePrompt, extractLocalLibraryBookId, isLocalLibraryBoo
 import { PwaManager } from './PwaManager'
 import { ErrorBoundary } from './ErrorBoundary'
 import { clearOfflineBook, flushOfflineProgress, removeOfflineProgress } from './offlineStorage'
-import { findFirstPlayableIndex, isVolumeChapter, matchProgressEpisode } from './videoProgress'
+import { detectAmbiguousLegacyVideoKind, findFirstPlayableIndex, isVolumeChapter, matchProgressEpisode } from './videoProgress'
 
 const LazyVideoPlayerScreen = lazy(() => import('./VideoPlayerEntry'))
 import { ClearCacheScope, stepsForScope } from './shelfClearCache'
@@ -1327,6 +1327,8 @@ function BookInfoEditModal({
   const [name, setName] = useState(item.name)
   const [author, setAuthor] = useState(item.author || '')
   const [groupName, setGroupName] = useState<string | undefined>(item.groupName)
+  const initialKind = item.bookKind || 'novel'
+  const [bookKind, setBookKind] = useState<string>(initialKind)
   const [coverUrl, setCoverUrl] = useState<string | null>(null) // null = keep existing, '' = clear, string = new URL
   const [uploadedCoverKey, setUploadedCoverKey] = useState<string | null>(null)
   const [uploadingCover, setUploadingCover] = useState(false)
@@ -1516,6 +1518,8 @@ function BookInfoEditModal({
         // 书籍变量里的 `custom`（Legado 的 `putCustomVariable`）：有声书用它切换朗读者/音色。
         // 始终提交当前值 —— "清空输入框"本身就是一个有意义的操作（下次用默认音色）。
         customVariable,
+        // §03：仅当用户明确改动了内容类型（非本地书）才提交 bookKind，服务端置 book_kind_manual=1 防止后续覆盖。
+        bookKind: !isLocalBook(item) && bookKind !== initialKind ? bookKind : undefined,
       })
       toast.success(t('shelf.bookInfoUpdated', '《{{name}}》信息已更新', { name: updated.name }))
       onSaved(updated)
@@ -1848,6 +1852,25 @@ function BookInfoEditModal({
                   ))}
                 </select>
               </label>
+
+              {!isLocalBook(item) && (
+                <label className="edit-form-label">
+                  <span>{t('shelf.bookKindLabel', '内容类型')}</span>
+                  <select
+                    value={bookKind}
+                    onChange={e => setBookKind(e.target.value)}
+                    className="edit-select-input"
+                  >
+                    <option value="novel">{t('shelf.novelTag', '小说')}</option>
+                    <option value="comic">{t('shelf.comicTag', '漫画')}</option>
+                    <option value="audio">{t('shelf.audioTag', '听书')}</option>
+                    <option value="video">{t('shelf.videoTag', '短剧')}</option>
+                  </select>
+                  <small className="edit-form-hint">
+                    {t('shelf.bookKindHint', '手动指定类型后会锁定，不会在升级或重启时被自动回填覆盖')}
+                  </small>
+                </label>
+              )}
 
               {/* 书籍变量：对齐开源阅读的编辑形态（`legado-with-MD3` 的 VariableEditorSheet）——
                   一个输入框编辑 `custom` 键 + 下方给出用法提示，而不是键值对列表。
@@ -3607,6 +3630,7 @@ function ShelfPage({ onOpen, theme }: { onOpen: (item: BookshelfItem, jump?: Boo
           currentSourceId={switchingItem.sourceId}
           currentBookUrl={switchingItem.bookUrl}
           currentChapterIndex={switchingItem.chapterIndex}
+          confirmUncertainRemap={switchingItem.bookKind === 'video'}
           knownAlternateSources={switchingItem.alternateSources}
           onSwitch={handleSwitchShelfSource}
           onClose={() => setSwitchingItem(null)}
@@ -3650,6 +3674,7 @@ function App() {
   const [ready, setReady] = useState(false)
   const [authenticated, setAuthenticated] = useState(false)
   const [videoEnabled, setVideoEnabled] = useState(true)
+  const verifiedVideoChannelsRef = useRef<string[]>([])
   const pageScrollRef = useRef<Partial<Record<Page, number>>>({})
   const [settings, setSettings] = useState<ReaderSettings>(loadReaderSettings)
   /**
@@ -3728,6 +3753,12 @@ function App() {
       setVideoEnabled(result.videoEnabled !== false)
       if (result.authenticated) {
         void api.sources().then(setSources).catch(() => undefined)
+        void api.videoProxySettings().then(cfg => {
+          verifiedVideoChannelsRef.current = [
+            ...(cfg.envVerifiedVideoChannels ?? []),
+            ...(cfg.verifiedVideoChannels ?? []),
+          ]
+        }).catch(() => undefined)
         try {
           const locRes = await api.getLocale()
           if (locRes?.locale) {
@@ -3811,6 +3842,29 @@ function App() {
   }
 
   const openShelfItem = async (item: BookshelfItem, bookmark?: BookmarkJumpTarget) => {
+    // §03：历史书架条目无法区分手选类型与历史推断时，提供用户二次确认，绝不静默全表覆盖。
+    let effectiveBookKind = item.bookKind
+    const legacySuggestion = detectAmbiguousLegacyVideoKind(item, verifiedVideoChannelsRef.current)
+    if (legacySuggestion && typeof window !== 'undefined') {
+      const confirmed = window.confirm(
+        t('video.legacyKindConfirm', {
+          name: item.name,
+          signal: legacySuggestion.value,
+          defaultValue: `检测到《${item.name}》带有视频信号（${legacySuggestion.value}），当前书架类型为「小说」。\n点击「确定」切换为短剧/视频播放器打开并更新类型；点击「取消」则继续按小说打开。`,
+        }),
+      )
+      if (confirmed) {
+        effectiveBookKind = 'video'
+        void api.updateBookshelfInfo({
+          sourceId: item.sourceId,
+          bookUrl: item.bookUrl,
+          name: item.name,
+          author: item.author,
+          bookKind: 'video',
+        }).catch(() => undefined)
+      }
+    }
+
     // 阅读器里显示封面用的地址（不再回写书架）。三级回退：
     // 本地副本 → 兄弟书源的封面 → **本条自己的 coverUrl**。
     // 最后一级曾经漏掉：只靠外链、没有本地副本的书会传 undefined 上去，
@@ -3825,13 +3879,13 @@ function App() {
       coverUrl: fallbackCover,
       intro: undefined,
       tocUrl: item.tocUrl,
-      bookKind: item.bookKind,
+      bookKind: effectiveBookKind,
       alternateSources: item.alternateSources,
     }
 
     try {
       const [initialChapters, progress] = await Promise.all([
-        item.bookKind === 'video'
+        effectiveBookKind === 'video'
           ? api.chapters(safeDetails.sourceId, safeDetails.tocUrl, undefined, { forceRefresh: true })
           : api.chapters(safeDetails.sourceId, safeDetails.tocUrl),
         api.progress(safeDetails.sourceId, item.bookUrl).catch(() => undefined),
@@ -3854,13 +3908,13 @@ function App() {
 
       // 与手机端 bookProgress 文件夹合并：视频/短剧跳过小说进度文件合并，直接以数据库为准。
       let mergedProgress = progress
-      if (item.bookKind !== 'video') {
+      if (effectiveBookKind !== 'video') {
         try {
           const merged = await api.mergeProgress({
             sourceId: safeDetails.sourceId,
             bookUrl: item.bookUrl,
             chapters,
-            bookKind: item.bookKind,
+            bookKind: effectiveBookKind,
           })
           if (merged?.progress) mergedProgress = merged.progress
         } catch {
@@ -3868,7 +3922,7 @@ function App() {
         }
       }
 
-      const resumeIdx = item.bookKind === 'video'
+      const resumeIdx = effectiveBookKind === 'video'
         ? (() => {
             const matched = matchProgressEpisode(chapters, mergedProgress)
             if (matched.kind === 'matched') return matched.index
@@ -3894,7 +3948,7 @@ function App() {
         details: safeDetails,
         bookUrl: item.bookUrl,
         chapters,
-        bookKind: item.bookKind,
+        bookKind: effectiveBookKind,
         progress: mergedProgress || (item.chapterIndex !== undefined ? {
           sourceId: item.sourceId,
           bookUrl: item.bookUrl,
@@ -3922,7 +3976,7 @@ function App() {
           scrollPosition: item.scrollPosition ?? 0,
           updatedAt: item.lastReadAt,
         },
-        bookKind: item.bookKind,
+        bookKind: effectiveBookKind,
       }, resumeIdx, 'shelf')
       // 兜底目录只有当前这一章（index = resumeIdx），书签落点无处可落 ⇒ 不传 bookmark，
       // 但必须把 resumeIdx 传回去：ReaderScreen 靠 `chapter.index === startIndex` 恢复进度，

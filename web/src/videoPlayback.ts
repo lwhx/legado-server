@@ -32,6 +32,38 @@ export function selectPlaybackStrategy(
   return 'unsupported'
 }
 
+/**
+ * §07 混合内容显式前置检测：
+ * 当站点运行在 HTTPS 下且服务端返回明文 `http://` 直链时，现代浏览器会直接拦截媒体请求。
+ * 提前识别并引导用户启用受控媒体转发、打开来源页或换源，避免落入笼统网络错误。
+ */
+export function isMixedContentBlockedUrl(
+  playUrl: string,
+  transport: 'direct' | 'proxy',
+  pageProtocol?: string,
+): boolean {
+  if (transport !== 'direct') return false
+  const proto = (pageProtocol ?? (typeof window !== 'undefined' ? window.location.protocol : '')).trim().toLowerCase()
+  if (proto !== 'https:') return false
+  return playUrl.trim().toLowerCase().startsWith('http://')
+}
+
+/**
+ * §04.1 可内嵌网页源隔离 iframe 守卫：
+ * 仅当服务端明确返回 `embedAllowed === true`（命中后台域名白名单）且不存在 HTTPS→HTTP 混合内容时允许启用隔离预览。
+ */
+export function isEmbedIframeAllowed(
+  webpage: { pageUrl: string; embedAllowed?: boolean } | null | undefined,
+  pageProtocol?: string,
+): boolean {
+  if (!webpage || webpage.embedAllowed !== true) return false
+  const url = webpage.pageUrl.trim().toLowerCase()
+  if (!url.startsWith('https://') && !url.startsWith('http://')) return false
+  const proto = (pageProtocol ?? (typeof window !== 'undefined' ? window.location.protocol : '')).trim().toLowerCase()
+  if (proto === 'https:' && url.startsWith('http://')) return false
+  return true
+}
+
 export function isAutoplayBlockedError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false
   const name = (err as { name?: string }).name

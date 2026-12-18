@@ -83,24 +83,42 @@ enum class BookKind {
         /**
          * 综合判定；**没有任何一方给出明确类型时返回 `null`**（调用方据此决定"不写库"）。
          *
-         * @param explicit      调用方显式指定的类型字符串（可空）
-         * @param bookUrl       书的 URL —— 内含 base64 载荷时其中的 `tab` 就是"书自己的说法"
-         * @param sourcePayload 书源 payload（可空；聚合源常常没有 `bookSourceType`）
+         * @param explicit              调用方显式指定的类型字符串（可空）
+         * @param bookUrl               书的 URL —— 内含 base64 载荷时其中的 `tab` 就是"书自己的说法"
+         * @param sourcePayload         书源 payload（可空；聚合源常常没有 `bookSourceType`）
+         * @param verifiedVideoChannels 经样本确证并显式开启的无 `tab` 视频频道白名单（默认空，绝不盲目猜测）
          */
-        fun resolveOrNull(explicit: String?, bookUrl: String?, sourcePayload: String?): String? {
+        fun resolveOrNull(
+            explicit: String?,
+            bookUrl: String?,
+            sourcePayload: String?,
+            verifiedVideoChannels: Set<String> = emptySet(),
+        ): String? {
             val normalized = explicit?.trim()?.lowercase()?.takeIf {
                 it == "comic" || it == "audio" || it == "video" || it == "novel"
             }
             if (normalized != null) return normalized
             if (bookUrl.isNullOrBlank()) return null
-            // 注意顺序：先看书自己的 tab，再看源声明（聚合源不声明，只能靠前者）
-            fromTab(ShelfKind.decodeTab(bookUrl)).takeIf { it != NOVEL }?.let { return it.wire }
+            // 注意顺序：先看书自己的 tab，再看已确证无 tab 频道，最后看源声明
+            val tab = ShelfKind.decodeTab(bookUrl)
+            fromTab(tab).takeIf { it != NOVEL }?.let { return it.wire }
+            if (tab.isNullOrBlank() && verifiedVideoChannels.isNotEmpty()) {
+                val channel = ShelfKind.decodeChannel(bookUrl)
+                if (channel != null && channel != "卷" && verifiedVideoChannels.any { it.equals(channel, ignoreCase = true) }) {
+                    return VIDEO.wire
+                }
+            }
             fromSourcePayload(sourcePayload).takeIf { it != NOVEL }?.let { return it.wire }
             return null
         }
 
         /** 同 [resolveOrNull]，但缺省为 `novel`（写库场景用）。 */
-        fun resolve(explicit: String?, bookUrl: String?, sourcePayload: String?): String =
-            resolveOrNull(explicit, bookUrl, sourcePayload) ?: NOVEL.wire
+        fun resolve(
+            explicit: String?,
+            bookUrl: String?,
+            sourcePayload: String?,
+            verifiedVideoChannels: Set<String> = emptySet(),
+        ): String =
+            resolveOrNull(explicit, bookUrl, sourcePayload, verifiedVideoChannels) ?: NOVEL.wire
     }
 }

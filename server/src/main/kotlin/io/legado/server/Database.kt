@@ -1027,6 +1027,8 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
     fun getVideoProxySettings(
         defaultEnabled: Boolean = false,
         envOverride: Boolean? = null,
+        envAndroidCompatSourceIds: Set<String> = emptySet(),
+        envVerifiedVideoChannels: Set<String> = emptySet(),
     ): VideoProxySettings {
         val raw = getSetting(VIDEO_PROXY_SETTINGS_KEY)
         val stored = raw?.let { runCatching { videoProxyJson.decodeFromString<VideoProxySettings>(it) }.getOrNull() }
@@ -1037,21 +1039,27 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
             effectiveEnabled = effective,
             maxActiveStreamsPerSession = stored.maxActiveStreamsPerSession.coerceIn(1, 4),
             maxHlsSegmentConcurrency = stored.maxHlsSegmentConcurrency.coerceIn(1, 8),
+            envAndroidCompatSourceIds = envAndroidCompatSourceIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
+            envVerifiedVideoChannels = envVerifiedVideoChannels.map { it.trim() }.filter { it.isNotEmpty() && it != "卷" }.distinct(),
         )
     }
 
     fun saveVideoProxySettings(
         settings: VideoProxySettings,
         envOverride: Boolean? = null,
+        envAndroidCompatSourceIds: Set<String> = emptySet(),
+        envVerifiedVideoChannels: Set<String> = emptySet(),
     ): VideoProxySettings {
+        fun cleanDomainsList(rawDomains: List<String>): List<String> = rawDomains
+            .map { it.trim().lowercase().removePrefix("http://").removePrefix("https://").substringBefore('/').substringBefore(':') }
+            .filter { it.isNotEmpty() && it != "*" && !it.contains('*') && !it.contains(' ') }
+            .distinct()
+
         val sanitizedPolicies = settings.sourcePolicies
             .filter { it.sourceId.isNotBlank() }
             .distinctBy { it.sourceId.trim() }
             .map { policy ->
-                val cleanDomains = policy.allowedDomains
-                    .map { it.trim().lowercase().removePrefix("http://").removePrefix("https://").substringBefore('/').substringBefore(':') }
-                    .filter { it.isNotEmpty() && it != "*" && !it.contains('*') && !it.contains(' ') }
-                    .distinct()
+                val cleanDomains = cleanDomainsList(policy.allowedDomains)
                 val cleanPorts = policy.allowedPorts.filter { it in 1..65535 }.distinct().ifEmpty { listOf(80, 443) }
                 val cleanSchemes = policy.allowedSchemes.map { it.trim().lowercase() }.filter { it == "http" || it == "https" }.distinct().ifEmpty { listOf("https", "http") }
                 policy.copy(
@@ -1063,6 +1071,23 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
                     customUserAgent = policy.customUserAgent?.trim()?.takeIf { it.isNotEmpty() },
                 )
             }
+        val sanitizedCompat = settings.androidCompatSourceIds
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        val sanitizedChannels = settings.verifiedVideoChannels
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it != "卷" }
+            .distinct()
+        val sanitizedEmbedPolicies = settings.embedPolicies
+            .filter { it.sourceId.isNotBlank() }
+            .distinctBy { it.sourceId.trim() }
+            .map { ep ->
+                ep.copy(
+                    sourceId = ep.sourceId.trim(),
+                    allowedDomains = cleanDomainsList(ep.allowedDomains),
+                )
+            }
         val normalized = VideoProxySettings(
             enabled = settings.enabled,
             envOverrideEnabled = envOverride,
@@ -1070,6 +1095,11 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
             maxActiveStreamsPerSession = settings.maxActiveStreamsPerSession.coerceIn(1, 4),
             maxHlsSegmentConcurrency = settings.maxHlsSegmentConcurrency.coerceIn(1, 8),
             sourcePolicies = sanitizedPolicies,
+            androidCompatSourceIds = sanitizedCompat,
+            envAndroidCompatSourceIds = envAndroidCompatSourceIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
+            verifiedVideoChannels = sanitizedChannels,
+            envVerifiedVideoChannels = envVerifiedVideoChannels.map { it.trim() }.filter { it.isNotEmpty() && it != "卷" }.distinct(),
+            embedPolicies = sanitizedEmbedPolicies,
         )
         setSetting(VIDEO_PROXY_SETTINGS_KEY, videoProxyJson.encodeToString(VideoProxySettings.serializer(), normalized))
         return normalized
@@ -1115,10 +1145,18 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
             db.commit(); getBookshelf(db, request.sourceId, request.bookUrl)!!
         } catch (error: Throwable) { db.rollback(); throw error } finally { db.autoCommit = true }
     }
-    /** 静默回填书架类型（用于解析器在后端识别到漫画时的幂等修正）。 */
+    /** 静默回填书架类型（用于解析器在后端识别到漫画/视频时的幂等修正；绝不覆盖用户手动指定的类型）。 */
     fun setBookKindSilently(sourceId: String, bookUrl: String, kind: String = "comic") = write { db ->
-        db.prepareStatement("update book_shelf set book_kind=? where source_id=? and book_url=?").use {
+        db.prepareStatement("update book_shelf set book_kind=? where source_id=? and book_url=? and coalesce(book_kind_manual, 0)=0").use {
             it.setString(1, kind); it.setString(2, sourceId); it.setString(3, bookUrl); it.executeUpdate()
+        }
+    }
+
+    /** 查询该书架条目的类型是否曾由用户手动确认/修改。 */
+    fun isBookKindManual(sourceId: String, bookUrl: String): Boolean = connect { db ->
+        db.prepareStatement("select coalesce(book_kind_manual, 0) from book_shelf where source_id=? and book_url=?").use {
+            it.setString(1, sourceId); it.setString(2, bookUrl)
+            it.executeQuery().use { rs -> rs.next() && rs.getInt(1) != 0 }
         }
     }
 
@@ -2168,9 +2206,9 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
     }
     fun listBookshelf(): List<BookshelfItem> {
         listBookshelfCallCounter.incrementAndGet()
-        return connect { db -> db.prepareStatement("""select s.source_id,s.book_url,s.name,s.author,s.toc_url,s.cover_key,p.chapter_index,p.scroll_position,s.last_read_at,coalesce(c.cached_chapters,0),coalesce(c.total_chapters,0),coalesce(c.state,'idle'),c.last_error,s.completed,s.alternate_sources,s.group_name,s.cover_url,s.book_kind,s.variable,p.position_ms from book_shelf s left join reading_progress p on p.source_id=s.source_id and p.book_url=s.book_url left join book_cache_status c on c.source_id=s.source_id and c.book_url=s.book_url order by s.last_read_at desc""").use { query -> query.executeQuery().use { rs -> buildList { while (rs.next()) add(rs.toShelf()) } } } }
+        return connect { db -> db.prepareStatement("""select s.source_id,s.book_url,s.name,s.author,s.toc_url,s.cover_key,p.chapter_index,p.scroll_position,s.last_read_at,coalesce(c.cached_chapters,0),coalesce(c.total_chapters,0),coalesce(c.state,'idle'),c.last_error,s.completed,s.alternate_sources,s.group_name,s.cover_url,s.book_kind,s.variable,p.position_ms,coalesce(s.book_kind_manual,0) from book_shelf s left join reading_progress p on p.source_id=s.source_id and p.book_url=s.book_url left join book_cache_status c on c.source_id=s.source_id and c.book_url=s.book_url order by s.last_read_at desc""").use { query -> query.executeQuery().use { rs -> buildList { while (rs.next()) add(rs.toShelf()) } } } }
     }
-    fun getShelfBookByUrl(bookUrl: String): BookshelfItem? = connect { db -> db.prepareStatement("""select s.source_id,s.book_url,s.name,s.author,s.toc_url,s.cover_key,p.chapter_index,p.scroll_position,s.last_read_at,coalesce(c.cached_chapters,0),coalesce(c.total_chapters,0),coalesce(c.state,'idle'),c.last_error,s.completed,s.alternate_sources,s.group_name,s.cover_url,s.book_kind,s.variable,p.position_ms from book_shelf s left join reading_progress p on p.source_id=s.source_id and p.book_url=s.book_url left join book_cache_status c on c.source_id=s.source_id and c.book_url=s.book_url where s.book_url=?""").use { it.setString(1, bookUrl); it.executeQuery().use { rs -> if (rs.next()) rs.toShelf() else null } } }
+    fun getShelfBookByUrl(bookUrl: String): BookshelfItem? = connect { db -> db.prepareStatement("""select s.source_id,s.book_url,s.name,s.author,s.toc_url,s.cover_key,p.chapter_index,p.scroll_position,s.last_read_at,coalesce(c.cached_chapters,0),coalesce(c.total_chapters,0),coalesce(c.state,'idle'),c.last_error,s.completed,s.alternate_sources,s.group_name,s.cover_url,s.book_kind,s.variable,p.position_ms,coalesce(s.book_kind_manual,0) from book_shelf s left join reading_progress p on p.source_id=s.source_id and p.book_url=s.book_url left join book_cache_status c on c.source_id=s.source_id and c.book_url=s.book_url where s.book_url=?""").use { it.setString(1, bookUrl); it.executeQuery().use { rs -> if (rs.next()) rs.toShelf() else null } } }
     fun getBookshelfItem(sourceId: String, bookUrl: String): BookshelfItem? =
         connect { db -> getBookshelf(db, sourceId, bookUrl) }
     fun getBookshelfBookName(sourceId: String, bookUrl: String): String? = connect { db ->
@@ -2194,9 +2232,11 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
             var oldGroup: String? = null
             var oldAlts: String? = null
             var oldCoverUrl: String? = null
+            var oldBookKind: String? = null
+            var oldBookKindManual = 0
             // 必须把 cover_url 一起查出来 —— 「表里有」不等于「读得到」，
             // 缺了它就无从判断「字段缺省时该保留什么」（同类教训见备份导入封面那条）。
-            db.prepareStatement("select cover_key, cover_url, group_name, alternate_sources from book_shelf where source_id=? and book_url=?").use {
+            db.prepareStatement("select cover_key, cover_url, group_name, alternate_sources, book_kind, coalesce(book_kind_manual, 0) from book_shelf where source_id=? and book_url=?").use {
                 it.setString(1, request.sourceId); it.setString(2, request.bookUrl)
                 it.executeQuery().use { rs ->
                     if (rs.next()) {
@@ -2205,6 +2245,8 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
                         oldCoverUrl = rs.getString(2)
                         oldGroup = rs.getString(3)
                         oldAlts = rs.getString(4)
+                        oldBookKind = rs.getString(5)
+                        oldBookKindManual = rs.getInt(6)
                     }
                 }
             }
@@ -2240,15 +2282,24 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
                 else -> request.coverUrl.takeIf { url -> !isSelfCoverReference(url, newCoverKey) } ?: fallbackCoverUrl
             }
 
-            db.prepareStatement("update book_shelf set name=?, author=?, cover_url=?, cover_key=?, group_name=?, alternate_sources=? where source_id=? and book_url=?").use {
+            val requestedKind = request.bookKind?.trim()?.lowercase()?.takeIf {
+                it == BookKind.NOVEL.wire || it == BookKind.COMIC.wire || it == BookKind.AUDIO.wire || it == BookKind.VIDEO.wire
+            }
+            val allowKindUpdate = requestedKind != null && !BookKind.isLocalRef(request.sourceId, request.bookUrl)
+            val newBookKind = if (allowKindUpdate) requestedKind else oldBookKind
+            val newBookKindManual = if (allowKindUpdate) 1 else oldBookKindManual
+
+            db.prepareStatement("update book_shelf set name=?, author=?, cover_url=?, cover_key=?, group_name=?, alternate_sources=?, book_kind=?, book_kind_manual=? where source_id=? and book_url=?").use {
                 it.setString(1, sanitizeBookName(request.name).ifBlank { request.name.trim() })
                 it.setString(2, request.author)
                 it.setString(3, newCoverUrl)
                 it.setString(4, newCoverKey)
                 it.setString(5, newGroup)
                 it.setString(6, newAlts)
-                it.setString(7, request.sourceId)
-                it.setString(8, request.bookUrl)
+                it.setString(7, newBookKind)
+                it.setInt(8, newBookKindManual)
+                it.setString(9, request.sourceId)
+                it.setString(10, request.bookUrl)
                 it.executeUpdate()
             }
 
@@ -4822,6 +4873,7 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
             // 有声书的毫秒位置（文本/漫画恒为 null，语义不可混用）；导出行回、进度同步都用它
             positionMs = runCatching { (getObject(20) as? Number)?.toLong() }.getOrNull(),
             variable = runCatching { getString(19) }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() },
+            bookKindManual = runCatching { getInt(21) != 0 }.getOrDefault(false),
         )
     }
 
@@ -5173,7 +5225,7 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
         }
     }
 
-    private fun getBookshelf(db: Connection, sourceId: String, bookUrl: String): BookshelfItem? = db.prepareStatement("""select s.source_id,s.book_url,s.name,s.author,s.toc_url,s.cover_key,p.chapter_index,p.scroll_position,s.last_read_at,coalesce(c.cached_chapters,0),coalesce(c.total_chapters,0),coalesce(c.state,'idle'),c.last_error,s.completed,s.alternate_sources,s.group_name,s.cover_url,s.book_kind,s.variable,p.position_ms from book_shelf s left join reading_progress p on p.source_id=s.source_id and p.book_url=s.book_url left join book_cache_status c on c.source_id=s.source_id and c.book_url=s.book_url where s.source_id=? and s.book_url=?""").use { it.setString(1, sourceId); it.setString(2, bookUrl); it.executeQuery().use { rs -> if (rs.next()) rs.toShelf() else null } }
+    private fun getBookshelf(db: Connection, sourceId: String, bookUrl: String): BookshelfItem? = db.prepareStatement("""select s.source_id,s.book_url,s.name,s.author,s.toc_url,s.cover_key,p.chapter_index,p.scroll_position,s.last_read_at,coalesce(c.cached_chapters,0),coalesce(c.total_chapters,0),coalesce(c.state,'idle'),c.last_error,s.completed,s.alternate_sources,s.group_name,s.cover_url,s.book_kind,s.variable,p.position_ms,coalesce(s.book_kind_manual,0) from book_shelf s left join reading_progress p on p.source_id=s.source_id and p.book_url=s.book_url left join book_cache_status c on c.source_id=s.source_id and c.book_url=s.book_url where s.source_id=? and s.book_url=?""").use { it.setString(1, sourceId); it.setString(2, bookUrl); it.executeQuery().use { rs -> if (rs.next()) rs.toShelf() else null } }
 
     /**
      * 判断 `coverUrl` 是否为本服务自己的封面接口地址（自引用）。
@@ -5291,6 +5343,7 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
         // 书籍变量（Legado `Book.variable`）：JSON 对象字符串，供书源 JS 的 `book.getVariable(...)` 读取。
         // 幂等：老库补列，新库由 create table 之外的这条也安全（列已存在则跳过）。
         if ("variable" !in columns) db.createStatement().use { it.executeUpdate("alter table book_shelf add column variable text") }
+        if ("book_kind_manual" !in columns) db.createStatement().use { it.executeUpdate("alter table book_shelf add column book_kind_manual integer not null default 0") }
         backfillBookKind(db)
     }
 
@@ -5303,17 +5356,19 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
      * 必须落库成 `local`，否则前端只能靠 `sourceId` 猜、备份导出的 `type` 位也写不对。
      *
      * 「新数据不再出错」≠「老数据自动好了」（AGENTS.md）：此函数幂等，只动上面这三类；
+     * 绝不覆盖用户手动确认过类型（`book_kind_manual = 1`）的条目；
      * 只做一次 `select` + 少量 `update`，**不解析任何书**（启动路径不许重 I/O）。
      */
     private fun backfillBookKind(db: Connection) {
         val resolved = mutableListOf<Triple<String, String, String>>()
         // 也覆盖**已被写成 'novel' 的历史行**：老逻辑只认源声明，把聚合源里的漫画写成了 novel
         // （真实现场：用户书架上 15 本漫画全被写成 novel）。「新数据不再出错」≠「老数据自动好了」，
-        // 所以这里对 `novel` 也做一次幂等纠正 —— 判据是**书自己的 tab**，不是猜。
+        // 所以这里对未手选（`book_kind_manual = 0`）的 `novel` 也做一次幂等纠正 —— 判据是**书自己的 tab**，不是猜。
         db.prepareStatement(
             """select s.source_id, s.book_url, s.book_kind, src.payload from book_shelf s
                left join source src on src.id = s.source_id
-               where s.book_kind is null or s.book_kind = '' or s.book_kind = 'novel'""",
+               where (s.book_kind is null or s.book_kind = '' or s.book_kind = 'novel')
+                 and coalesce(s.book_kind_manual, 0) = 0""",
         ).use { st ->
             st.executeQuery().use { rs ->
                 while (rs.next()) {

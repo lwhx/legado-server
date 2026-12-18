@@ -38,16 +38,28 @@
   - 下一集预解析默认关闭（省流），开启后仅预解析元信息且在省流模式（`saveData`）、弱网（`slow-2g/2g/3g`）、页面隐藏或当前集缓冲/错误时自动停用，绝不挂载第二个播放器、不改进度、不操作书架、不触发外跳；
   - 移动端抽屉具备 `role="dialog"` / `aria-modal="true"` 与打开/关闭焦点管理，当前集带 `aria-current="true"`，页面配备 `aria-live="polite"` 无障碍播报区，CSS 支持 `prefers-reduced-motion: reduce` 且保持零硬编码颜色。
 
+### 1.3 说明书细项补齐（§02 / §03 / §04.1 / §07）
+- **单源安卓分支兼容配置暴露（§02）**：[ServerConfig.kt](../../server/src/main/kotlin/io/legado/server/ServerConfig.kt)、[ConfigFile.kt](../../server/src/main/kotlin/io/legado/server/ConfigFile.kt)、[Application.kt](../../server/src/main/kotlin/io/legado/server/Application.kt)、[WebDavSettingsPage.tsx](../../web/src/WebDavSettingsPage.tsx)
+  - 支持 `LEGADO_VIDEO_ANDROID_COMPAT_SOURCES`、`config/config.yaml` 中 `video.android_compat_sources` 以及 `#webdav` 后台动态增删，默认空集，仅对命中书源在单次隔离解析上下文回退安卓分支。
+- **HTTPS 混合内容显式前置拦截与获准来源页回退（§04.2 / §07）**：[videoPlayback.ts](../../web/src/videoPlayback.ts)、[VideoResolver.kt](../../server/src/main/kotlin/io/legado/server/VideoResolver.kt)、[VideoPlayerScreen.tsx](../../web/src/VideoPlayerScreen.tsx)
+  - `isMixedContentBlockedUrl` 在 HTTPS 页面挂载明文 HTTP 直链前直接拦截，展示明确引导（启用受控转发 / 打开获准来源页 `fallbackPageUrl` / 换源）；直链失败同样保留获准来源网页入口。
+- **可内嵌网页源隔离 `iframe` 预览（§04.1）**：[VideoMediaProxy.kt](../../server/src/main/kotlin/io/legado/server/VideoMediaProxy.kt)、[VideoResolver.kt](../../server/src/main/kotlin/io/legado/server/VideoResolver.kt)、[VideoPlayerScreen.tsx](../../web/src/VideoPlayerScreen.tsx)
+  - 默认关闭；仅当书源在后台「隔离 iframe 预览白名单」启用精确 HTTPS 域名（拒绝通配符 `*` 及内网地址）时下发 `embedAllowed: true`；前端由用户主动切入，严格声明 `sandbox="allow-scripts allow-forms allow-presentation"`（**严禁 `allow-same-origin`**）+ `referrerPolicy="no-referrer"`，嵌入失败自动保留外部新标签页入口，绝不伪造播放事件或进度。
+- **无 `tab` 频道窄适配、手选书架类型锁定与跨源不确定确认（§02 / §03）**：[ShelfKind.kt](../../server/src/main/kotlin/io/legado/server/ShelfKind.kt)、[BookKind.kt](../../server/src/main/kotlin/io/legado/server/BookKind.kt)、[Database.kt](../../server/src/main/kotlin/io/legado/server/Database.kt)、[videoProgress.ts](../../web/src/videoProgress.ts)、[sourceSwitch.tsx](../../web/src/sourceSwitch.tsx)、[main.tsx](../../web/src/main.tsx)
+  - 无 `tab` 载荷频道（如未确证的 `毒舌影视`/`NT动漫`）默认绝不误判为视频；提供 `LEGADO_VIDEO_VERIFIED_CHANNELS` / `video.verified_channels` 与后台白名单，仅在样本人工确证后窄范围开启；
+  - `book_shelf` 幂等补列 `book_kind_manual`，书架「编辑书籍信息」支持手动指定内容类型并锁定（重启回填与静默修正均不覆盖）；历史未锁定条目含视频信号时，打开前弹窗二次确认；
+  - 视频跨来源换源新增 `remapVideoEpisodeAfterSourceSwitch`（支持稳定 `item_id`、标题及纯集号 `第 N 集`/`EP0N` 精确对齐），匹配不确定时在落库前弹出目标集选择器要求用户确认。
+
 ---
 
 ## 2. 自动化测试与实时 Chromium E2E 结果
 
 | 验证项 | 结果 | 实测详情 |
 | --- | --- | --- |
-| `.\gradlew.bat :server:test --tests io.legado.server.VideoStage0FixtureTest --tests io.legado.server.VideoResolverAndRoutesTest --tests io.legado.server.VideoStage2ProxyAndHistoryTest -x :server:buildWeb --offline` | **通过（13/13）** | 覆盖 Stage 0 规则夹具（4 项）、Stage 1 解析/鉴权/回滚（6 项）、Stage 2 HLS 重写/加密拒绝/受控转发全链条/跨设备 409 冲突/重置防复活（3 项） |
+| `.\gradlew.bat :server:test --tests io.legado.server.Video* --tests io.legado.server.ShelfKindTest -x :server:buildWeb --offline` | **通过（14/14 视频 + 全量 ShelfKind）** | 覆盖 Stage 0 规则夹具（4 项）、Stage 1 解析/鉴权/回滚（6 项）、Stage 2 HLS 重写/加密拒绝/受控转发全链条/跨设备 409 冲突/重置防复活（3 项）及 4 处细项配置/白名单/窄适配/手选锁（1 项） |
 | `npm --prefix web run check` | **通过** | `tsc -b --pretty false` 零错误 |
-| `npm --prefix web test` | **通过（508/508）** | 全量前端单测通过，含 `video-player.test.ts`（含第 2 阶段自冲突序列化回归测试）与新增 `video-stage3-gestures.test.ts`（3 组） |
-| `npm --prefix web run build` | **通过** | `VideoPlayerEntry-BjeKk3dW.js` `51.30 kB`、`artplayer` `142.04 kB`、`hls` `599.99 kB` 独立按需拆包；`dist/sw.js` 排除 `/api/books/video` 与 `/api/video/` |
+| `npm --prefix web test` | **通过（509/509）** | 全量前端单测通过，含 `video-player.test.ts`（含第 2 阶段自冲突序列化与 4 处细项安全/重映射/确认回归测试）、`video-stage3-gestures.test.ts`、`i18n-parity` 与 `reader-empty-chapters-guards` |
+| `npm --prefix web run build` | **通过** | `VideoPlayerEntry-DFYD_kzw.js` `54.09 kB`、`artplayer` `142.04 kB`、`hls` `599.99 kB` 独立按需拆包；`dist/sw.js` 排除 `/api/books/video` 与 `/api/video/` |
 | 实时 Chromium E2E（第 2/3 阶段，`Chrome 159.0.8154.107` + 嵌入式 Ktor + `ffmpeg 8.1.1` MP4/HLS） | **通过（17/17）** | 全部通过且 0 未捕获页面异常，详见下表 |
 | 30 分钟连续播放与 30 次切集长稳压测（§08.2 第 2 阶段追加） | **未执行** | 需独立长时压测环境按 30 分钟采样内存/CPU/流量，本次仅完成功能与短时并发验证 |
 | `docker build -f Dockerfile.server -t legado-video:review .` | **未执行** | 本机 Windows 宿主未安装 Docker / Docker Desktop |
@@ -80,4 +92,4 @@
   - Android Chrome 真机：**未实测**（本机无连接物理设备）；
   - iPhone Safari 真机：**未实测**（本机无连接物理设备）。
 - **指定 5 个真实来源（`番茄 / YY短剧 / 东梨短剧 / 星芽短剧 / 极速影视`）**：仍全部标记为 **未验证**（本地无授权测试账号/Cookie，禁止未授权抓取与伪造结果）。
-- **生产部署与推送**：未推送远端、未部署生产 VPS、未触碰生产数据库与数据卷。
+- **生产部署与推送**：开发分支已推送至 `origin/feat/video-drama-playback`，**未合并 `main`**、未部署生产 VPS、未触碰生产数据库与数据卷。

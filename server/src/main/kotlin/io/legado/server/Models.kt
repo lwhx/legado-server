@@ -585,6 +585,8 @@ data class SourceLoginStateRecord(
     val playUrl: String,
     val expiresAt: Long? = null,
     val requestId: String,
+    /** §04.2/§07：直链与网页同时存在时保留获准的来源播放页，供混合内容拦截或直链失败时回退打开。 */
+    val fallbackPageUrl: String? = null,
 )
 
 @Serializable data class VideoWebpageResponse(
@@ -593,6 +595,8 @@ data class SourceLoginStateRecord(
     val title: String,
     val pageUrl: String,
     val requestId: String,
+    /** §04.1：仅对明确允许嵌入且通过后台域名白名单验证的来源为 true，默认 false。 */
+    val embedAllowed: Boolean = false,
 )
 
 // ---------------------------------------------------------------------------
@@ -641,6 +645,12 @@ data class SourceLoginStateRecord(
     val allowUpstreamCookies: Boolean = false,
 )
 
+@Serializable data class VideoEmbedSourcePolicy(
+    val sourceId: String,
+    val enabled: Boolean = false,
+    val allowedDomains: List<String> = emptyList(),
+)
+
 @Serializable data class VideoProxySettings(
     val enabled: Boolean = false,
     val envOverrideEnabled: Boolean? = null,
@@ -648,6 +658,16 @@ data class SourceLoginStateRecord(
     val maxActiveStreamsPerSession: Int = 1,
     val maxHlsSegmentConcurrency: Int = 4,
     val sourcePolicies: List<VideoProxySourcePolicy> = emptyList(),
+    /** §02：通过网页后台动态启用的单源安卓分支兼容名单（与 env/config 合并生效）。 */
+    val androidCompatSourceIds: List<String> = emptyList(),
+    /** 只读回显：由环境变量/配置文件提供的安卓分支兼容名单。 */
+    val envAndroidCompatSourceIds: List<String> = emptyList(),
+    /** §03：经真实样本人工确证后启用的无 tab 视频频道白名单（默认空，例如样本确证后的毒舌影视/NT动漫）。 */
+    val verifiedVideoChannels: List<String> = emptyList(),
+    /** 只读回显：由环境变量/配置文件提供的无 tab 视频频道白名单。 */
+    val envVerifiedVideoChannels: List<String> = emptyList(),
+    /** §04.1：明确允许站内隔离 iframe 预览的来源域名白名单（默认空，严禁 allow-same-origin）。 */
+    val embedPolicies: List<VideoEmbedSourcePolicy> = emptyList(),
 )
 
 @Serializable data class VideoDiagnosticsResponse(
@@ -869,6 +889,8 @@ data class AutoCacheMediaRequest(
      * 让服务端做合并（而不是信任前端拼的 JSON）才能保证"编辑音色"永远不会误删别的键。
      */
     val customVariable: String? = null,
+    /** §03：用户手动指定书架条目类型（`novel` / `comic` / `audio` / `video`）；null 表示不改动。 */
+    val bookKind: String? = null,
 )
 @Serializable data class CoverUploadResponse(
     val coverKey: String,
@@ -938,6 +960,8 @@ data class CachedBookRequest(
      * 前端编辑弹窗只编辑它，但底层存的始终是**整张表**的 JSON。
      */
     val variable: String? = null,
+    /** §03：该书架条目的类型是否由用户手动确认/指定（true 时启动回填与自动纠正绝不覆盖）。 */
+    val bookKindManual: Boolean = false,
 )
 
 @Serializable
@@ -1509,6 +1533,8 @@ data class BackupShelfEntry(
      * （见 `BookshelfItem.variable`）。不导入它，用户换设备后就丢了听书音色设置。
      */
     val variable: String? = null,
+    /** §03：该书架条目的类型是否由用户手动确认/指定（true 时启动回填与自动纠正绝不覆盖）。 */
+    val bookKindManual: Boolean = false,
 )
 
 /**

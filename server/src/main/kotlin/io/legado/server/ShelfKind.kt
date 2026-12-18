@@ -1,6 +1,8 @@
 package io.legado.server
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.util.Base64
@@ -139,7 +141,18 @@ enum class ShelfKind {
         }
 
         fun decodeTab(bookUrl: String?): String? =
-            decodePayloadObject(bookUrl)?.get("tab")?.jsonPrimitive?.content
+            (decodePayloadObject(bookUrl)?.get("tab") as? JsonPrimitive)?.contentOrNull
+
+        /**
+         * 读取 `bookUrl` 载荷中的子频道名（`sources` 或 `source`，如聚合源无 `tab` 分支）。
+         * 仅作信号读取，绝不默认把任意频道无条件判为视频（见 §03 窄范围确证要求）。
+         */
+        fun decodeChannel(bookUrl: String?): String? {
+            val obj = decodePayloadObject(bookUrl) ?: return null
+            val raw = (obj["sources"] as? JsonPrimitive)?.contentOrNull
+                ?: (obj["source"] as? JsonPrimitive)?.contentOrNull
+            return raw?.trim()?.takeIf { it.isNotEmpty() }
+        }
 
         private fun isBase64Char(c: Char): Boolean =
             c in 'A'..'Z' || c in 'a'..'z' || c in '0'..'9' || c == '+' || c == '/' || c == '='

@@ -73,8 +73,8 @@ export type ReadingProgress = {
   forceOverwrite?: boolean
 }
 export type VideoResolveRequest = { sourceId: string; bookUrl: string; chapterUrl: string; chapterIndex: number; forceRefresh?: boolean }
-export type VideoMediaResponse = { kind: 'media'; episodeId: string; chapterIndex: number; title: string; format: 'mp4' | 'hls'; transport: 'direct' | 'proxy'; playUrl: string; expiresAt?: number | null; requestId: string }
-export type VideoWebpageResponse = { kind: 'webpage'; scope: 'episode' | 'series'; title: string; pageUrl: string; requestId: string }
+export type VideoMediaResponse = { kind: 'media'; episodeId: string; chapterIndex: number; title: string; format: 'mp4' | 'hls'; transport: 'direct' | 'proxy'; playUrl: string; expiresAt?: number | null; requestId: string; fallbackPageUrl?: string | null }
+export type VideoWebpageResponse = { kind: 'webpage'; scope: 'episode' | 'series'; title: string; pageUrl: string; requestId: string; embedAllowed?: boolean }
 export type VideoResolveResponse = VideoMediaResponse | VideoWebpageResponse
 export type VideoEpisodeHistoryItem = {
   episodeId: string
@@ -112,6 +112,11 @@ export type VideoProxySourcePolicy = {
   customUserAgent?: string | null
   allowUpstreamCookies: boolean
 }
+export type VideoEmbedSourcePolicy = {
+  sourceId: string
+  enabled: boolean
+  allowedDomains: string[]
+}
 export type VideoProxySettings = {
   enabled: boolean
   envOverrideEnabled?: boolean | null
@@ -119,6 +124,11 @@ export type VideoProxySettings = {
   maxActiveStreamsPerSession: number
   maxHlsSegmentConcurrency: number
   sourcePolicies: VideoProxySourcePolicy[]
+  androidCompatSourceIds?: string[]
+  envAndroidCompatSourceIds?: string[]
+  verifiedVideoChannels?: string[]
+  envVerifiedVideoChannels?: string[]
+  embedPolicies?: VideoEmbedSourcePolicy[]
 }
 export type VideoDiagnosticsResponse = {
   proxyEnabled: boolean
@@ -286,7 +296,7 @@ export type AutoCacheRunResult = {
   audioQueued: number
 }
 export type ProgressMergeResponse = { source: 'file' | 'database'; progress?: ReadingProgress; fileFound: boolean; alignedIndex?: number }
-export type BookshelfItem = { sourceId: string; bookUrl: string; name: string; author?: string; tocUrl: string; coverKey?: string; coverUrl?: string; chapterIndex?: number; scrollPosition?: number; lastReadAt: number; cachedChapters: number; totalChapters: number; cacheState: 'idle' | 'caching' | 'ready' | 'failed'; cacheError?: string; completed: boolean; alternateSources?: SearchResult[]; groupName?: string; bookKind?: string; variable?: string }
+export type BookshelfItem = { sourceId: string; bookUrl: string; name: string; author?: string; tocUrl: string; coverKey?: string; coverUrl?: string; chapterIndex?: number; scrollPosition?: number; lastReadAt: number; cachedChapters: number; totalChapters: number; cacheState: 'idle' | 'caching' | 'ready' | 'failed'; cacheError?: string; completed: boolean; alternateSources?: SearchResult[]; groupName?: string; bookKind?: string; variable?: string; bookKindManual?: boolean }
 export type BookshelfWrite = { sourceId: string; bookUrl: string; name: string; author?: string; tocUrl: string; coverUrl?: string; alternateSources?: SearchResult[]; groupName?: string; bookKind?: string }
 
 /** 漫画清单项（P1）：**只有服务端 key**，上游地址留在服务端（防前端绕过缓存直连）。 */
@@ -1394,7 +1404,7 @@ export const api = {
     request<LocalReparseResponse>('/api/bookshelf/reparse-local', { method: 'POST', body: JSON.stringify(filter ?? {}) }),
   // customVariable：书籍变量里的 `custom` 键（Legado 的 `putCustomVariable`）。
   // 省略 = 不动已有变量；传字符串 = 写入。有声书用它切换朗读者/音色。
-  updateBookshelfInfo: (data: { sourceId: string; bookUrl: string; name: string; author?: string; coverUrl?: string; coverKey?: string; groupName?: string; alternateSources?: SearchResult[]; customVariable?: string }) => request<BookshelfItem>('/api/bookshelf/info', { method: 'PUT', body: JSON.stringify(data) }),
+  updateBookshelfInfo: (data: { sourceId: string; bookUrl: string; name: string; author?: string; coverUrl?: string; coverKey?: string; groupName?: string; alternateSources?: SearchResult[]; customVariable?: string; bookKind?: string }) => request<BookshelfItem>('/api/bookshelf/info', { method: 'PUT', body: JSON.stringify(data) }),
   switchBookshelfSource: (value: BookshelfSourceSwitch) => request<BookshelfItem>('/api/bookshelf/switch-source', { method: 'POST', body: JSON.stringify(value) }),
   importLocalBooks: async (files: File[]): Promise<LocalBookImportResponse> => {
     const formData = new FormData()

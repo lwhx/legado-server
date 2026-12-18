@@ -243,6 +243,8 @@ class VideoMediaProxyService internal constructor(
     private val database: Database,
     private val defaultProxyEnabled: Boolean = false,
     private val envOverrideEnabled: Boolean? = null,
+    private val envAndroidCompatSourceIds: Set<String> = emptySet(),
+    private val envVerifiedVideoChannels: Set<String> = emptySet(),
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val timeoutMs: Long = 10_000L,
     /** 仅测试进程内连接本地模拟媒体服务时允许放行回环；生产环境固定为 false。 */
@@ -288,15 +290,58 @@ class VideoMediaProxyService internal constructor(
         .build()
 
     fun currentSettings(): VideoProxySettings =
-        database.getVideoProxySettings(defaultEnabled = defaultProxyEnabled, envOverride = envOverrideEnabled)
+        database.getVideoProxySettings(
+            defaultEnabled = defaultProxyEnabled,
+            envOverride = envOverrideEnabled,
+            envAndroidCompatSourceIds = envAndroidCompatSourceIds,
+            envVerifiedVideoChannels = envVerifiedVideoChannels,
+        )
 
     fun updateSettings(settings: VideoProxySettings): VideoProxySettings {
-        val saved = database.saveVideoProxySettings(settings, envOverride = envOverrideEnabled)
+        val saved = database.saveVideoProxySettings(
+            settings = settings,
+            envOverride = envOverrideEnabled,
+            envAndroidCompatSourceIds = envAndroidCompatSourceIds,
+            envVerifiedVideoChannels = envVerifiedVideoChannels,
+        )
         invalidateAll()
         return saved
     }
 
     fun isEnabled(): Boolean = currentSettings().effectiveEnabled
+
+    fun effectiveAndroidCompatSourceIds(): Set<String> {
+        val s = currentSettings()
+        return buildSet {
+            addAll(s.envAndroidCompatSourceIds)
+            addAll(s.androidCompatSourceIds)
+        }
+    }
+
+    fun effectiveVerifiedVideoChannels(): Set<String> {
+        val s = currentSettings()
+        return buildSet {
+            addAll(s.envVerifiedVideoChannels)
+            addAll(s.verifiedVideoChannels)
+        }
+    }
+
+    /**
+     * §04.1：仅对后台显式启用且命中域名白名单的来源放行隔离 iframe 预览（默认关闭）。
+     * 生产环境仅允许 https 网页地址且通过出站安全校验，杜绝混合内容、通配符与内网穿透。
+     */
+    fun isWebpageEmbedAllowed(sourceId: String, pageUrl: String): Boolean {
+        val policy = currentSettings().embedPolicies.firstOrNull {
+            it.sourceId == sourceId && it.enabled && it.allowedDomains.isNotEmpty()
+        } ?: return false
+        val uri = runCatching { URI(pageUrl.trim()) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase() ?: return false
+        val host = uri.host?.lowercase() ?: return false
+        val schemeAllowed = scheme == "https" || (allowLoopbackForTest && scheme == "http" && host in setOf("127.0.0.1", "localhost", "::1"))
+        if (!schemeAllowed) return false
+        if (!isHostAllowed(host, policy.allowedDomains)) return false
+        return runCatching { validateSafeOutboundIp(uri) }.isSuccess
+    }
 
     fun policyForSource(sourceId: String): VideoProxySourcePolicy? {
         val settings = currentSettings()

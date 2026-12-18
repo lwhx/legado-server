@@ -89,20 +89,26 @@ fun Application.legadoApplication(
     )
     val auth = AuthService(database, config.secureCookies)
     val subscriptions = SubscriptionService(database) { message -> log.info(message) }
-    val runner = injectedRunner?.also { it.database = database }
-        ?: RuleRunner(database = database, defaultHeaders = config.defaultHeaders)
     val videoProxy = injectedVideoProxyFactory?.invoke(database)
         ?: VideoMediaProxyService(
             database = database,
             defaultProxyEnabled = config.videoProxyEnabled,
             envOverrideEnabled = config.videoProxyEnvOverride,
+            envAndroidCompatSourceIds = config.videoAndroidCompatSourceIds,
+            envVerifiedVideoChannels = config.videoVerifiedChannels,
         )
+    val runner = (injectedRunner?.also { it.database = database }
+        ?: RuleRunner(database = database, defaultHeaders = config.defaultHeaders)).also {
+        it.verifiedVideoChannels = { videoProxy.effectiveVerifiedVideoChannels() }
+    }
     val videoResolver = injectedVideoResolver
         ?: injectedVideoResolverFactory?.invoke(database, runner)
         ?: VideoResolverService(
             database = database,
             runner = runner,
             enabled = { config.videoEnabled },
+            androidCompatSourceIds = { videoProxy.effectiveAndroidCompatSourceIds() },
+            verifiedVideoChannels = { videoProxy.effectiveVerifiedVideoChannels() },
             mediaProxy = videoProxy,
         )
     // 图片抓取的**唯一收口**（漫画与小说正文插图共用）：书源 header + 章节页 Referer + Cookie、

@@ -170,6 +170,10 @@ export function WebDavSettingsPage() {
   const [newPolicyDomains, setNewPolicyDomains] = useState('')
   const [newPolicyPorts, setNewPolicyPorts] = useState('80,443')
   const [newPolicyReferer, setNewPolicyReferer] = useState('')
+  const [newAndroidCompatSourceId, setNewAndroidCompatSourceId] = useState('')
+  const [newEmbedSourceId, setNewEmbedSourceId] = useState('')
+  const [newEmbedDomains, setNewEmbedDomains] = useState('')
+  const [newVerifiedChannel, setNewVerifiedChannel] = useState('')
 
   /** 产品约束：本地书籍只支持 TXT 与 EPUB，前端先过滤一次，避免上传后才发现不支持。 */
   const LOCAL_BOOK_ACCEPT = LOCAL_BOOK_ACCEPT_ATTR
@@ -527,6 +531,65 @@ export function WebDavSettingsPage() {
     setNewPolicySourceId('')
     setNewPolicyDomains('')
     setNewPolicyReferer('')
+  }
+
+  const handleAddAndroidCompatSource = () => {
+    if (!videoProxySettings) return
+    const sourceId = newAndroidCompatSourceId.trim()
+    if (!sourceId) {
+      toast.warning(t('video.androidCompatSourceRequired', { defaultValue: '请先输入或选择要启用安卓分支兼容的书源 ID' }))
+      return
+    }
+    const existing = videoProxySettings.androidCompatSourceIds ?? []
+    if (existing.includes(sourceId)) {
+      setNewAndroidCompatSourceId('')
+      return
+    }
+    void persistVideoProxySettings(
+      { ...videoProxySettings, androidCompatSourceIds: [...existing, sourceId] },
+      t('video.androidCompatSaved', { defaultValue: '单源安卓分支兼容已更新' }),
+    )
+    setNewAndroidCompatSourceId('')
+  }
+
+  const handleAddEmbedPolicy = () => {
+    if (!videoProxySettings) return
+    const sourceId = newEmbedSourceId.trim()
+    const domains = newEmbedDomains.split(/[,，\s]+/).map(s => s.trim()).filter(Boolean)
+    if (!sourceId) {
+      toast.warning(t('video.embedSourceRequired', { defaultValue: '请先输入或选择允许隔离内嵌的书源 ID' }))
+      return
+    }
+    if (domains.length === 0) {
+      toast.warning(t('video.embedDomainsRequired', { defaultValue: '必须至少填写一个允许隔离 iframe 内嵌的 HTTPS 域名（禁止通配符 *）' }))
+      return
+    }
+    const rest = (videoProxySettings.embedPolicies ?? []).filter(p => p.sourceId !== sourceId)
+    void persistVideoProxySettings(
+      { ...videoProxySettings, embedPolicies: [...rest, { sourceId, enabled: true, allowedDomains: domains }] },
+      t('video.embedPolicySaved', { defaultValue: '隔离 iframe 内嵌白名单已保存' }),
+    )
+    setNewEmbedSourceId('')
+    setNewEmbedDomains('')
+  }
+
+  const handleAddVerifiedChannel = () => {
+    if (!videoProxySettings) return
+    const channel = newVerifiedChannel.trim()
+    if (!channel || channel === '卷') {
+      toast.warning(t('video.verifiedChannelRequired', { defaultValue: '请输入经真实样本确证的无 tab 视频频道名' }))
+      return
+    }
+    const existing = videoProxySettings.verifiedVideoChannels ?? []
+    if (existing.some(c => c.toLowerCase() === channel.toLowerCase())) {
+      setNewVerifiedChannel('')
+      return
+    }
+    void persistVideoProxySettings(
+      { ...videoProxySettings, verifiedVideoChannels: [...existing, channel] },
+      t('video.verifiedChannelSaved', { defaultValue: '已确证无 tab 视频频道已更新' }),
+    )
+    setNewVerifiedChannel('')
   }
 
   useEffect(() => {
@@ -1167,6 +1230,204 @@ export function WebDavSettingsPage() {
                 <span>{t('video.diagCache', { hits: videoDiagnostics.cacheHits, misses: videoDiagnostics.cacheMisses, defaultValue: `解析缓存命中/未命中：${videoDiagnostics.cacheHits}/${videoDiagnostics.cacheMisses}` })}</span>
               </div>
             )}
+
+            {/* §02：单源安卓分支兼容（默认关闭，仅在单次解析上下文按需启用） */}
+            <div style={{ display: 'grid', gap: 8, paddingTop: 8, borderTop: '1px solid var(--line)' }}>
+              <strong>{t('video.androidCompatTitle', { defaultValue: '单源安卓分支兼容（可选）' })}</strong>
+              <span className="webdav-file-meta">
+                {t('video.androidCompatDesc', {
+                  defaultValue: '默认不篡改设备桥；仅在书源默认分支无有效媒体时，于单次隔离解析上下文回退安卓分支。',
+                })}
+              </span>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+                <input
+                  type="text"
+                  list="video-proxy-source-list"
+                  className="text-input"
+                  placeholder={t('video.androidCompatPlaceholder', { defaultValue: '书源 ID（下拉选择或输入）' })}
+                  value={newAndroidCompatSourceId}
+                  onChange={e => setNewAndroidCompatSourceId(e.target.value)}
+                  style={{ minWidth: 200 }}
+                />
+                <button
+                  type="button"
+                  className="subtle-button"
+                  disabled={videoProxySaving}
+                  onClick={handleAddAndroidCompatSource}
+                >
+                  {t('video.androidCompatAdd', { defaultValue: '加入兼容名单' })}
+                </button>
+              </div>
+              {((videoProxySettings.envAndroidCompatSourceIds?.length ?? 0) > 0 || (videoProxySettings.androidCompatSourceIds?.length ?? 0) > 0) && (
+                <ul className="webdav-file-list">
+                  {(videoProxySettings.envAndroidCompatSourceIds ?? []).map(srcId => (
+                    <li key={`env-compat-${srcId}`} className="webdav-file-row">
+                      <div className="webdav-file-main">
+                        <span className="webdav-file-name">{srcId}</span>
+                        <span className="webdav-file-meta">{t('video.fromEnvReadonly', { defaultValue: '来自环境变量/配置文件（只读）' })}</span>
+                      </div>
+                    </li>
+                  ))}
+                  {(videoProxySettings.androidCompatSourceIds ?? []).map(srcId => (
+                    <li key={`compat-${srcId}`} className="webdav-file-row">
+                      <div className="webdav-file-main">
+                        <span className="webdav-file-name">{srcId}</span>
+                        <span className="webdav-file-meta">{t('video.androidCompatActiveTag', { defaultValue: '单源安卓分支回退已启用' })}</span>
+                      </div>
+                      <div className="webdav-file-actions">
+                        <button
+                          type="button"
+                          className="danger-btn"
+                          disabled={videoProxySaving}
+                          onClick={() => void persistVideoProxySettings(
+                            { ...videoProxySettings, androidCompatSourceIds: (videoProxySettings.androidCompatSourceIds ?? []).filter(id => id !== srcId) },
+                            t('video.androidCompatSaved', { defaultValue: '单源安卓分支兼容已更新' }),
+                          )}
+                        >
+                          {t('common.delete', { defaultValue: '删除' })}
+                        </button>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+
+            {/* §04.1：可内嵌网页源隔离 iframe 白名单（默认关闭，严禁 allow-same-origin） */}
+            <div style={{ display: 'grid', gap: 8, paddingTop: 8, borderTop: '1px solid var(--line)' }}>
+              <strong>{t('video.embedTitle', { defaultValue: '网页源隔离 iframe 预览白名单（默认关闭）' })}</strong>
+              <span className="webdav-file-meta">
+                {t('video.embedDesc', {
+                  defaultValue: '仅对经验证且允许嵌入的 HTTPS 网页源开放站内隔离预览（禁用 allow-same-origin，失败自动保留新标签页入口）。',
+                })}
+              </span>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+                <input
+                  type="text"
+                  list="video-proxy-source-list"
+                  className="text-input"
+                  placeholder={t('video.proxySourcePlaceholder', { defaultValue: '书源 ID（下拉选择或输入）' })}
+                  value={newEmbedSourceId}
+                  onChange={e => setNewEmbedSourceId(e.target.value)}
+                  style={{ minWidth: 180 }}
+                />
+                <input
+                  type="text"
+                  className="text-input"
+                  placeholder={t('video.embedDomainsPlaceholder', { defaultValue: '允许内嵌的 HTTPS 域名，逗号分隔（禁止 *）' })}
+                  value={newEmbedDomains}
+                  onChange={e => setNewEmbedDomains(e.target.value)}
+                  style={{ minWidth: 240, flex: 1 }}
+                />
+                <button
+                  type="button"
+                  className="subtle-button"
+                  disabled={videoProxySaving}
+                  onClick={handleAddEmbedPolicy}
+                >
+                  {t('video.embedAddPolicy', { defaultValue: '保存内嵌白名单' })}
+                </button>
+              </div>
+              {(videoProxySettings.embedPolicies?.length ?? 0) > 0 && (
+                <ul className="webdav-file-list">
+                  {(videoProxySettings.embedPolicies ?? []).map(ep => (
+                    <li key={`embed-${ep.sourceId}`} className="webdav-file-row">
+                      <div className="webdav-file-main">
+                        <span className="webdav-file-name">{ep.sourceId}</span>
+                        <span className="webdav-file-meta">https · {ep.allowedDomains.join(', ')}</span>
+                      </div>
+                      <div className="webdav-file-actions">
+                        <button
+                          type="button"
+                          className="subtle-button"
+                          disabled={videoProxySaving}
+                          onClick={() => void persistVideoProxySettings({
+                            ...videoProxySettings,
+                            embedPolicies: (videoProxySettings.embedPolicies ?? []).map(item =>
+                              item.sourceId === ep.sourceId ? { ...item, enabled: !item.enabled } : item,
+                            ),
+                          })}
+                        >
+                          {ep.enabled ? t('common.disable', { defaultValue: '停用' }) : t('common.enable', { defaultValue: '启用' })}
+                        </button>
+                        <button
+                          type="button"
+                          className="danger-btn"
+                          disabled={videoProxySaving}
+                          onClick={() => void persistVideoProxySettings({
+                            ...videoProxySettings,
+                            embedPolicies: (videoProxySettings.embedPolicies ?? []).filter(item => item.sourceId !== ep.sourceId),
+                          })}
+                        >
+                          {t('common.delete', { defaultValue: '删除' })}
+                        </button>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+
+            {/* §03：经真实样本人工确证的无 tab 视频频道窄适配（默认空） */}
+            <div style={{ display: 'grid', gap: 8, paddingTop: 8, borderTop: '1px solid var(--line)' }}>
+              <strong>{t('video.verifiedChannelTitle', { defaultValue: '无 tab 视频频道窄适配（默认关闭）' })}</strong>
+              <span className="webdav-file-meta">
+                {t('video.verifiedChannelDesc', {
+                  defaultValue: '仅在真实样本确证无 tab 频道（如特定聚合子源）确实返回视频后再加入，避免误伤小说/漫画条目。',
+                })}
+              </span>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+                <input
+                  type="text"
+                  className="text-input"
+                  placeholder={t('video.verifiedChannelPlaceholder', { defaultValue: '输入已确证的载荷频道名（sources）' })}
+                  value={newVerifiedChannel}
+                  onChange={e => setNewVerifiedChannel(e.target.value)}
+                  style={{ minWidth: 220 }}
+                />
+                <button
+                  type="button"
+                  className="subtle-button"
+                  disabled={videoProxySaving}
+                  onClick={handleAddVerifiedChannel}
+                >
+                  {t('video.verifiedChannelAdd', { defaultValue: '添加确证频道' })}
+                </button>
+              </div>
+              {((videoProxySettings.envVerifiedVideoChannels?.length ?? 0) > 0 || (videoProxySettings.verifiedVideoChannels?.length ?? 0) > 0) && (
+                <ul className="webdav-file-list">
+                  {(videoProxySettings.envVerifiedVideoChannels ?? []).map(ch => (
+                    <li key={`env-ch-${ch}`} className="webdav-file-row">
+                      <div className="webdav-file-main">
+                        <span className="webdav-file-name">{ch}</span>
+                        <span className="webdav-file-meta">{t('video.fromEnvReadonly', { defaultValue: '来自环境变量/配置文件（只读）' })}</span>
+                      </div>
+                    </li>
+                  ))}
+                  {(videoProxySettings.verifiedVideoChannels ?? []).map(ch => (
+                    <li key={`ch-${ch}`} className="webdav-file-row">
+                      <div className="webdav-file-main">
+                        <span className="webdav-file-name">{ch}</span>
+                        <span className="webdav-file-meta">{t('video.verifiedChannelActiveTag', { defaultValue: '已启用窄范围视频识别' })}</span>
+                      </div>
+                      <div className="webdav-file-actions">
+                        <button
+                          type="button"
+                          className="danger-btn"
+                          disabled={videoProxySaving}
+                          onClick={() => void persistVideoProxySettings(
+                            { ...videoProxySettings, verifiedVideoChannels: (videoProxySettings.verifiedVideoChannels ?? []).filter(item => item !== ch) },
+                            t('video.verifiedChannelSaved', { defaultValue: '已确证无 tab 视频频道已更新' }),
+                          )}
+                        >
+                          {t('common.delete', { defaultValue: '删除' })}
+                        </button>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
           </div>
         )}
       </section>

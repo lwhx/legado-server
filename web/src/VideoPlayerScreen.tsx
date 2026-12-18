@@ -15,11 +15,13 @@ import { Icon } from './icons'
 import { removeOfflineProgress } from './offlineStorage'
 import type { OpenBook } from './ReaderScreen'
 import type { ReaderTheme } from './readerSettings'
-import { SourceSwitchModal, notifySourceSwitchFallback, remapChapterAfterSourceSwitch, switchBookSource } from './sourceSwitch'
+import { SourceSwitchModal, switchBookSource } from './sourceSwitch'
 import { toast } from './Toast'
 import {
   VideoPlaybackController,
   type VideoMediaErrorInfo,
+  isEmbedIframeAllowed,
+  isMixedContentBlockedUrl,
   stopOtherMediaPlayback,
 } from './videoPlayback'
 import {
@@ -81,6 +83,8 @@ export type VideoErrorView = {
   needsTocRefresh?: boolean
   needsLogin?: boolean
   needsSwitchSource?: boolean
+  fallbackPageUrl?: string
+  showProxySettingsLink?: boolean
 }
 
 export interface VideoPlayerScreenProps {
@@ -165,6 +169,8 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
   const [playerState, setPlayerState] = useState<VideoPlayerState>('idle')
   const [resolvedMedia, setResolvedMedia] = useState<VideoMediaResponse | null>(null)
   const [externalWebpage, setExternalWebpage] = useState<VideoWebpageResponse | null>(null)
+  const [embedMode, setEmbedMode] = useState<'card' | 'iframe'>('card')
+  const [embedFailed, setEmbedFailed] = useState(false)
   const [errorView, setErrorView] = useState<VideoErrorView | null>(null)
   const [autoplayBlocked, setAutoplayBlocked] = useState(false)
 
@@ -501,6 +507,8 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
     setPlayerState('resolving')
     setResolvedMedia(null)
     setExternalWebpage(null)
+    setEmbedMode('card')
+    setEmbedFailed(false)
     setErrorView(null)
     setAutoplayBlocked(false)
     setPipSupported(false)
@@ -548,7 +556,26 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
       if (result.kind === 'webpage') {
         // 网页外链入口：绝不覆盖 loadedEpisodeRef 中的最近有效进度
         setExternalWebpage(result)
+        setEmbedMode('card')
+        setEmbedFailed(false)
         setPlayerState('external')
+        return
+      }
+
+      // §07 HTTPS 混合内容显式前置检测：HTTPS 页面挂载明文 HTTP 直链会被浏览器拦截，提前明确提示并引导转发/来源页/换源
+      if (isMixedContentBlockedUrl(result.playUrl, result.transport)) {
+        setErrorView({
+          code: 'mixed_content_blocked',
+          message: t(
+            'video.errMixedContent',
+            '当前页面通过 HTTPS 访问，浏览器会拦截明文 HTTP 视频直链。请前往设置页为该书源启用受控媒体转发，或打开来源播放页 / 换源观看。',
+          ),
+          retryable: true,
+          needsSwitchSource: true,
+          fallbackPageUrl: result.fallbackPageUrl ?? undefined,
+          showProxySettingsLink: true,
+        })
+        setPlayerState('error')
         return
       }
 
@@ -672,7 +699,10 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
             })
             return
           }
-          setErrorView(formatMediaError(mediaErr))
+          setErrorView({
+            ...formatMediaError(mediaErr),
+            fallbackPageUrl: result.fallbackPageUrl ?? undefined,
+          })
           setPlayerState('error')
         },
       })
@@ -955,6 +985,14 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
     onClose()
   }
 
+  const handleOpenProxySettings = () => {
+    flushLoadedProgress('flush')
+    onClose()
+    if (typeof window !== 'undefined') {
+      window.location.hash = '#webdav'
+    }
+  }
+
   const handleToggleShelf = async () => {
     if (shelfBusy) return
     setShelfBusy(true)
@@ -1079,10 +1117,6 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
       setShowSourceSwitch(false)
       setResumePrompt(null)
       setTocNotice(null)
-      notifySourceSwitchFallback(
-        remapChapterAfterSourceSwitch(chosen.chapters, currentChapter?.title, selectedIndex),
-        t,
-      )
       if (targetIndex >= 0) {
         void loadEpisode(targetIndex, { forceRefresh: true, seekSec: 0, autoPlay: true })
       }
@@ -1552,46 +1586,102 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
               </div>
             )}
 
-            {/* 网页播放器外链入口（单集/整剧区分，不伪装成站内播放） */}
-            {playerState === 'external' && externalWebpage && (
-              <div className="video-overlay-card" role="region" aria-label={t('video.externalEntry', '来源网页入口')}>
-                <h3>
-                  {externalWebpage.scope === 'series'
-                    ? t('video.externalSeriesTitle', '来源仅提供整剧网页播放器')
-                    : t('video.externalEpisodeTitle', '来源仅提供单集网页播放页')}
-                </h3>
-                <p>
-                  {externalWebpage.scope === 'series'
-                    ? t('video.externalSeriesDesc', '该来源返回的是整剧级网页入口，无法直接定位当前单集，也不会自动同步站内观看秒数。')
-                    : t('video.externalEpisodeDesc', '该来源未返回可站内直播的视频流，请在新标签页打开来源播放页观看（外部页面无法自动同步秒数）。')}
-                </p>
-                <div className="video-overlay-meta">
-                  {t('video.externalDomain', { domain: safeHostname(externalWebpage.pageUrl), defaultValue: `目标域名：${safeHostname(externalWebpage.pageUrl)}` })}
-                </div>
-                <div className="video-overlay-actions">
-                  <a
-                    href={externalWebpage.pageUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="primary-button"
-                  >
+            {/* 网页播放器入口（默认独立标签页；仅对后端明确验证允许嵌入的来源提供隔离 iframe，绝不开启 allow-same-origin，不伪造进度） */}
+            {playerState === 'external' && externalWebpage && (() => {
+              const canUseIsolatedIframe = isEmbedIframeAllowed(externalWebpage) && !embedFailed
+              if (canUseIsolatedIframe && embedMode === 'iframe') {
+                return (
+                  <div className="video-isolated-embed-wrap" role="region" aria-label={t('video.externalEntry', '来源网页入口')}>
+                    <div className="video-isolated-embed-bar">
+                      <span>
+                        {t('video.isolatedEmbedNotice', {
+                          domain: safeHostname(externalWebpage.pageUrl),
+                          defaultValue: `隔离预览模式 · 目标域名：${safeHostname(externalWebpage.pageUrl)}（不共享本站登录态，不自动同步秒数）`,
+                        })}
+                      </span>
+                      <div className="video-overlay-actions">
+                        <a
+                          href={externalWebpage.pageUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="primary-button"
+                        >
+                          {externalWebpage.scope === 'series'
+                            ? t('video.openSeriesPage', '打开整剧播放页')
+                            : t('video.openEpisodePage', '打开来源播放页')}
+                        </a>
+                        <button type="button" className="subtle-button" onClick={() => setEmbedMode('card')}>
+                          {t('video.exitIsolatedEmbed', '退出内嵌')}
+                        </button>
+                        <button type="button" className="subtle-button" onClick={() => setShowSourceSwitch(true)}>
+                          {t('video.switchSource', '换源')}
+                        </button>
+                      </div>
+                    </div>
+                    <iframe
+                      className="video-isolated-iframe"
+                      src={externalWebpage.pageUrl}
+                      title={externalWebpage.title || book.details.name}
+                      sandbox="allow-scripts allow-forms allow-presentation"
+                      referrerPolicy="no-referrer"
+                      allow="fullscreen; autoplay"
+                      onError={() => {
+                        setEmbedFailed(true)
+                        setEmbedMode('card')
+                      }}
+                    />
+                  </div>
+                )
+              }
+              return (
+                <div className="video-overlay-card" role="region" aria-label={t('video.externalEntry', '来源网页入口')}>
+                  <h3>
                     {externalWebpage.scope === 'series'
-                      ? t('video.openSeriesPage', '打开整剧播放页')
-                      : t('video.openEpisodePage', '打开来源播放页')}
-                  </a>
-                  <button
-                    type="button"
-                    className="subtle-button"
-                    onClick={() => void loadEpisode(selectedIndex, { forceRefresh: true })}
-                  >
-                    {t('common.retry', '重试')}
-                  </button>
-                  <button type="button" className="subtle-button" onClick={() => setShowSourceSwitch(true)}>
-                    {t('video.switchSource', '换源')}
-                  </button>
+                      ? t('video.externalSeriesTitle', '来源仅提供整剧网页播放器')
+                      : t('video.externalEpisodeTitle', '来源仅提供单集网页播放页')}
+                  </h3>
+                  <p>
+                    {externalWebpage.scope === 'series'
+                      ? t('video.externalSeriesDesc', '该来源返回的是整剧级网页入口，无法直接定位当前单集，也不会自动同步站内观看秒数。')
+                      : t('video.externalEpisodeDesc', '该来源未返回可站内直播的视频流，请在新标签页打开来源播放页观看（外部页面无法自动同步秒数）。')}
+                  </p>
+                  <div className="video-overlay-meta">
+                    {t('video.externalDomain', { domain: safeHostname(externalWebpage.pageUrl), defaultValue: `目标域名：${safeHostname(externalWebpage.pageUrl)}` })}
+                  </div>
+                  <div className="video-overlay-actions">
+                    <a
+                      href={externalWebpage.pageUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="primary-button"
+                    >
+                      {externalWebpage.scope === 'series'
+                        ? t('video.openSeriesPage', '打开整剧播放页')
+                        : t('video.openEpisodePage', '打开来源播放页')}
+                    </a>
+                    {canUseIsolatedIframe && (
+                      <button
+                        type="button"
+                        className="subtle-button"
+                        onClick={() => setEmbedMode('iframe')}
+                      >
+                        {t('video.openIsolatedEmbed', '站内隔离预览')}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="subtle-button"
+                      onClick={() => void loadEpisode(selectedIndex, { forceRefresh: true })}
+                    >
+                      {t('common.retry', '重试')}
+                    </button>
+                    <button type="button" className="subtle-button" onClick={() => setShowSourceSwitch(true)}>
+                      {t('video.switchSource', '换源')}
+                    </button>
+                  </div>
                 </div>
-              </div>
-            )}
+              )
+            })()}
 
             {/* 明确失败卡（始终可见、绝不静默黑屏） */}
             {playerState === 'error' && errorView && (
@@ -1599,10 +1689,29 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
                 <h3>{t('video.playErrorTitle', '当前剧集无法播放')}</h3>
                 <p>{errorView.message}</p>
                 <div className="video-overlay-actions">
+                  {errorView.fallbackPageUrl && (
+                    <a
+                      href={errorView.fallbackPageUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="primary-button"
+                    >
+                      {t('video.openEpisodePage', '打开来源播放页')}
+                    </a>
+                  )}
+                  {errorView.showProxySettingsLink && (
+                    <button
+                      type="button"
+                      className="subtle-button"
+                      onClick={handleOpenProxySettings}
+                    >
+                      {t('video.openProxySettings', '受控转发设置')}
+                    </button>
+                  )}
                   {errorView.retryable && (
                     <button
                       type="button"
-                      className="primary-button"
+                      className={errorView.fallbackPageUrl ? 'subtle-button' : 'primary-button'}
                       onClick={() => void loadEpisode(selectedIndex, { forceRefresh: true, seekSec: Math.floor(currentSec) })}
                     >
                       {t('common.retry', '重试')}
@@ -1908,7 +2017,7 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
         )}
       </div>
 
-      {/* 换源弹窗（复用既有统一组件，留在主题容器内） */}
+      {/* 换源弹窗（复用既有统一组件，留在主题容器内；视频开启不确定集数切换确认） */}
       {showSourceSwitch && (
         <SourceSwitchModal
           bookName={book.details.name}
@@ -1917,6 +2026,8 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
           currentBookUrl={book.bookUrl}
           currentChapterTitle={currentChapter?.title}
           currentChapterIndex={selectedIndex}
+          currentChapterUrl={currentChapter?.url}
+          confirmUncertainRemap={true}
           knownAlternateSources={book.details.alternateSources}
           onSwitch={handleSourceSwitch}
           onClose={() => setShowSourceSwitch(false)}

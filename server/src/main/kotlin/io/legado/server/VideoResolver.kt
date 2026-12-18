@@ -586,6 +586,8 @@ class VideoResolverService internal constructor(
     private val enabled: () -> Boolean = { true },
     /** 可测试、可关闭的单源安卓分支兼容名单（默认空，不全局篡改任何书源设备桥）。 */
     private val androidCompatSourceIds: () -> Set<String> = { emptySet() },
+    /** §03：经真实样本人工确证后启用的无 tab 视频频道白名单（默认空）。 */
+    private val verifiedVideoChannels: () -> Set<String> = { emptySet() },
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val ruleTimeoutMs: Long = DEFAULT_RULE_TIMEOUT_MS,
     private val allowLoopbackWebpageForTest: Boolean = false,
@@ -674,10 +676,10 @@ class VideoResolverService internal constructor(
         }
         val episodeId = VideoEpisodeIdentity.extractEpisodeId(episode.url)
 
-        // 若该书已有明确 video 信号，顺手幂等补齐书架类型（不覆盖手选非 novel）
-        BookKind.resolveOrNull(null, bookUrl, source.json)?.takeIf { it == BookKind.VIDEO.wire }?.let { kind ->
+        // 若该书已有明确 video 信号，顺手幂等补齐书架类型（不覆盖手选非 novel 或用户手动锁定的类型）
+        BookKind.resolveOrNull(null, bookUrl, source.json, verifiedVideoChannels())?.takeIf { it == BookKind.VIDEO.wire }?.let { kind ->
             val currentKind = database.rawBookKind(sourceId, bookUrl)
-            if (currentKind == null || currentKind == BookKind.NOVEL.wire) {
+            if ((currentKind == null || currentKind == BookKind.NOVEL.wire) && !database.isBookKindManual(sourceId, bookUrl)) {
                 database.setBookKindSilently(sourceId, bookUrl, kind)
             }
         }
@@ -999,6 +1001,7 @@ class VideoResolverService internal constructor(
                                         playUrl = "/api/video/media/$token",
                                         expiresAt = expAt,
                                         requestId = requestId,
+                                        fallbackPageUrl = approvedWebpage?.url,
                                     ),
                                 )
                             }
@@ -1061,6 +1064,7 @@ class VideoResolverService internal constructor(
                             playUrl = probe.finalUrl,
                             expiresAt = candidate.expiresAt ?: VideoEpisodeIdentity.parseExpiresAt(probe.finalUrl),
                             requestId = requestId,
+                            fallbackPageUrl = approvedWebpage?.url,
                         ),
                     )
                 }
@@ -1073,11 +1077,11 @@ class VideoResolverService internal constructor(
                     }
                     if (approvedWebpage == null && isApprovedWebpageUrl(probe.finalUrl)) {
                         return VideoResolveOutcome.Webpage(
-                            VideoWebpageResponse(
-                                kind = "webpage",
-                                scope = VideoEpisodeIdentity.classifyWebpageScope(probe.finalUrl, episodeId),
-                                title = episode.title.ifBlank { "来源播放页" },
+                            buildWebpageResponse(
+                                sourceId = sourceId,
                                 pageUrl = probe.finalUrl,
+                                title = episode.title.ifBlank { "来源播放页" },
+                                episodeId = episodeId,
                                 requestId = requestId,
                             ),
                         )
@@ -1113,11 +1117,11 @@ class VideoResolverService internal constructor(
         // 直链缺失或不可播放时，若存在获准的网页入口，返回 webpage
         if (approvedWebpage != null) {
             return VideoResolveOutcome.Webpage(
-                VideoWebpageResponse(
-                    kind = "webpage",
-                    scope = VideoEpisodeIdentity.classifyWebpageScope(approvedWebpage.url, episodeId),
-                    title = approvedWebpage.title.ifBlank { episode.title.ifBlank { "来源播放页" } },
+                buildWebpageResponse(
+                    sourceId = sourceId,
                     pageUrl = approvedWebpage.url,
+                    title = approvedWebpage.title.ifBlank { episode.title.ifBlank { "来源播放页" } },
+                    episodeId = episodeId,
                     requestId = requestId,
                 ),
             )
@@ -1130,11 +1134,11 @@ class VideoResolverService internal constructor(
             val androidWebpage = androidExtracted.webpageCandidates.firstOrNull { isApprovedWebpageUrl(it.url) }
             if (androidWebpage != null) {
                 return VideoResolveOutcome.Webpage(
-                    VideoWebpageResponse(
-                        kind = "webpage",
-                        scope = VideoEpisodeIdentity.classifyWebpageScope(androidWebpage.url, episodeId),
-                        title = androidWebpage.title.ifBlank { episode.title.ifBlank { "来源播放页" } },
+                    buildWebpageResponse(
+                        sourceId = sourceId,
                         pageUrl = androidWebpage.url,
+                        title = androidWebpage.title.ifBlank { episode.title.ifBlank { "来源播放页" } },
+                        episodeId = episodeId,
                         requestId = requestId,
                     ),
                 )
@@ -1191,6 +1195,21 @@ class VideoResolverService internal constructor(
             }
         }
     }
+
+    private fun buildWebpageResponse(
+        sourceId: String,
+        pageUrl: String,
+        title: String,
+        episodeId: String,
+        requestId: String,
+    ): VideoWebpageResponse = VideoWebpageResponse(
+        kind = "webpage",
+        scope = VideoEpisodeIdentity.classifyWebpageScope(pageUrl, episodeId),
+        title = title,
+        pageUrl = pageUrl,
+        requestId = requestId,
+        embedAllowed = mediaProxy?.isWebpageEmbedAllowed(sourceId, pageUrl) == true,
+    )
 
     private fun isApprovedWebpageUrl(url: String): Boolean {
         if (!VideoEpisodeIdentity.isSafeHttpUrl(url)) return false

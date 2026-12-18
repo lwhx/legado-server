@@ -112,7 +112,13 @@ fun Route.apiRoutes(
     videoProxy: VideoMediaProxyService? = null,
 ) {
     val activeVideoProxy = videoProxy ?: videoResolver?.mediaProxy ?: VideoMediaProxyService(database = database)
-    val activeVideoResolver = videoResolver ?: VideoResolverService(database = database, runner = runner, mediaProxy = activeVideoProxy)
+    val activeVideoResolver = videoResolver ?: VideoResolverService(
+        database = database,
+        runner = runner,
+        androidCompatSourceIds = { activeVideoProxy.effectiveAndroidCompatSourceIds() },
+        verifiedVideoChannels = { activeVideoProxy.effectiveVerifiedVideoChannels() },
+        mediaProxy = activeVideoProxy,
+    )
     fun currentMaxLocalBookBytes(): Long {
         val mb = localLibraryService?.getSettings()?.maxFileSizeMb
         return if (mb != null && mb > 0) mb.toLong() * 1024L * 1024L else MAX_LOCAL_BOOK_BYTES
@@ -1319,9 +1325,10 @@ fun Route.apiRoutes(
                 return@post
             }
             // 视频作品绝不允许误入小说正文阅读与缓存路径（§03 / §09.5）
+            val verifiedChannels = activeVideoProxy.effectiveVerifiedVideoChannels()
             val resolvedKind = bookUrl?.let { url ->
-                database.rawBookKind(request.sourceId, url) ?: BookKind.resolveOrNull(null, url, source.json)
-            } ?: BookKind.resolveOrNull(null, request.chapterUrl, source.json)
+                database.rawBookKind(request.sourceId, url) ?: BookKind.resolveOrNull(null, url, source.json, verifiedChannels)
+            } ?: BookKind.resolveOrNull(null, request.chapterUrl, source.json, verifiedChannels)
             if (BookKind.from(resolvedKind) == BookKind.VIDEO) {
                 call.respond(HttpStatusCode.UnprocessableEntity, ApiError("video_not_text", "视频作品不支持以正文阅读器打开"))
                 return@post
@@ -2161,6 +2168,7 @@ fun Route.apiRoutes(
                     explicit = request.bookKind,
                     bookUrl = request.bookUrl,
                     sourcePayload = database.getSource(request.sourceId)?.json,
+                    verifiedVideoChannels = activeVideoProxy.effectiveVerifiedVideoChannels(),
                 )
             }
             val item = database.saveBookshelf(request.copy(bookKind = bookKind), immediateCover)
@@ -2716,7 +2724,7 @@ fun Route.apiRoutes(
                 CoverBookRef(book.name, book.sourceId, book.bookUrl),
             )
             val source = database.getSource(book.sourceId)
-            val bookKind = BookKind.resolve(book.bookKind, book.bookUrl, source?.json)
+            val bookKind = BookKind.resolve(book.bookKind, book.bookUrl, source?.json, activeVideoProxy.effectiveVerifiedVideoChannels())
             val bookWithKind = book.copy(bookKind = bookKind)
             bookCache.cancel(request.oldSourceId, request.oldBookUrl)
             val (item, orphan) = database.switchBookshelf(request.oldSourceId, request.oldBookUrl, bookWithKind, cover, request.alternateSources)

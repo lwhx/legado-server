@@ -130,6 +130,12 @@ object ConfigFile {
           # 第 2 阶段受控视频媒体转发开关（等价 LEGADO_VIDEO_PROXY_ENABLED，默认关闭）
           # 仅对后台显式配置域名白名单的书源生效，绝不开放任意 URL 代理
           proxy_enabled: ${v("video.proxy_enabled", "false")}
+          # 单源安卓分支兼容名单（逗号分隔 sourceId，等价 LEGADO_VIDEO_ANDROID_COMPAT_SOURCES，默认空）
+          # 仅在命中书源默认分支无有效媒体时，于单次隔离解析上下文回退安卓分支，不全局篡改设备桥
+          android_compat_sources: "${v("video.android_compat_sources", "")}"
+          # 经样本确证后的无 tab 视频频道白名单（逗号分隔频道名，等价 LEGADO_VIDEO_VERIFIED_CHANNELS，默认空）
+          # 例如真实样本确证后再填入 毒舌影视,NT动漫；未确证前保持留空以免误判
+          verified_channels: "${v("video.verified_channels", "")}"
         """.trimIndent() + "\n"
     }
 

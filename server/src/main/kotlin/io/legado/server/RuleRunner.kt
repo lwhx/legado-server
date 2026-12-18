@@ -100,11 +100,16 @@ internal fun Database.persistBookVariables(book: BookContext) {
  * 已在书架上的记录优先复用数据库里的类型；未入架的书则按书自身 URL 载荷，
  * 最后回退到书源声明。这样搜索页直接开书与书架开书使用同一套判定语义。
  */
-internal fun resolveBookKind(source: JsonObject, bookUrl: String, book: BookContext? = null): String? {
+internal fun resolveBookKind(
+    source: JsonObject,
+    bookUrl: String,
+    book: BookContext? = null,
+    verifiedVideoChannels: Set<String> = emptySet(),
+): String? {
     val explicit = book?.kind?.trim()?.lowercase()?.takeIf {
         it == "novel" || it == "comic" || it == "audio" || it == "video"
     }
-    return BookKind.resolveOrNull(explicit, bookUrl, source.toString())
+    return BookKind.resolveOrNull(explicit, bookUrl, source.toString(), verifiedVideoChannels)
 }
 
 /**
@@ -117,6 +122,8 @@ class RuleRunner(
     /** 默认请求头：由 `ServerConfig` 从 `config/config.yaml` 注入；缺省用内置值。 */
     private val defaultHeaders: Map<String, String> = HeaderMerger.DEFAULT_HEADERS,
 ) {
+    /** §03：经样本确证后才启用的无 tab 视频频道白名单（默认空）。 */
+    internal var verifiedVideoChannels: () -> Set<String> = { emptySet() }
     constructor(database: Database) : this(null, database)
     constructor(responseFetcher: (String) -> String) : this(responseFetcher, null)
     private val client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).followRedirects(HttpClient.Redirect.NEVER).build()
@@ -158,7 +165,7 @@ class RuleRunner(
                     bookUrl = url,
                     coverUrl = item.value(rule.string("coverUrl"), jsSandbox, body, sourceUrl)?.absolute(sourceUrl),
                     intro = item.value(rule.string("intro"), jsSandbox, body, sourceUrl),
-                    bookKind = resolveBookKind(source, url),
+                    bookKind = resolveBookKind(source, url, verifiedVideoChannels = verifiedVideoChannels()),
                 )
             }
         }
@@ -343,7 +350,7 @@ class RuleRunner(
                     bookUrl = url,
                     coverUrl = item.value(rule.string("coverUrl"), jsSandbox, body, sourceUrl)?.absolute(sourceUrl),
                     intro = item.value(rule.string("intro"), jsSandbox, body, sourceUrl),
-                    bookKind = resolveBookKind(source, url),
+                    bookKind = resolveBookKind(source, url, verifiedVideoChannels = verifiedVideoChannels()),
                 )
             }
         }
@@ -453,7 +460,7 @@ class RuleRunner(
             author = value("author"), intro = value("intro"),
             coverUrl = value("coverUrl")?.absolute(bookUrl),
             tocUrl = value("tocUrl")?.absolute(bookUrl) ?: bookUrl,
-            bookKind = resolveBookKind(source, bookUrl, book),
+            bookKind = resolveBookKind(source, bookUrl, book, verifiedVideoChannels = verifiedVideoChannels()),
         )
     }
 
@@ -1549,7 +1556,7 @@ private class JsSourceRunner(private val runner: RuleRunner, private val source:
             bookUrl = url,
             coverUrl = book.string("coverUrl"),
             intro = book.string("intro"),
-            bookKind = resolveBookKind(source, url),
+            bookKind = resolveBookKind(source, url, verifiedVideoChannels = runner.verifiedVideoChannels()),
         )
     }
     fun details(bookUrl: String, book: BookContext? = null): BookDetails {
@@ -1562,7 +1569,7 @@ private class JsSourceRunner(private val runner: RuleRunner, private val source:
             intro = value.string("intro"),
             coverUrl = value.string("coverUrl"),
             tocUrl = value.string("tocUrl") ?: bookUrl,
-            bookKind = resolveBookKind(source, bookUrl, book),
+            bookKind = resolveBookKind(source, bookUrl, book, verifiedVideoChannels = runner.verifiedVideoChannels()),
         )
     }
     fun chapters(tocUrl: String, book: BookContext? = null): List<Chapter> = call("getChapters", arrayOf(bookObject(tocUrl, book))).jsonArray().mapIndexedNotNull { index, value ->

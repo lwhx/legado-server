@@ -690,3 +690,159 @@ export class VideoProgressSaver {
     return this.inFlight
   }
 }
+
+/**
+ * 解码 Legado 聚合载荷 `data:;base64,<JSON>,{...}` 中的 JSON 对象（失败静默返回 null，避免二次解码）。
+ */
+export function decodeBookPayloadObject(rawUrl?: string | null): Record<string, unknown> | null {
+  const raw = (rawUrl ?? '').trim()
+  if (!raw) return null
+  const anchor = raw.indexOf('eyJ')
+  if (anchor < 0) return null
+  let end = anchor
+  while (end < raw.length && /[A-Za-z0-9+/=]/.test(raw[end])) end++
+  const b64 = raw.slice(anchor, end)
+  const decoded = decodeBase64Utf8(b64)
+  if (!decoded) return null
+  try {
+    const parsed = JSON.parse(decoded) as unknown
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null
+  } catch {
+    return null
+  }
+}
+
+export type LegacyVideoKindSuggestion = {
+  suggested: 'video'
+  signal: 'tab' | 'channel'
+  value: string
+}
+
+/**
+ * §03 历史书架类型确认辅助：
+ * 当既有书架条目为 `novel`（或空）、未由用户手动锁定类型、非本地书，
+ * 但载荷包含明确视频信号（`tab="短剧"/"视频"` 或命中经人工确证的无 tab 视频频道白名单）时，
+ * 返回建议由用户二次确认是否切换为视频播放器打开并更新书架类型，绝不静默全表覆盖手选类型。
+ */
+export function detectAmbiguousLegacyVideoKind(
+  item: { sourceId: string; bookUrl: string; bookKind?: string; bookKindManual?: boolean },
+  verifiedVideoChannels: readonly string[] = [],
+): LegacyVideoKindSuggestion | null {
+  if (item.bookKindManual) return null
+  if (item.sourceId === 'loc_book' || item.bookUrl.startsWith('local://')) return null
+  const kind = (item.bookKind ?? '').trim().toLowerCase()
+  if (kind && kind !== 'novel') return null
+
+  const payload = decodeBookPayloadObject(item.bookUrl)
+  if (!payload) return null
+
+  const tab = typeof payload.tab === 'string' ? payload.tab.trim() : ''
+  if (tab === '短剧' || tab === '视频') {
+    return { suggested: 'video', signal: 'tab', value: tab }
+  }
+  if (!tab && verifiedVideoChannels.length > 0) {
+    const rawChannel = typeof payload.sources === 'string'
+      ? payload.sources.trim()
+      : (typeof payload.source === 'string' ? payload.source.trim() : '')
+    if (rawChannel && rawChannel !== '卷') {
+      const matched = verifiedVideoChannels.find(ch => ch.trim().toLowerCase() === rawChannel.toLowerCase())
+      if (matched) {
+        return { suggested: 'video', signal: 'channel', value: rawChannel }
+      }
+    }
+  }
+  return null
+}
+
+/** 从剧集标题提取明确集号（如 `第 2 集` / `第2话` / `EP02` / `E2` / `02`），提取不到返回 null。 */
+export function extractVideoEpisodeNumber(title?: string | null): number | null {
+  const clean = (title ?? '').trim()
+  if (!clean) return null
+  const patterns = [
+    /第\s*0*(\d+)\s*[集话期話回]/i,
+    /\bep\.?\s*0*(\d+)\b/i,
+    /^e0*(\d+)$/i,
+    /^0*(\d+)$/,
+  ]
+  for (const re of patterns) {
+    const m = clean.match(re)
+    if (m) {
+      const n = Number(m[1])
+      if (Number.isInteger(n) && n > 0) return n
+    }
+  }
+  return null
+}
+
+export type VideoSourceRemapResult = {
+  index: number
+  title: string
+  confidence: 'exact' | 'uncertain'
+  reason: 'episode_id' | 'exact_title' | 'episode_number' | 'index_fallback' | 'empty'
+}
+
+/**
+ * §03 跨来源切换剧集重映射（视频专用）：
+ * 1. 稳定单集 ID（非 URL 兜底）精确命中 → `exact`；
+ * 2. 原始标题归一化唯一命中 → `exact`；
+ * 3. 集号（如「第 2 集」/「EP02」）唯一命中 → `exact`；
+ * 4. 无法确定（目录结构不同、多个候选同名或只能按下标猜测）→ `uncertain`，供弹窗要求用户确认。
+ */
+export function remapVideoEpisodeAfterSourceSwitch(
+  chapters: Chapter[],
+  currentChapter?: { url?: string; title?: string } | null,
+  currentIndex = 0,
+): VideoSourceRemapResult {
+  const playableIndices = findPlayableIndices(chapters)
+  if (playableIndices.length === 0) {
+    return { index: 0, title: '', confidence: 'uncertain', reason: 'empty' }
+  }
+
+  // 1. 稳定单集 ID（仅当确实解析出独立 item_id / episode_id，而非退化回整个 URL 时才跨源比对）
+  const curUrl = (currentChapter?.url ?? '').trim()
+  const curEpId = curUrl ? extractEpisodeId(curUrl) : ''
+  const hasStableId = Boolean(curEpId && curEpId !== curUrl)
+  if (hasStableId) {
+    const matches = playableIndices.filter(i => {
+      const u = chapters[i].url.trim()
+      const id = extractEpisodeId(u)
+      return id && id !== u && id === curEpId
+    })
+    if (matches.length === 1) {
+      const idx = matches[0]
+      return { index: idx, title: chapters[idx].title, confidence: 'exact', reason: 'episode_id' }
+    }
+  }
+
+  // 2. 原始标题忽略空白与大小写唯一命中
+  const curNormTitle = normalizeTitle(currentChapter?.title)
+  if (curNormTitle) {
+    const titleMatches = playableIndices.filter(i => normalizeTitle(chapters[i].title) === curNormTitle)
+    if (titleMatches.length === 1) {
+      const idx = titleMatches[0]
+      return { index: idx, title: chapters[idx].title, confidence: 'exact', reason: 'exact_title' }
+    }
+  }
+
+  // 3. 集号唯一命中（如「第 2 集」对齐「EP02」或「第02集」）
+  const curEpNum = extractVideoEpisodeNumber(currentChapter?.title)
+  if (curEpNum !== null) {
+    const numMatches = playableIndices.filter(i => extractVideoEpisodeNumber(chapters[i].title) === curEpNum)
+    if (numMatches.length === 1) {
+      const idx = numMatches[0]
+      return { index: idx, title: chapters[idx].title, confidence: 'exact', reason: 'episode_number' }
+    }
+  }
+
+  // 4. 兜底回退到最接近的可播放集，但明确标为 uncertain 要求用户确认
+  const fallback = findFirstPlayableIndex(chapters, currentIndex)
+  const safeIdx = fallback >= 0 ? fallback : playableIndices[0]
+  return {
+    index: safeIdx,
+    title: chapters[safeIdx]?.title ?? '',
+    confidence: 'uncertain',
+    reason: 'index_fallback',
+  }
+}

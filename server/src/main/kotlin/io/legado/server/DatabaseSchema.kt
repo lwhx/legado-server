@@ -96,6 +96,8 @@ internal object DatabaseSchema {
                   author text, toc_url text not null, cover_url text, cover_key text,
                   last_read_at integer not null, completed integer not null default 0,
                   alternate_sources text, group_name text,
+                  book_kind text, variable text,
+                  book_kind_manual integer not null default 0,
                   primary key (source_id, book_url)
                 );
                 create index if not exists book_shelf_last_read_idx on book_shelf(last_read_at desc);

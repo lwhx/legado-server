@@ -13,6 +13,7 @@ import {
   buildEpisodeSegments,
   computeScrollRatio,
   computeVideoRetryDelayMs,
+  detectAmbiguousLegacyVideoKind,
   extractEpisodeId,
   findFirstPlayableIndex,
   findNextPlayableIndex,
@@ -21,12 +22,15 @@ import {
   isVolumeChapter,
   locateEpisodeSegment,
   matchProgressEpisode,
+  remapVideoEpisodeAfterSourceSwitch,
   shouldOfferResumePrompt,
 } from '../src/videoProgress'
 import { WebDavSettingsPage } from '../src/WebDavSettingsPage'
 import {
   classifyVideoMediaError,
   isAutoplayBlockedError,
+  isEmbedIframeAllowed,
+  isMixedContentBlockedUrl,
   isPlayAbortedError,
   selectPlaybackStrategy,
 } from '../src/videoPlayback'
@@ -291,7 +295,7 @@ test('静态约束 - video-player.css 零写死颜色、无 createPortal、SW �
   const videoBranchIdx = mainSrc.indexOf("if (reader.book.bookKind === 'video')")
   const readerReturnIdx = mainSrc.indexOf('<ReaderScreen', videoBranchIdx)
   assert.ok(videoBranchIdx > 0 && readerReturnIdx > videoBranchIdx, '视频分支必须在 ReaderScreen 之前分派')
-  assert.ok(mainSrc.includes("if (item.bookKind !== 'video')"), '视频作品必须跳过小说进度文件 mergeProgress')
+  assert.ok(mainSrc.includes("if (effectiveBookKind !== 'video')"), '视频作品必须跳过小说进度文件 mergeProgress')
 })
 
 test('第 2 阶段 - 退避重试判定、过期错误识别、跨设备 409 冲突仲裁与设置页无头渲染', async () => {
@@ -447,4 +451,80 @@ test('第 2 阶段 - 退避重试判定、过期错误识别、跨设备 409 冲
   // 5. WebDavSettingsPage 无头渲染包含受控转发设置区
   const settingsHtml = renderToStaticMarkup(React.createElement(WebDavSettingsPage))
   assert.ok(settingsHtml.includes('视频与短剧受控转发'), '后台设置页必须包含视频受控转发配置区')
+})
+
+test('Video polish - HTTPS 混合内容前置拦截、隔离 iframe 严禁 allow-same-origin、历史书架确认与跨源不确定重映射', () => {
+  // 1. HTTPS 混合内容显式检测（§07）
+  assert.equal(isMixedContentBlockedUrl('http://cdn.example.invalid/ep1.mp4', 'direct', 'https:'), true)
+  assert.equal(isMixedContentBlockedUrl('HTTP://cdn.example.invalid/ep1.m3u8', 'direct', 'https:'), true)
+  assert.equal(isMixedContentBlockedUrl('/api/video/media/tok123', 'proxy', 'https:'), false, '同源受控代理不得触发混合内容拦截')
+  assert.equal(isMixedContentBlockedUrl('https://cdn.example.invalid/ep1.mp4', 'direct', 'https:'), false)
+  assert.equal(isMixedContentBlockedUrl('http://cdn.example.invalid/ep1.mp4', 'direct', 'http:'), false)
+
+  // 2. 隔离 iframe 预览守卫与安全静态断言（§04.1 + AGENTS.md）
+  assert.equal(isEmbedIframeAllowed({ pageUrl: 'https://player.example.invalid/v/1', embedAllowed: false }, 'https:'), false)
+  assert.equal(isEmbedIframeAllowed({ pageUrl: 'https://player.example.invalid/v/1', embedAllowed: true }, 'https:'), true)
+  assert.equal(isEmbedIframeAllowed({ pageUrl: 'http://player.example.invalid/v/1', embedAllowed: true }, 'https:'), false, 'HTTPS 页面禁止内嵌明文 HTTP iframe')
+  assert.equal(isEmbedIframeAllowed({ pageUrl: 'javascript:alert(1)', embedAllowed: true }, 'https:'), false)
+
+  const screenSource = read('../src/VideoPlayerScreen.tsx')
+  const sandboxMatches = [...screenSource.matchAll(/sandbox\s*=\s*["']([^"']+)["']/g)].map(m => m[1])
+  assert.ok(sandboxMatches.length > 0, '隔离 iframe 必须显式声明 sandbox 属性')
+  for (const attr of sandboxMatches) {
+    assert.ok(attr.includes('allow-scripts'), 'sandbox 应允许脚本运行播放器')
+    assert.equal(attr.includes('allow-same-origin'), false, '隔离 iframe sandbox 严禁开启 allow-same-origin')
+  }
+
+  // 3. 跨来源切换剧集重映射与不确定判定（§03）
+  const newSourceChapters: Chapter[] = [
+    { index: 0, title: '第一季（分卷）', url: 'vol-a', isVolume: true },
+    { index: 1, title: 'EP01', url: makeEpisodeUrl('501') },
+    { index: 2, title: 'EP02', url: makeEpisodeUrl('502') },
+    { index: 3, title: 'EP03', url: makeEpisodeUrl('503') },
+  ]
+  const byId = remapVideoEpisodeAfterSourceSwitch(newSourceChapters, { url: makeEpisodeUrl('502'), title: '不同标题' }, 0)
+  assert.equal(byId.confidence, 'exact')
+  assert.equal(byId.reason, 'episode_id')
+  assert.equal(byId.index, 2)
+
+  const byNum = remapVideoEpisodeAfterSourceSwitch(newSourceChapters, { url: 'https://other.invalid/2', title: '第 2 集' }, 0)
+  assert.equal(byNum.confidence, 'exact')
+  assert.equal(byNum.reason, 'episode_number')
+  assert.equal(byNum.index, 2, '纯集号「第 2 集」应精确对齐新源 EP02')
+
+  const mismatchedChapters: Chapter[] = [
+    { index: 0, title: '分卷', url: '', isVolume: true },
+    { index: 1, title: '预告片', url: 'https://alt.invalid/trailer' },
+    { index: 2, title: '番外花絮', url: 'https://alt.invalid/extra' },
+  ]
+  const uncertain = remapVideoEpisodeAfterSourceSwitch(mismatchedChapters, { url: makeEpisodeUrl('999'), title: '第 5 集' }, 2)
+  assert.equal(uncertain.confidence, 'uncertain', '无法精确匹配时必须返回 uncertain 要求用户确认')
+  assert.equal(uncertain.index, 2)
+
+  // 4. 历史书架类型二次确认与无 tab 窄范围确证频道（§03）
+  const tabDramaUrl = `data:;base64,${Buffer.from(JSON.stringify({ book_id: '7', sources: 'fixture', tab: '短剧' }), 'utf8').toString('base64')},{"type":"qingtian"}`
+  const noTabChannelUrl = `data:;base64,${Buffer.from(JSON.stringify({ book_id: '8', sources: '毒舌影视', url: '' }), 'utf8').toString('base64')},{"type":"qingtian"}`
+
+  const legacyTab = detectAmbiguousLegacyVideoKind({ sourceId: 'agg', bookUrl: tabDramaUrl, bookKind: 'novel', bookKindManual: false })
+  assert.deepEqual(legacyTab, { suggested: 'video', signal: 'tab', value: '短剧' })
+
+  assert.equal(
+    detectAmbiguousLegacyVideoKind({ sourceId: 'agg', bookUrl: tabDramaUrl, bookKind: 'novel', bookKindManual: true }),
+    null,
+    '用户手选锁定为 novel 时不得反复弹出类型切换确认',
+  )
+  assert.equal(
+    detectAmbiguousLegacyVideoKind({ sourceId: 'loc_book', bookUrl: 'local://123', bookKind: 'novel' }),
+    null,
+    '本地书绝不误判为视频',
+  )
+  assert.equal(
+    detectAmbiguousLegacyVideoKind({ sourceId: 'agg', bookUrl: noTabChannelUrl, bookKind: 'novel' }, []),
+    null,
+    '无 tab 频道未在确证名单中时绝不误判为视频',
+  )
+  assert.deepEqual(
+    detectAmbiguousLegacyVideoKind({ sourceId: 'agg', bookUrl: noTabChannelUrl, bookKind: 'novel' }, ['毒舌影视']),
+    { suggested: 'video', signal: 'channel', value: '毒舌影视' },
+  )
 })

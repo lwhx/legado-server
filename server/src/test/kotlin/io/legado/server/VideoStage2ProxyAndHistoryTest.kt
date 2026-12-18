@@ -27,8 +27,10 @@ import kotlinx.serialization.json.jsonPrimitive
 import java.net.InetSocketAddress
 import java.net.URI
 import java.nio.file.Files
+import java.util.Base64
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -46,6 +48,9 @@ import org.junit.Test
  */
 class VideoStage2ProxyAndHistoryTest {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+    private fun encodeDataPayload(jsonBody: String, type: String): String =
+        "data:;base64," + Base64.getEncoder().encodeToString(jsonBody.toByteArray(Charsets.UTF_8)) + ",{\"type\":\"$type\"}"
 
     @Test
     fun `HlsPlaylistRewriter handles master variants media map byterange query params and rejects encryption`() {
@@ -747,6 +752,252 @@ class VideoStage2ProxyAndHistoryTest {
                 db2.close()
             }
         } finally {
+            runCatching { dir.toFile().deleteRecursively() }
+        }
+    }
+
+    @Test
+    fun `polish items - androidCompat config, fallbackPageUrl, embed iframe allowlist, narrow non-tab channel & manual bookKind lock`() {
+        // 1. ServerConfig & ConfigFile 解析环境变量与配置文件（env 覆盖 file）
+        val cfg = ServerConfig.fromSources(
+            fileValues = mapOf(
+                "video.android_compat_sources" to "file-src-a,file-src-b",
+                "video.verified_channels" to "文件频道",
+            ),
+            env = mapOf(
+                "LEGADO_VIDEO_ANDROID_COMPAT_SOURCES" to "env-src-1, env-src-2",
+                "LEGADO_VIDEO_VERIFIED_CHANNELS" to "毒舌影视,NT动漫",
+            ),
+        )
+        assertEquals(setOf("env-src-1", "env-src-2"), cfg.videoAndroidCompatSourceIds)
+        assertEquals(setOf("毒舌影视", "NT动漫"), cfg.videoVerifiedChannels)
+        val yaml = ConfigFile.defaultContent(ServerConfig.effectiveValues(cfg))
+        assertTrue(yaml.contains("android_compat_sources: \"env-src-1,env-src-2\""))
+        assertTrue(yaml.contains("verified_channels: \"毒舌影视,NT动漫\""))
+
+        // 2. 无 tab 频道默认绝不误判为视频，仅人工确证白名单命中才归为 video，且永远排除分卷「卷」
+        val dusheBookUrl = encodeDataPayload("""{"book_id":"77","sources":"毒舌影视","url":""}""", "qingtian")
+        val ntBookUrl = encodeDataPayload("""{"book_id":"88","sources":"NT动漫","url":""}""", "qingtian")
+        val volUrl = encodeDataPayload("""{"book_id":"88","sources":"卷","url":""}""", "qingtian3")
+        assertEquals(null, BookKind.resolveOrNull(null, dusheBookUrl, null))
+        assertEquals(null, BookKind.resolveOrNull(null, ntBookUrl, null))
+        assertEquals(BookKind.VIDEO.wire, BookKind.resolveOrNull(null, dusheBookUrl, null, setOf("毒舌影视")))
+        assertEquals(null, BookKind.resolveOrNull(null, ntBookUrl, null, setOf("毒舌影视")))
+        assertEquals(null, BookKind.resolveOrNull(null, volUrl, null, setOf("卷", "毒舌影视")))
+
+        // 3. 集成验证：动态 androidCompatSourceIds、fallbackPageUrl、embedAllowed 白名单与手选 bookKind 锁定
+        val dir = Files.createTempDirectory("legado-video-polish-")
+        val fakeMp4 = ByteArray(1024) { i -> (i % 251).toByte() }.apply {
+            this[4] = 'f'.code.toByte(); this[5] = 't'.code.toByte(); this[6] = 'y'.code.toByte(); this[7] = 'p'.code.toByte()
+        }
+        val upstream = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        upstream.executor = Executors.newCachedThreadPool()
+        upstream.createContext("/ok.mp4") { ex ->
+            ex.responseHeaders.add("Content-Type", "video/mp4")
+            ex.sendResponseHeaders(200, fakeMp4.size.toLong())
+            ex.responseBody.use { it.write(fakeMp4) }
+        }
+        upstream.start()
+        val port = upstream.address.port
+        val baseUrl = "http://127.0.0.1:$port"
+
+        try {
+            val dbPath = dir.resolve("polish.sqlite").toString()
+            val sourceId = "fixture-video-polish"
+            val bookUrl = encodeDataPayload("""{"book_id":"99","sources":"fixture","tab":"短剧","url":""}""", "qingtian")
+            val epAndroidOnly = encodeDataPayload("""{"book_id":"99","item_id":"301","title":"第 1 集","sources":"fixture","tab":"短剧"}""", "qingtian3")
+            val epBoth = encodeDataPayload("""{"book_id":"99","item_id":"302","title":"第 2 集","sources":"fixture","tab":"短剧"}""", "qingtian3")
+
+            val sourceJson = """
+                {
+                  "bookSourceUrl": "$sourceId",
+                  "bookSourceName": "测试细项书源",
+                  "bookSourceType": 0,
+                  "enabled": true,
+                  "ruleToc": {
+                    "chapterList": "@js:JSON.parse(java.ajax('https://polish.example.invalid/toc')).data",
+                    "chapterName": "${'$'}.title",
+                    "chapterUrl": "@js:'data:;base64,' + java.base64Encode(JSON.stringify(result)) + ',{\"type\":\"qingtian3\"}'"
+                  },
+                  "ruleContent": {
+                    "content": "@js:var id = JSON.parse(baseUrl.split(',')[1] ? java.base64Decode(baseUrl.split(',')[1]) : '{}').item_id; if (id === '301') { var dev = 'android'; try { if (java.deviceID()) dev = 'apple'; } catch (e) {} if (dev === 'android') { java.startBrowser('$baseUrl/embed/player?book_id=99&item_id=301', '隔离播放页'); ''; } else { ''; } } else { java.startBrowser('$baseUrl/fallback/web?item_id=302', '来源页'); '$baseUrl/ok.mp4'; }"
+                  }
+                }
+            """.trimIndent()
+
+            val fakeFetcher: (String) -> String = {
+                """{"data":[
+                    {"title":"第 1 集","item_id":"301","sources":"fixture","book_id":"99","tab":"短剧"},
+                    {"title":"第 2 集","item_id":"302","sources":"fixture","book_id":"99","tab":"短剧"}
+                ]}"""
+            }
+
+            testApplication {
+                application {
+                    legadoApplication(
+                        config = ServerConfig(
+                            host = "127.0.0.1",
+                            port = 0,
+                            databasePath = dbPath,
+                            coverCacheDirectory = dir.resolve("covers"),
+                            webDavDirectory = dir.resolve("webdav"),
+                            initialAdminPassword = "pass-polish",
+                            secureCookies = false,
+                            videoEnabled = true,
+                            videoProxyEnabled = false,
+                        ),
+                        injectedRunner = RuleRunner(responseFetcher = fakeFetcher),
+                        injectedVideoProxyFactory = { db ->
+                            VideoMediaProxyService(database = db, defaultProxyEnabled = false, allowLoopbackForTest = true)
+                        },
+                        injectedVideoResolverFactory = { db, r ->
+                            val proxy = VideoMediaProxyService(database = db, defaultProxyEnabled = false, allowLoopbackForTest = true)
+                            VideoResolverService(
+                                database = db,
+                                runner = r,
+                                prober = HttpVideoMediaProber(allowLoopbackForTest = true),
+                                enabled = { true },
+                                androidCompatSourceIds = { proxy.effectiveAndroidCompatSourceIds() },
+                                verifiedVideoChannels = { proxy.effectiveVerifiedVideoChannels() },
+                                allowLoopbackWebpageForTest = true,
+                                mediaProxy = proxy,
+                            )
+                        },
+                    )
+                }
+
+                val client = createClient { install(HttpCookies) }
+                val login = client.post("/api/auth/login") {
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"password":"pass-polish"}""")
+                }
+                val csrf = json.parseToJsonElement(login.bodyAsText()).jsonObject["csrfToken"]!!.jsonPrimitive.content
+
+                client.post("/api/sources/import") {
+                    header(AuthService.CSRF_HEADER, csrf)
+                    contentType(ContentType.Application.Json)
+                    setBody(json.encodeToString(ImportRequest.serializer(), ImportRequest(listOf(sourceJson))))
+                }
+                val chResp = client.post("/api/books/chapters") {
+                    header(AuthService.CSRF_HEADER, csrf)
+                    contentType(ContentType.Application.Json)
+                    setBody(json.encodeToString(BookRequest.serializer(), BookRequest(sourceId, bookUrl)))
+                }
+                assertEquals(HttpStatusCode.OK, chResp.status)
+                val tocChapters = json.decodeFromString<List<Chapter>>(chResp.bodyAsText())
+                assertEquals(2, tocChapters.size)
+                val tocEpAndroidOnly = tocChapters[0].url
+                val tocEpBoth = tocChapters[1].url
+
+                // 3a. 直链 + 网页同在时，返回直链并保留获准 fallbackPageUrl
+                val bothResp = client.post("/api/books/video") {
+                    header(AuthService.CSRF_HEADER, csrf)
+                    contentType(ContentType.Application.Json)
+                    setBody(json.encodeToString(VideoResolveRequest.serializer(), VideoResolveRequest(sourceId, bookUrl, tocEpBoth, 1)))
+                }
+                assertEquals(HttpStatusCode.OK, bothResp.status)
+                val mediaDto = json.decodeFromString<VideoMediaResponse>(bothResp.bodyAsText())
+                assertEquals("$baseUrl/ok.mp4", mediaDto.playUrl)
+                assertEquals("$baseUrl/fallback/web?item_id=302", mediaDto.fallbackPageUrl)
+
+                // 3b. 安卓专属分支在默认关闭名单时不会触发（返回 422 no_playable_media）
+                val beforeCompat = client.post("/api/books/video") {
+                    header(AuthService.CSRF_HEADER, csrf)
+                    contentType(ContentType.Application.Json)
+                    setBody(json.encodeToString(VideoResolveRequest.serializer(), VideoResolveRequest(sourceId, bookUrl, tocEpAndroidOnly, 0)))
+                }
+                assertEquals(HttpStatusCode.UnprocessableEntity, beforeCompat.status)
+
+                // 3c. 通过 Web 设置启用单源安卓兼容，但未配置内嵌白名单（含尝试写入通配符 * 被清洗过滤）
+                val saveCompatOnly = client.put("/api/video/proxy-settings") {
+                    header(AuthService.CSRF_HEADER, csrf)
+                    contentType(ContentType.Application.Json)
+                    setBody(
+                        json.encodeToString(
+                            VideoProxySettings.serializer(),
+                            VideoProxySettings(
+                                enabled = false,
+                                androidCompatSourceIds = listOf(sourceId),
+                                embedPolicies = listOf(VideoEmbedSourcePolicy(sourceId = sourceId, enabled = true, allowedDomains = listOf("*"))),
+                            ),
+                        ),
+                    )
+                }
+                assertEquals(HttpStatusCode.OK, saveCompatOnly.status)
+                val afterCompat = client.post("/api/books/video") {
+                    header(AuthService.CSRF_HEADER, csrf)
+                    contentType(ContentType.Application.Json)
+                    setBody(json.encodeToString(VideoResolveRequest.serializer(), VideoResolveRequest(sourceId, bookUrl, tocEpAndroidOnly, 0)))
+                }
+                assertEquals(HttpStatusCode.OK, afterCompat.status)
+                val webDtoNoEmbed = json.decodeFromString<VideoWebpageResponse>(afterCompat.bodyAsText())
+                assertEquals("episode", webDtoNoEmbed.scope)
+                assertFalse("通配符 * 绝不能开启隔离 iframe 内嵌", webDtoNoEmbed.embedAllowed)
+
+                // 3d. 显式配置精确域名白名单后，embedAllowed=true
+                val saveEmbed = client.put("/api/video/proxy-settings") {
+                    header(AuthService.CSRF_HEADER, csrf)
+                    contentType(ContentType.Application.Json)
+                    setBody(
+                        json.encodeToString(
+                            VideoProxySettings.serializer(),
+                            VideoProxySettings(
+                                enabled = false,
+                                androidCompatSourceIds = listOf(sourceId),
+                                embedPolicies = listOf(VideoEmbedSourcePolicy(sourceId = sourceId, enabled = true, allowedDomains = listOf("127.0.0.1"))),
+                            ),
+                        ),
+                    )
+                }
+                assertEquals(HttpStatusCode.OK, saveEmbed.status)
+                val afterEmbed = client.post("/api/books/video") {
+                    header(AuthService.CSRF_HEADER, csrf)
+                    contentType(ContentType.Application.Json)
+                    setBody(json.encodeToString(VideoResolveRequest.serializer(), VideoResolveRequest(sourceId, bookUrl, tocEpAndroidOnly, 0, forceRefresh = true)))
+                }
+                assertEquals(HttpStatusCode.OK, afterEmbed.status)
+                val webDtoEmbed = json.decodeFromString<VideoWebpageResponse>(afterEmbed.bodyAsText())
+                assertTrue("命中明确域名白名单后应允许隔离 iframe 预览", webDtoEmbed.embedAllowed)
+
+                // 3e. 用户手动在书架锁定 bookKind=novel 后，重启回填与静默修正均不得覆盖
+                client.post("/api/bookshelf") {
+                    header(AuthService.CSRF_HEADER, csrf)
+                    contentType(ContentType.Application.Json)
+                    setBody(
+                        json.encodeToString(
+                            BookshelfWriteRequest.serializer(),
+                            BookshelfWriteRequest(sourceId, bookUrl, "短剧样本", "作者", bookUrl, bookKind = "video"),
+                        ),
+                    )
+                }
+                val updatedManual = client.put("/api/bookshelf/info") {
+                    header(AuthService.CSRF_HEADER, csrf)
+                    contentType(ContentType.Application.Json)
+                    setBody(
+                        json.encodeToString(
+                            BookshelfInfoUpdateRequest.serializer(),
+                            BookshelfInfoUpdateRequest(sourceId = sourceId, bookUrl = bookUrl, name = "短剧样本", bookKind = "novel"),
+                        ),
+                    )
+                }
+                assertEquals(HttpStatusCode.OK, updatedManual.status)
+                val itemManual = json.decodeFromString<BookshelfItem>(updatedManual.bodyAsText())
+                assertEquals("novel", itemManual.bookKind)
+                assertTrue(itemManual.bookKindManual)
+            }
+
+            // 重启再初始化数据库：backfillBookKind 与 setBookKindSilently 均不得覆盖用户手动锁定的 novel
+            val reopened = Database(dbPath)
+            try {
+                reopened.initialize("pass-polish")
+                reopened.setBookKindSilently(sourceId, bookUrl, "video")
+                assertEquals("novel", reopened.getBookKind(sourceId, bookUrl))
+                assertTrue(reopened.isBookKindManual(sourceId, bookUrl))
+            } finally {
+                reopened.close()
+            }
+        } finally {
+            upstream.stop(0)
             runCatching { dir.toFile().deleteRecursively() }
         }
     }

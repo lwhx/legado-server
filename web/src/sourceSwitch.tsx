@@ -8,6 +8,7 @@ import { api, BookDetails, Chapter, SearchResult, SearchStreamEvent, streamSearc
 import { Icon } from './icons'
 import { cleanAuthor, cleanTitle } from './searchFilters'
 import { matchBestChapter, normalizeChapterTitle, remapChapterAfterSourceSwitch } from './sourceSwitchRemap'
+import { isVolumeChapter, remapVideoEpisodeAfterSourceSwitch } from './videoProgress'
 import { ButtonSpinner } from './ButtonSpinner'
 import { toast } from './Toast'
 
@@ -35,6 +36,7 @@ export type SourceCandidate = {
   totalChapters?: number
   matchedChapterIndex?: number
   matchedChapterTitle?: string
+  matchedUncertain?: boolean
   chapters?: Chapter[]
   error?: string
 }
@@ -46,6 +48,9 @@ export type SourceSwitchModalProps = {
   currentBookUrl: string
   currentChapterTitle?: string
   currentChapterIndex?: number
+  currentChapterUrl?: string
+  /** §03：视频跨来源切换时若未能精确匹配对应单集，先向用户展示确认选集界面再落库。 */
+  confirmUncertainRemap?: boolean
   knownAlternateSources?: SearchResult[]
   onSwitch: (chosen: { result: SearchResult; chapters: Chapter[]; targetChapterIndex: number }) => Promise<void>
   onClose: () => void
@@ -58,6 +63,8 @@ export function SourceSwitchModal({
   currentBookUrl,
   currentChapterTitle,
   currentChapterIndex,
+  currentChapterUrl,
+  confirmUncertainRemap = false,
   knownAlternateSources = [],
   onSwitch,
   onClose,
@@ -67,6 +74,11 @@ export function SourceSwitchModal({
   const [searchProgress, setSearchProgress] = useState<SearchStreamEvent | null>(null)
   const [searching, setSearching] = useState(true)
   const [switchingSourceId, setSwitchingSourceId] = useState<string | null>(null)
+  const [pendingConfirm, setPendingConfirm] = useState<{
+    candidate: SourceCandidate
+    chapters: Chapter[]
+    selectedIndex: number
+  } | null>(null)
 
   const socketRef = useRef<WebSocket | null>(null)
   // 遮罩上的滚轮转发给候选列表：只有一两条时贴顶，条目多时靠内部滚动
@@ -92,7 +104,9 @@ export function SourceSwitchModal({
       const details = await api.details(candidate.result.sourceId, candidate.result.bookUrl)
       const chapters = await api.chapters(candidate.result.sourceId, details.tocUrl)
       const latest = chapters.at(-1)?.title
-      const best = matchBestChapter(chapters, currentChapterTitle, currentChapterIndex)
+      const best = confirmUncertainRemap
+        ? remapVideoEpisodeAfterSourceSwitch(chapters, { url: currentChapterUrl, title: currentChapterTitle }, currentChapterIndex ?? 0)
+        : { ...matchBestChapter(chapters, currentChapterTitle, currentChapterIndex), confidence: 'exact' as const }
 
       setCandidates(prev =>
         prev.map(c =>
@@ -105,6 +119,7 @@ export function SourceSwitchModal({
                 latestChapter: latest,
                 matchedChapterIndex: best.index,
                 matchedChapterTitle: best.title,
+                matchedUncertain: best.confidence === 'uncertain',
               }
             : c
         )
@@ -121,7 +136,7 @@ export function SourceSwitchModal({
     } finally {
       fetchingTocRef.current.delete(key)
     }
-  }, [currentChapterIndex, currentChapterTitle, t])
+  }, [confirmUncertainRemap, currentChapterIndex, currentChapterTitle, currentChapterUrl, t])
 
   // Initialize known alternates
   useEffect(() => {
@@ -219,6 +234,25 @@ export function SourceSwitchModal({
     }
   }, [bookName, fetchCandidateToc])
 
+  const executeSwitch = async (candidate: SourceCandidate, chapters: Chapter[], targetIndex: number) => {
+    setSwitchingSourceId(candidate.result.sourceId)
+    try {
+      await onSwitch({
+        result: candidate.result,
+        chapters,
+        targetChapterIndex: targetIndex,
+      })
+      const targetTitle = chapters[targetIndex]?.title || t('reader.chapterIndex', { index: targetIndex + 1, defaultValue: `第 ${targetIndex + 1} 章` })
+      toast.success(t('source.switchSourceSuccess', { source: candidate.result.sourceId, title: targetTitle, defaultValue: `已切换至【${candidate.result.sourceId}】，定位至：${targetTitle}` }))
+      setPendingConfirm(null)
+      onClose()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t('source.switchSourceFailed', '切换书源失败'))
+    } finally {
+      setSwitchingSourceId(null)
+    }
+  }
+
   const handleSelect = async (candidate: SourceCandidate) => {
     if (candidate.isCurrent) {
       toast.info(t('source.alreadyCurrentSource', '当前已是该书源'))
@@ -230,26 +264,43 @@ export function SourceSwitchModal({
     try {
       let chapters = candidate.chapters
       let targetIndex = candidate.matchedChapterIndex ?? 0
+      let isUncertain = Boolean(candidate.matchedUncertain)
 
       if (!chapters) {
         const details = await api.details(candidate.result.sourceId, candidate.result.bookUrl)
         chapters = await api.chapters(candidate.result.sourceId, details.tocUrl)
-        const best = matchBestChapter(chapters, currentChapterTitle, currentChapterIndex)
-        targetIndex = best.index
+        if (confirmUncertainRemap) {
+          const remapped = remapVideoEpisodeAfterSourceSwitch(
+            chapters,
+            { url: currentChapterUrl, title: currentChapterTitle },
+            currentChapterIndex ?? 0,
+          )
+          targetIndex = remapped.index
+          isUncertain = remapped.confidence === 'uncertain'
+        } else {
+          const best = matchBestChapter(chapters, currentChapterTitle, currentChapterIndex)
+          targetIndex = best.index
+          isUncertain = false
+        }
+      } else if (confirmUncertainRemap) {
+        const remapped = remapVideoEpisodeAfterSourceSwitch(
+          chapters,
+          { url: currentChapterUrl, title: currentChapterTitle },
+          currentChapterIndex ?? 0,
+        )
+        targetIndex = remapped.index
+        isUncertain = remapped.confidence === 'uncertain'
       }
 
-      await onSwitch({
-        result: candidate.result,
-        chapters,
-        targetChapterIndex: targetIndex,
-      })
+      if (confirmUncertainRemap && isUncertain) {
+        setSwitchingSourceId(null)
+        setPendingConfirm({ candidate, chapters, selectedIndex: targetIndex })
+        return
+      }
 
-      const targetTitle = chapters[targetIndex]?.title || t('reader.chapterIndex', { index: targetIndex + 1, defaultValue: `第 ${targetIndex + 1} 章` })
-      toast.success(t('source.switchSourceSuccess', { source: candidate.result.sourceId, title: targetTitle, defaultValue: `已切换至【${candidate.result.sourceId}】，定位至：${targetTitle}` }))
-      onClose()
+      await executeSwitch(candidate, chapters, targetIndex)
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t('source.switchSourceFailed', '切换书源失败'))
-    } finally {
       setSwitchingSourceId(null)
     }
   }
@@ -323,6 +374,53 @@ export function SourceSwitchModal({
           )}
         </div>
 
+        {/* Uncertain Remap Confirmation Panel (§03: cross-source mismatch asks user before switching) */}
+        {pendingConfirm && (
+          <div className="source-search-banner" role="alertdialog" aria-label={t('video.switchConfirmTitle', '请确认跨源切换的目标剧集')} style={{ display: 'grid', gap: 10 }}>
+            <div className="search-banner-text">
+              <strong>{t('video.switchConfirmTitle', '未能精确匹配原剧集，请确认切换目标')}</strong>
+              <small>
+                {t('video.switchConfirmDesc', {
+                  source: pendingConfirm.candidate.result.sourceId,
+                  current: currentChapterTitle || `#${(currentChapterIndex ?? 0) + 1}`,
+                  defaultValue: `新来源【${pendingConfirm.candidate.result.sourceId}】的目录未找到与「${currentChapterTitle || `#${(currentChapterIndex ?? 0) + 1}`}」精确对应的单集，请确认或改选要播放的目标剧集：`,
+                })}
+              </small>
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+              <select
+                className="text-input"
+                aria-label={t('video.switchConfirmSelectEpisode', '选择新来源目标剧集')}
+                value={pendingConfirm.selectedIndex}
+                onChange={e => setPendingConfirm(prev => (prev ? { ...prev, selectedIndex: Number(e.target.value) } : null))}
+                style={{ flex: 1, minWidth: 180 }}
+              >
+                {pendingConfirm.chapters.map((ch, idx) => (
+                  isVolumeChapter(ch)
+                    ? null
+                    : <option key={`${ch.url}-${idx}`} value={idx}>{idx + 1}. {ch.title}</option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="primary-button"
+                disabled={switchingSourceId !== null}
+                onClick={() => void executeSwitch(pendingConfirm.candidate, pendingConfirm.chapters, pendingConfirm.selectedIndex)}
+              >
+                {t('video.switchConfirmProceed', '确认切换')}
+              </button>
+              <button
+                type="button"
+                className="subtle-button"
+                disabled={switchingSourceId !== null}
+                onClick={() => setPendingConfirm(null)}
+              >
+                {t('common.cancel', '取消')}
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Candidate List */}
         <div className="source-candidate-list" ref={candidateListRef}>
           {sortedCandidates.map(c => {
@@ -358,7 +456,9 @@ export function SourceSwitchModal({
                   <p className="candidate-meta">{metaText}</p>
                   {c.matchedChapterTitle && !isCurrent && (
                     <small className="candidate-match">
-                      {t('source.smartMatchedPosition', { index: (c.matchedChapterIndex ?? 0) + 1, title: c.matchedChapterTitle, defaultValue: `智能定位至：第 ${(c.matchedChapterIndex ?? 0) + 1} 章 · ${c.matchedChapterTitle}` })}
+                      {c.matchedUncertain
+                        ? t('video.uncertainMatchedPosition', { index: (c.matchedChapterIndex ?? 0) + 1, title: c.matchedChapterTitle, defaultValue: `未精确匹配（切换前需确认）：暂估第 ${(c.matchedChapterIndex ?? 0) + 1} 集 · ${c.matchedChapterTitle}` })
+                        : t('source.smartMatchedPosition', { index: (c.matchedChapterIndex ?? 0) + 1, title: c.matchedChapterTitle, defaultValue: `智能定位至：第 ${(c.matchedChapterIndex ?? 0) + 1} 章 · ${c.matchedChapterTitle}` })}
                     </small>
                   )}
                 </div>

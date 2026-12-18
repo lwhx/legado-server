@@ -97,6 +97,16 @@ data class ServerConfig(
     val videoProxyEnabled: Boolean = false,
     val videoProxyEnvOverride: Boolean? = null,
     /**
+     * 第 2 阶段/§02：可关闭的单源安卓分支兼容名单（`LEGADO_VIDEO_ANDROID_COMPAT_SOURCES` 或 `video.android_compat_sources`）。
+     * 默认空集，绝不全局移除设备桥或篡改所有书源；仅当命中名单且默认分支无有效媒体时才在单次隔离上下文重试安卓分支。
+     */
+    val videoAndroidCompatSourceIds: Set<String> = emptySet(),
+    /**
+     * §03：经真实样本人工确证后才开启的无 `tab` 视频频道窄范围适配白名单（`LEGADO_VIDEO_VERIFIED_CHANNELS` 或 `video.verified_channels`）。
+     * 默认空集，绝不默认把无 `tab` 的毒舌影视/NT动漫等频道盲目硬判为视频。
+     */
+    val videoVerifiedChannels: Set<String> = emptySet(),
+    /**
      * 数据库类型：`sqlite`（默认）/ `postgres`。
      *
      * 两种都**真实可用**：postgres 会在启动时自动建库（若不存在）+ 自动建表，
@@ -259,6 +269,12 @@ data class ServerConfig(
             put("cover.self_heal", config.coverSelfHealEnabled.toString())
             put("video.enabled", config.videoEnabled.toString())
             put("video.proxy_enabled", config.videoProxyEnabled.toString())
+            if (config.videoAndroidCompatSourceIds.isNotEmpty()) {
+                put("video.android_compat_sources", config.videoAndroidCompatSourceIds.joinToString(","))
+            }
+            if (config.videoVerifiedChannels.isNotEmpty()) {
+                put("video.verified_channels", config.videoVerifiedChannels.joinToString(","))
+            }
         }
 
         private fun formatGb(bytes: Long): String {
@@ -310,6 +326,14 @@ data class ServerConfig(
                     .takeIf { it > 0 }?.let { (it * 1024 * 1024 * 1024).toLong() }
                     ?: (defaultGb * 1024 * 1024 * 1024).toLong()
 
+            fun pickStringSet(envKey: String, fileKey: String): Set<String> =
+                pick(envKey, fileKey)
+                    ?.split(',', '，', '\n', ';')
+                    ?.map { it.trim() }
+                    ?.filter { it.isNotEmpty() }
+                    ?.toCollection(LinkedHashSet())
+                    ?: emptySet()
+
             val rawDataDir = pick("LEGADO_DATA_DIR", "data.dir") ?: run {
                 val rootData = Path.of("/data")
                 if (java.nio.file.Files.isDirectory(rootData) && java.nio.file.Files.isWritable(rootData)) {
@@ -360,6 +384,8 @@ data class ServerConfig(
                 videoEnabled = pickBoolean("LEGADO_VIDEO_ENABLED", "video.enabled", true),
                 videoProxyEnabled = pickBoolean("LEGADO_VIDEO_PROXY_ENABLED", "video.proxy_enabled", false),
                 videoProxyEnvOverride = env["LEGADO_VIDEO_PROXY_ENABLED"]?.takeIf { it.isNotBlank() }?.toBooleanStrictOrNull(),
+                videoAndroidCompatSourceIds = pickStringSet("LEGADO_VIDEO_ANDROID_COMPAT_SOURCES", "video.android_compat_sources"),
+                videoVerifiedChannels = pickStringSet("LEGADO_VIDEO_VERIFIED_CHANNELS", "video.verified_channels"),
                 defaultHeaders = HeaderMerger.merge(HeaderMerger.DEFAULT_HEADERS, configuredHeaders),
                 databaseType = databaseType,
                 databaseJdbcUrl = externalJdbcUrl(databaseType, fileValues, env),
