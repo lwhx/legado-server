@@ -347,3 +347,78 @@ data class LocalLibrarySimpleResponse(
     val message: String = "",
     val taskId: String? = null,
 )
+
+@Serializable
+data class LocalLibraryTocPreviewRequest(
+    val encoding: String? = null,
+    val customTocRegex: String? = null,
+    val maxChapters: Int = 30,
+)
+
+@Serializable
+data class LocalLibraryTocPreviewChapter(
+    val index: Int,
+    val title: String,
+    val wordCount: Long = 0L,
+)
+
+@Serializable
+data class LocalLibraryTocPreviewResponse(
+    val ok: Boolean = true,
+    val bookId: String,
+    val format: String = "txt",
+    val detectedEncoding: String = "",
+    val regexUsed: String = "",
+    val regexValid: Boolean = true,
+    val errorMessage: String? = null,
+    val totalChapters: Int = 0,
+    val totalWordCount: Long = 0L,
+    val previewChapters: List<LocalLibraryTocPreviewChapter> = emptyList(),
+)
+
+@Serializable
+data class LocalLibraryAnomalySummary(
+    val missingCount: Long = 0L,
+    val emptyCount: Long = 0L,
+    val oversizedCount: Long = 0L,
+    val parseFailedCount: Long = 0L,
+    val totalCount: Long = 0L,
+)
+
+@Serializable
+data class LocalLibraryAnomalyItem(
+    val bookId: String,
+    val title: String,
+    val format: String = "txt",
+    val relativePath: String = "",
+    val fileSize: Long = 0L,
+    val parseStatus: String = "failed",
+    /** missing | empty | oversized | parse_failed */
+    val anomalyType: String,
+    val errorMessage: String = "",
+    val inBookshelf: Boolean = false,
+    val updatedAt: Long = 0L,
+)
+
+@Serializable
+data class LocalLibraryAnomalyListResponse(
+    val summary: LocalLibraryAnomalySummary,
+    val items: List<LocalLibraryAnomalyItem> = emptyList(),
+)
+
+@Serializable
+data class LocalLibraryCleanupMissingRequest(
+    /** 留空表示清理全部确认已缺失的数据库失效记录；指定列表时仅清理其中确实为 missing 的项 */
+    val bookIds: List<String>? = null,
+    /** 是否同时移除书架上指向该失效本地书的孤立条目（默认 true，绝不删除磁盘文件） */
+    val removeFromShelf: Boolean = true,
+)
+
+@Serializable
+data class LocalLibraryCleanupMissingResponse(
+    val ok: Boolean = true,
+    val cleanedBooks: Int = 0,
+    val skippedPresent: Int = 0,
+    val removedShelfRows: Int = 0,
+    val message: String = "",
+)

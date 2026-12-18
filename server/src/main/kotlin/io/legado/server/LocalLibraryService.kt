@@ -3001,6 +3001,321 @@ class LocalLibraryService(
         )
     }
 
+    // ==================== 书内全文与目录检索 ====================
+
+    /** 书内全文检索（只读流式扫描 TXT / 优先命中 EPUB 缓存，绝不修改原文件或强制写盘缓存）。 */
+    suspend fun searchBookContentForReader(
+        bookId: String,
+        query: String,
+        maxHits: Int = 200,
+    ): List<SearchHit> {
+        val needle = query.trim()
+        if (needle.isEmpty() || maxHits <= 0) return emptyList()
+        activeReaderCount.incrementAndGet()
+        cacheManager.acquireReading(bookId)
+        try {
+            var book = store.getBook(bookId) ?: return emptyList()
+            val (fileRec, initialFilePath) = resolvePrimaryFileOrPromote(bookId) ?: return emptyList()
+            val freshness = checkLiveFileFreshness(bookId, fileRec, initialFilePath)
+            val activeFilePath: Path = when (freshness) {
+                is LiveFileFreshness.StableCandidateChanged -> {
+                    book = ensureBookParsedForReader(bookId = bookId, candidateFileUpdate = freshness.candidate)
+                    freshness.filePath
+                }
+                is LiveFileFreshness.Fresh -> {
+                    val currentVer = store.getBookContentVersion(bookId)
+                    val initialChapters = store.listChapters(bookId)
+                    val needsParse = initialChapters.isEmpty() ||
+                        initialChapters.any { it.fileVersion != currentVer } ||
+                        book.parseStatus == "pending"
+                    if (needsParse && book.parseStatus != "missing") {
+                        ensureBookParsedForReader(bookId)
+                        book = store.getBook(bookId) ?: book
+                    }
+                    freshness.filePath
+                }
+            }
+            val currentVersion = store.getBookContentVersion(bookId)
+            val chapters = store.listChapters(bookId).filter { it.fileVersion == currentVersion }
+            if (chapters.isEmpty()) return emptyList()
+
+            val matches = withContext(Dispatchers.IO) {
+                if (book.format.equals("epub", ignoreCase = true)) {
+                    val cacheDir = cacheManager.resolveValidatedBookCacheDir(bookId)
+                    if (LocalLibraryParser.isEpubCacheValid(cacheDir, currentVersion)) {
+                        cacheManager.touchBookAccess(bookId, clock())
+                    }
+                    LocalLibraryParser.searchEpubBookChapters(
+                        file = activeFilePath,
+                        epubCacheDir = cacheDir,
+                        expectedVersion = currentVersion,
+                        chapters = chapters,
+                        query = needle,
+                        maxHits = maxHits,
+                    )
+                } else {
+                    LocalLibraryParser.searchTxtBookChapters(
+                        file = activeFilePath,
+                        encoding = book.encoding.ifBlank { "UTF-8" },
+                        chapters = chapters,
+                        query = needle,
+                        maxHits = maxHits,
+                    )
+                }
+            }
+            val coverKey = book.coverUrl?.removePrefix("/api/covers/")?.takeIf { it.isNotBlank() }
+            return matches.map { m ->
+                SearchHit(
+                    kind = "content",
+                    sourceId = LocalBookParser.LOC_BOOK_SOURCE_ID,
+                    bookUrl = book.bookUrl,
+                    bookName = book.title,
+                    bookAuthor = book.author.takeIf { it.isNotBlank() },
+                    coverKey = coverKey,
+                    chapterIndex = m.chapterIndex,
+                    chapterTitle = m.chapterTitle,
+                    chapterUrl = "${book.bookUrl}/chapter/${m.chapterIndex}",
+                    snippet = m.snippet,
+                )
+            }
+        } finally {
+            cacheManager.releaseReading(bookId)
+            activeReaderCount.decrementAndGet()
+        }
+    }
+
+    /** 单本本地书库书籍章节标题搜索（尚未解析时按需触发解析）。 */
+    suspend fun searchBookTocForReader(
+        bookId: String,
+        query: String,
+        maxHits: Int = 200,
+    ): List<SearchHit> {
+        val needle = query.trim()
+        if (needle.isEmpty() || maxHits <= 0) return emptyList()
+        val book = store.getBook(bookId) ?: return emptyList()
+        if (book.parseStatus != "missing" && (book.parseStatus == "pending" || book.chapterCount <= 0)) {
+            runCatching { getBookChaptersForReader(bookId) }
+        }
+        return store.searchBookTocChapters(bookId, needle, maxHits)
+    }
+
+    /** 书架内本地书库书籍的全局目录检索补充（纯数据库查询）。 */
+    fun searchShelfLocalLibraryToc(query: String, maxHits: Int = 200): List<SearchHit> {
+        return store.searchShelfLocalLibraryToc(query, maxHits)
+    }
+
+    // ==================== 分章正则只读试分章预览 ====================
+
+    /**
+     * 只读试分章预览：校验正则语法并在内存中试解析 TXT/EPUB 目录结构，
+     * 绝不写入数据库、不覆盖章节索引、不写入磁盘缓存、不修改原文件。
+     */
+    suspend fun previewBookToc(
+        bookId: String,
+        req: LocalLibraryTocPreviewRequest,
+    ): LocalLibraryTocPreviewResponse? = withContext(Dispatchers.IO) {
+        val book = store.getBook(bookId) ?: return@withContext null
+        val settings = getSettings()
+        val safeMax = req.maxChapters.coerceIn(1, 200)
+        val effectiveRegex = when {
+            req.customTocRegex != null -> req.customTocRegex.trim().ifBlank { settings.customTocRegex.trim() }
+            !book.customTocRegex.isNullOrBlank() -> book.customTocRegex.trim()
+            else -> settings.customTocRegex.trim()
+        }
+        if (effectiveRegex.isNotBlank()) {
+            val regexErr = runCatching { Regex(effectiveRegex, RegexOption.IGNORE_CASE) }.exceptionOrNull()
+            if (regexErr != null) {
+                return@withContext LocalLibraryTocPreviewResponse(
+                    ok = false,
+                    bookId = bookId,
+                    format = book.format,
+                    regexUsed = effectiveRegex,
+                    regexValid = false,
+                    errorMessage = "自定义分章正则语法错误：${regexErr.message ?: "无效正则表达式"}",
+                )
+            }
+        }
+        if (checkBooksRootMountHealth() != MountHealth.ACCESSIBLE) {
+            return@withContext LocalLibraryTocPreviewResponse(
+                ok = false,
+                bookId = bookId,
+                format = book.format,
+                regexUsed = effectiveRegex,
+                regexValid = true,
+                errorMessage = "书库挂载目录暂时不可访问，无法预览分章",
+            )
+        }
+        val (_, filePath) = resolvePrimaryFileReadOnly(bookId)
+            ?: return@withContext LocalLibraryTocPreviewResponse(
+                ok = false,
+                bookId = bookId,
+                format = book.format,
+                regexUsed = effectiveRegex,
+                regexValid = true,
+                errorMessage = "原始文件不存在或不可访问，无法预览分章",
+            )
+        val maxBytes = settings.maxFileSizeMb.toLong() * 1024L * 1024L
+        val fileSize = runCatching { Files.size(filePath) }.getOrDefault(0L)
+        if (fileSize <= 0L) {
+            return@withContext LocalLibraryTocPreviewResponse(
+                ok = false,
+                bookId = bookId,
+                format = book.format,
+                regexUsed = effectiveRegex,
+                regexValid = true,
+                errorMessage = "原始文件为 0 字节空文件，无法预览分章",
+            )
+        }
+        if (fileSize > maxBytes) {
+            return@withContext LocalLibraryTocPreviewResponse(
+                ok = false,
+                bookId = bookId,
+                format = book.format,
+                regexUsed = effectiveRegex,
+                regexValid = true,
+                errorMessage = "文件大小超过配置上限（${settings.maxFileSizeMb}MB），拒绝预览分章",
+            )
+        }
+
+        val isEpub = book.format.equals("epub", ignoreCase = true)
+        val result = runCatching {
+            if (isEpub) {
+                LocalLibraryParser.indexEpubFile(
+                    bookId = bookId,
+                    file = filePath,
+                    epubCacheDir = null,
+                    extractCover = false,
+                    contentVersion = book.contentVersion,
+                    writeChapterCacheToDisk = false,
+                )
+            } else {
+                val forcedEncoding = when {
+                    req.encoding == null -> if (book.manualEncoding && book.encoding.isNotBlank()) book.encoding else null
+                    req.encoding.trim().isEmpty() || req.encoding.trim().equals("auto", ignoreCase = true) -> null
+                    else -> req.encoding.trim()
+                }
+                LocalLibraryParser.indexTxtFile(
+                    file = filePath,
+                    forcedEncoding = forcedEncoding,
+                    customTocRegex = effectiveRegex.takeIf { it.isNotBlank() },
+                )
+            }
+        }.getOrElse { err ->
+            return@withContext LocalLibraryTocPreviewResponse(
+                ok = false,
+                bookId = bookId,
+                format = book.format,
+                regexUsed = effectiveRegex,
+                regexValid = true,
+                errorMessage = "试分章预览失败：${err.message ?: err.javaClass.simpleName}",
+            )
+        }
+
+        LocalLibraryTocPreviewResponse(
+            ok = true,
+            bookId = bookId,
+            format = book.format,
+            detectedEncoding = result.encoding,
+            regexUsed = if (isEpub) "" else effectiveRegex,
+            regexValid = true,
+            totalChapters = result.chapters.size,
+            totalWordCount = result.totalWordCount,
+            previewChapters = result.chapters.take(safeMax).map { ch ->
+                LocalLibraryTocPreviewChapter(
+                    index = ch.index,
+                    title = ch.title,
+                    wordCount = ch.wordCount,
+                )
+            },
+        )
+    }
+
+    // ==================== 异常清单与失效记录安全清理 ====================
+
+    /** 列出异常与失效记录清单（missing / empty / oversized / parse_failed）。 */
+    fun listAnomalies(type: String = "all", limit: Int = 200): LocalLibraryAnomalyListResponse {
+        return store.listAnomalies(type, limit)
+    }
+
+    /**
+     * 安全清理仅存在于数据库的 `missing` 失效记录：
+     * - 绝不删除或修改 `/books` 磁盘上的任何原始文件；
+     * - 挂载目录不可访问或呈现空挂载点时直接拒绝清理；
+     * - 逐本复核磁盘真实状态，若原文件已重新出现则跳过不清理。
+     */
+    fun cleanupMissingRecords(req: LocalLibraryCleanupMissingRequest): LocalLibraryCleanupMissingResponse {
+        if (checkBooksRootMountHealth() != MountHealth.ACCESSIBLE) {
+            return LocalLibraryCleanupMissingResponse(
+                ok = false,
+                message = "书库挂载目录暂时不可访问或为空挂载点，已拒绝清理失效记录（防止误清索引）",
+            )
+        }
+        val requestedIds = req.bookIds?.map { it.trim() }?.filter { it.isNotEmpty() }?.distinct()
+        val candidates = store.listMissingBookIds(requestedIds)
+        if (candidates.isEmpty()) {
+            return LocalLibraryCleanupMissingResponse(
+                ok = true,
+                cleanedBooks = 0,
+                skippedPresent = 0,
+                removedShelfRows = 0,
+                message = "没有可清理的文件缺失失效记录",
+            )
+        }
+
+        val verifiedMissing = mutableListOf<String>()
+        var skippedPresent = 0
+        for (bookId in candidates) {
+            val linkedFiles = store.listFilesForBook(bookId)
+            val reappearedOnDisk = linkedFiles.any { f -> resolveSafeBookFile(f.relativePath) != null }
+            if (reappearedOnDisk) {
+                skippedPresent++
+            } else {
+                verifiedMissing.add(bookId)
+            }
+        }
+
+        val (cleaned, removedShelf) = if (verifiedMissing.isNotEmpty()) {
+            store.deleteMissingBooksFromDb(verifiedMissing, removeFromShelf = req.removeFromShelf)
+        } else {
+            0 to 0
+        }
+
+        for (bookId in verifiedMissing) {
+            if (cacheManager.isValidBookId(bookId)) {
+                runCatching { cacheManager.deleteBookCache(bookId, skipIfActive = true) }
+            }
+        }
+
+        if (cleaned > 0) {
+            runCatching { store.rebuildCategories() }
+            libraryRevision.incrementAndGet()
+            cachedStorage.set(null)
+            emitProgress(getCurrentProgress())
+            store.appendLog(
+                null,
+                "info",
+                "已清理 $cleaned 条文件缺失失效记录（同步清理书架孤立项 $removedShelf 条，跳过磁盘已恢复文件 $skippedPresent 本；未触碰任何磁盘原文件）",
+            )
+        }
+
+        val skipNote = if (skippedPresent > 0) "，跳过 $skippedPresent 本磁盘已重新出现的文件（请执行增量扫描恢复）" else ""
+        val shelfNote = if (removedShelf > 0) "，同步移出书架孤立项 $removedShelf 条" else ""
+        val msg = if (cleaned > 0) {
+            "已清理 $cleaned 条失效记录$shelfNote$skipNote（仅清理数据库索引，未删除原文件）"
+        } else if (skippedPresent > 0) {
+            "未清理记录：所选 $skippedPresent 本书的原始文件已在磁盘恢复，请执行增量扫描恢复索引"
+        } else {
+            "没有可清理的文件缺失失效记录"
+        }
+        return LocalLibraryCleanupMissingResponse(
+            ok = true,
+            cleanedBooks = cleaned,
+            skippedPresent = skippedPresent,
+            removedShelfRows = removedShelf,
+            message = msg,
+        )
+    }
+
     /**
      * R5-P1-2：显式清空本地书库书籍的阅读记录，并按 bookId 持久化重置水位（同时覆盖既有进度文件时间戳与 mtime），
      * 绝不按书名删除可能被同名书共用的 bookProgress 同步文件。

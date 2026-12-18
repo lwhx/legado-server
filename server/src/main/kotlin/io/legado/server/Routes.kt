@@ -872,12 +872,52 @@ fun Route.apiRoutes(
             val mode = request.mode.trim().lowercase()
             val sourceId = request.sourceId?.trim()?.takeIf { it.isNotEmpty() }
             val bookUrl = request.bookUrl?.trim()?.takeIf { it.isNotEmpty() }
+            val localLibraryBookId = bookUrl?.let { localLibraryService?.extractLibraryBookId(it) }
+
+            // 独立本地书库单书搜索（支持未加入书架的本地 TXT/EPUB 正文全文检索与章节标题检索）
+            if (localLibraryBookId != null && localLibraryService != null && (mode == "content" || mode == "toc")) {
+                val localLimit = if (request.limit <= 0) 200 else request.limit.coerceIn(1, 500)
+                val localProbe = localLimit + 1
+                val localHits = try {
+                    when (mode) {
+                        "content" -> localLibraryService.searchBookContentForReader(localLibraryBookId, query, localProbe)
+                        else -> localLibraryService.searchBookTocForReader(localLibraryBookId, query, localProbe)
+                    }
+                } catch (error: LocalLibraryService.FileUpdatingException) {
+                    call.respondApiError(HttpStatusCode.Conflict, "file_updating", error.message ?: "文件正在更新，请稍后再试")
+                    return@post
+                } catch (error: LocalLibraryService.MountUnavailableException) {
+                    call.respondApiError(HttpStatusCode.ServiceUnavailable, "mount_unavailable", error.message ?: "书库挂载目录暂时不可访问")
+                    return@post
+                } catch (error: Throwable) {
+                    call.application.log.warn("local library search failed (mode=$mode, bookId=$localLibraryBookId): ${error.message}")
+                    call.respondApiError(HttpStatusCode.InternalServerError, "search_failed", "搜索失败，请稍后重试")
+                    return@post
+                }
+                val truncated = localHits.size > localLimit
+                val items = if (truncated) localHits.take(localLimit) else localHits
+                call.respond(SearchResponse(items = items, total = items.size, truncated = truncated))
+                return@post
+            }
+
             // 多取一条用于判断"是否被截断"，不为统计单独跑一次 count(*)。
-            val probe = limit + 1
+            val probe = if (limit == Int.MAX_VALUE) Int.MAX_VALUE else limit + 1
             val hits = try {
                 when (mode) {
                     "shelf" -> database.searchShelf(query, probe)
-                    "toc" -> database.searchToc(query, probe, sourceId, bookUrl)
+                    "toc" -> {
+                        val base = database.searchToc(query, probe, sourceId, bookUrl)
+                        if (localLibraryService != null && bookUrl == null && (sourceId == null || sourceId == LocalBookParser.LOC_BOOK_SOURCE_ID)) {
+                            val remaining = if (limit == Int.MAX_VALUE) 200 else (probe - base.size).coerceAtLeast(0)
+                            if (remaining > 0) {
+                                val extra = localLibraryService.searchShelfLocalLibraryToc(query, remaining)
+                                if (extra.isNotEmpty()) {
+                                    val seen = base.mapTo(HashSet()) { Triple(it.sourceId, it.bookUrl, it.chapterIndex) }
+                                    base + extra.filter { seen.add(Triple(it.sourceId, it.bookUrl, it.chapterIndex)) }
+                                } else base
+                            } else base
+                        } else base
+                    }
                     "content" -> database.searchContent(query, probe, sourceId, bookUrl)
                     else -> {
                         call.respondApiError(HttpStatusCode.BadRequest, "invalid_mode", "搜索方式无效")

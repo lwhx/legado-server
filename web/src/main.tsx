@@ -4193,7 +4193,7 @@ function App() {
     void api.sources().then(setSources).catch(() => undefined)
   }
 
-  const openLocalLibraryBook = async (book: LocalLibraryBookItem) => {
+  const openLocalLibraryBook = async (book: LocalLibraryBookItem, startChapterIndex?: number) => {
     try {
       const [details, chapters, progress] = await Promise.all([
         api.details(book.sourceId, book.bookUrl),
@@ -4204,9 +4204,12 @@ function App() {
         toast.error('该书籍暂无可读章节，请尝试重新解析')
         return
       }
-      const resumeIndex = progress
-        ? Math.min(Math.max(progress.chapterIndex, 0), chapters.length - 1)
-        : Math.min(Math.max(book.lastChapterIndex || 0, 0), chapters.length - 1)
+      const resumeIndex =
+        typeof startChapterIndex === 'number' && Number.isFinite(startChapterIndex)
+          ? Math.min(Math.max(Math.trunc(startChapterIndex), 0), chapters.length - 1)
+          : progress
+            ? Math.min(Math.max(progress.chapterIndex, 0), chapters.length - 1)
+            : Math.min(Math.max(book.lastChapterIndex || 0, 0), chapters.length - 1)
       openReader(
         {
           bookUrl: book.bookUrl,
@@ -4253,7 +4256,7 @@ function App() {
         ) : page === 'bookmarks' ? (
           <BookmarksPage onOpenBookmark={target => void openBookmarkTarget(target)} />
         ) : page === 'local-library' ? (
-          <LocalLibraryPage onReadBook={openLocalLibraryBook} />
+          <LocalLibraryPage theme={settings.theme} onReadBook={openLocalLibraryBook} />
         ) : (
           <LibraryPage sources={sources} onOpen={(book, index) => openReader(book, index, 'library')} />
         )}

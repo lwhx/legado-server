@@ -253,6 +253,67 @@ export type LocalLibraryIntegrityReport = {
   checkedAt: number
 }
 
+export type LocalLibraryTocPreviewRequest = {
+  encoding?: string
+  customTocRegex?: string
+  maxChapters?: number
+}
+
+export type LocalLibraryTocPreviewChapter = {
+  index: number
+  title: string
+  wordCount: number
+}
+
+export type LocalLibraryTocPreviewResponse = {
+  ok: boolean
+  bookId: string
+  format: string
+  detectedEncoding: string
+  regexUsed: string
+  regexValid: boolean
+  errorMessage?: string | null
+  totalChapters: number
+  totalWordCount: number
+  previewChapters: LocalLibraryTocPreviewChapter[]
+}
+
+export type LocalLibraryAnomalyType = 'missing' | 'empty' | 'oversized' | 'parse_failed'
+
+export type LocalLibraryAnomalySummary = {
+  missingCount: number
+  emptyCount: number
+  oversizedCount: number
+  parseFailedCount: number
+  totalCount: number
+}
+
+export type LocalLibraryAnomalyItem = {
+  bookId: string
+  title: string
+  format: string
+  relativePath: string
+  fileSize: number
+  parseStatus: string
+  anomalyType: LocalLibraryAnomalyType | string
+  errorMessage: string
+  inBookshelf: boolean
+  updatedAt: number
+}
+
+export type LocalLibraryAnomalyListResponse = {
+  summary: LocalLibraryAnomalySummary
+  items: LocalLibraryAnomalyItem[]
+}
+
+export type LocalLibraryCleanupMissingResponse = {
+  ok: boolean
+  cleanedBooks: number
+  skippedPresent: number
+  removedShelfRows: number
+  message: string
+}
+
 export type LocalLibraryBookQuery = {
   q?: string
   field?: 'all' | 'title' | 'author'
@@ -263,6 +324,10 @@ export type LocalLibraryBookQuery = {
   readStatus?: string
   favorite?: boolean
   inShelf?: boolean
+  minWords?: number
+  maxWords?: number
+  minSizeBytes?: number
+  maxSizeBytes?: number
   includeHidden?: boolean
   sort?: string
   randomSeed?: number
@@ -307,6 +372,10 @@ export const localLibraryApi = {
     if (query.readStatus && query.readStatus !== 'all') params.set('readStatus', query.readStatus)
     if (query.favorite !== undefined) params.set('favorite', String(query.favorite))
     if (query.inShelf !== undefined) params.set('inShelf', String(query.inShelf))
+    if (query.minWords !== undefined && query.minWords > 0) params.set('minWords', String(Math.trunc(query.minWords)))
+    if (query.maxWords !== undefined && query.maxWords > 0) params.set('maxWords', String(Math.trunc(query.maxWords)))
+    if (query.minSizeBytes !== undefined && query.minSizeBytes > 0) params.set('minSizeBytes', String(Math.trunc(query.minSizeBytes)))
+    if (query.maxSizeBytes !== undefined && query.maxSizeBytes > 0) params.set('maxSizeBytes', String(Math.trunc(query.maxSizeBytes)))
     if (query.includeHidden) params.set('includeHidden', 'true')
     if (query.sort) params.set('sort', query.sort)
     if (query.randomSeed !== undefined && Number.isFinite(query.randomSeed)) {
@@ -324,6 +393,16 @@ export const localLibraryApi = {
 
   checkIntegrity(id: string): Promise<LocalLibraryIntegrityReport> {
     return req<LocalLibraryIntegrityReport>(`/api/local-library/books/${encodeURIComponent(id)}/integrity`)
+  },
+
+  previewBookToc(
+    id: string,
+    body: LocalLibraryTocPreviewRequest = {},
+  ): Promise<LocalLibraryTocPreviewResponse> {
+    return req<LocalLibraryTocPreviewResponse>(`/api/local-library/books/${encodeURIComponent(id)}/preview-toc`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    })
   },
 
   editBook(
@@ -435,6 +514,22 @@ export const localLibraryApi = {
 
   listEmptyFiles(limit = 100): Promise<LocalLibraryEmptyFileItem[]> {
     return req<LocalLibraryEmptyFileItem[]>(`/api/local-library/empty-files?limit=${limit}`)
+  },
+
+  listAnomalies(type: 'all' | LocalLibraryAnomalyType = 'all', limit = 200): Promise<LocalLibraryAnomalyListResponse> {
+    const params = new URLSearchParams()
+    if (type && type !== 'all') params.set('type', type)
+    params.set('limit', String(limit))
+    return req<LocalLibraryAnomalyListResponse>(`/api/local-library/anomalies?${params.toString()}`)
+  },
+
+  cleanupMissing(
+    body: { bookIds?: string[]; removeFromShelf?: boolean } = {},
+  ): Promise<LocalLibraryCleanupMissingResponse> {
+    return req<LocalLibraryCleanupMissingResponse>('/api/local-library/anomalies/cleanup-missing', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    })
   },
 
   listTasks(limit = 50): Promise<LocalLibraryTaskItem[]> {

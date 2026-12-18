@@ -7,6 +7,77 @@ export type LocalLibrarySubTab = 'books' | 'tasks' | 'duplicates' | 'settings'
 export type LocalLibraryViewMode = 'grid' | 'list'
 export type LocalLibrarySearchField = 'all' | 'title' | 'author'
 export type LocalLibraryFavoriteFilter = 'all' | 'true' | 'false'
+export type LocalLibraryInShelfFilter = 'all' | 'true' | 'false'
+export type LocalLibraryWordRange = 'all' | 'short' | 'medium' | 'long' | 'epic'
+
+export type LocalLibraryTocRegexPreset = {
+  id: string
+  label: string
+  pattern: string
+  description: string
+}
+
+export const TOC_REGEX_PRESETS: ReadonlyArray<LocalLibraryTocRegexPreset> = [
+  {
+    id: 'builtin',
+    label: '内置智能规则（留空）',
+    pattern: '',
+    description: '自动识别「第X章/回/节/卷」「Chapter N」「序章/楔子/番外」等常见标题',
+  },
+  {
+    id: 'cn_standard',
+    label: '标准中文「第X章/回/节」',
+    pattern: '^\\s*第[0-9零一二三四五六七八九十百千万两〇]+[章回节卷集部篇幕].{0,40}$',
+    description: '适合常见中文网文与古典章回体小说',
+  },
+  {
+    id: 'cn_volume_chapter',
+    label: '卷+章复合「第X卷 第Y章」',
+    pattern: '^\\s*(?:第[0-9零一二三四五六七八九十百千万两〇]+[卷部篇集]\\s*)?第[0-9零一二三四五六七八九十百千万两〇]+[章回节].{0,45}$',
+    description: '适合分卷分章的长篇小说',
+  },
+  {
+    id: 'numeric_dot',
+    label: '纯数字编号「1. / 001、标题」',
+    pattern: '^\\s*[0-9]{1,5}[\\.、\\s\\-—:：].{1,40}$',
+    description: '适合「001 第一天」「12. 决战」类编号目录',
+  },
+  {
+    id: 'bracket_title',
+    label: '括号标题「【第X章】/（一）」',
+    pattern: '^\\s*[【\\[（(](?:第?[0-9零一二三四五六七八九十百千万两〇]+[章回节卷]?|序|楔子|番外|尾声)[^】\\]）)]{0,30}[】\\]）)].{0,30}$',
+    description: '适合带【】/（）包裹的标题格式',
+  },
+  {
+    id: 'en_chapter',
+    label: '英文「Chapter / Part / Section」',
+    pattern: '^\\s*(?:Chapter|Part|Section|Prologue|Epilogue)\\b.{0,50}$',
+    description: '适合英文小说或双语译本',
+  },
+]
+
+export const WORD_RANGE_OPTIONS: ReadonlyArray<{ value: LocalLibraryWordRange; label: string }> = [
+  { value: 'all', label: '全部字数' },
+  { value: 'short', label: '短篇（20万字以下）' },
+  { value: 'medium', label: '中篇（20万~100万字）' },
+  { value: 'long', label: '长篇（100万~300万字）' },
+  { value: 'epic', label: '超长篇（300万字以上）' },
+]
+
+export function wordRangeToBounds(range: LocalLibraryWordRange): { minWords?: number; maxWords?: number } {
+  switch (range) {
+    case 'short':
+      return { maxWords: 200_000 }
+    case 'medium':
+      return { minWords: 200_000, maxWords: 1_000_000 }
+    case 'long':
+      return { minWords: 1_000_000, maxWords: 3_000_000 }
+    case 'epic':
+      return { minWords: 3_000_000 }
+    default:
+      return {}
+  }
+}
 
 export type LocalLibraryBrowseState = {
   subTab: LocalLibrarySubTab
@@ -20,6 +91,8 @@ export type LocalLibraryBrowseState = {
   parseStatus: string
   readStatus: string
   favoriteFilter: LocalLibraryFavoriteFilter
+  inShelfFilter: LocalLibraryInShelfFilter
+  wordRange: LocalLibraryWordRange
   sort: string
   randomSeed: number | null
   page: number
@@ -33,6 +106,8 @@ const VALID_SUB_TABS = new Set<LocalLibrarySubTab>(['books', 'tasks', 'duplicate
 const VALID_VIEW_MODES = new Set<LocalLibraryViewMode>(['grid', 'list'])
 const VALID_SEARCH_FIELDS = new Set<LocalLibrarySearchField>(['all', 'title', 'author'])
 const VALID_FAVORITES = new Set<LocalLibraryFavoriteFilter>(['all', 'true', 'false'])
+const VALID_IN_SHELF = new Set<LocalLibraryInShelfFilter>(['all', 'true', 'false'])
+const VALID_WORD_RANGES = new Set<LocalLibraryWordRange>(['all', 'short', 'medium', 'long', 'epic'])
 const VALID_SORTS = new Set([
   'added_desc',
   'last_read_desc',
@@ -59,12 +134,41 @@ export function defaultLocalLibraryBrowseState(): LocalLibraryBrowseState {
     parseStatus: 'all',
     readStatus: 'all',
     favoriteFilter: 'all',
+    inShelfFilter: 'all',
+    wordRange: 'all',
     sort: 'added_desc',
     randomSeed: null,
     page: 1,
     pageSize: 48,
     hasCustomPageSize: false,
   }
+}
+
+export function hasActiveBrowseFilters(
+  state: Pick<
+    LocalLibraryBrowseState,
+    | 'keyword'
+    | 'category'
+    | 'selectedFolder'
+    | 'format'
+    | 'parseStatus'
+    | 'readStatus'
+    | 'favoriteFilter'
+    | 'inShelfFilter'
+    | 'wordRange'
+  >,
+): boolean {
+  return Boolean(
+    state.keyword.trim() ||
+      state.category ||
+      state.selectedFolder ||
+      state.format !== 'all' ||
+      state.parseStatus !== 'all' ||
+      state.readStatus !== 'all' ||
+      state.favoriteFilter !== 'all' ||
+      state.inShelfFilter !== 'all' ||
+      state.wordRange !== 'all',
+  )
 }
 
 export function clampPage(page: number, totalPages: number): number {
@@ -172,6 +276,8 @@ export function loadLocalLibraryBrowseState(
       parseStatus: typeof parsed.parseStatus === 'string' && parsed.parseStatus ? parsed.parseStatus : base.parseStatus,
       readStatus: typeof parsed.readStatus === 'string' && parsed.readStatus ? parsed.readStatus : base.readStatus,
       favoriteFilter: parsed.favoriteFilter && VALID_FAVORITES.has(parsed.favoriteFilter) ? parsed.favoriteFilter : base.favoriteFilter,
+      inShelfFilter: parsed.inShelfFilter && VALID_IN_SHELF.has(parsed.inShelfFilter) ? parsed.inShelfFilter : base.inShelfFilter,
+      wordRange: parsed.wordRange && VALID_WORD_RANGES.has(parsed.wordRange) ? parsed.wordRange : base.wordRange,
       sort: typeof parsed.sort === 'string' && VALID_SORTS.has(parsed.sort) ? parsed.sort : base.sort,
       randomSeed,
       page,

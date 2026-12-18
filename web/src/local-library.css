@@ -947,6 +947,156 @@ a.btn-ghost-xs.disabled {
   font-size: 12px;
 }
 
+.modal-regex-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.modal-regex-row input {
+  flex: 1;
+  min-width: 180px;
+}
+
+.modal-toc-preview {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.25));
+  background: rgba(128, 128, 128, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.toc-preview-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.toc-preview-list {
+  max-height: 220px;
+  overflow-y: auto;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.toc-preview-item {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 6px;
+  border-radius: 4px;
+  background: rgba(128, 128, 128, 0.06);
+}
+
+.toc-preview-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.toc-preview-words {
+  opacity: 0.7;
+  flex-shrink: 0;
+}
+
+.anomaly-filter-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.anomaly-filter-pills button {
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.28));
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.anomaly-filter-pills button.active {
+  background: var(--accent, rgba(37, 99, 235, 0.92));
+  border-color: transparent;
+  color: #fff;
+}
+
+.anomaly-cleanup-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  font-size: 13px;
+}
+
+.anomaly-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.anomaly-badge.type-missing {
+  background: rgba(239, 68, 68, 0.16);
+  color: rgba(220, 38, 38, 0.98);
+}
+
+.anomaly-badge.type-empty {
+  background: rgba(245, 158, 11, 0.18);
+  color: rgba(217, 119, 6, 0.98);
+}
+
+.anomaly-badge.type-oversized {
+  background: rgba(168, 85, 247, 0.16);
+  color: rgba(147, 51, 234, 0.98);
+}
+
+.anomaly-badge.type-parse_failed {
+  background: rgba(234, 88, 12, 0.16);
+  color: rgba(194, 65, 12, 0.98);
+}
+
+.btn-danger-xs {
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(220, 38, 38, 0.45);
+  background: rgba(220, 38, 38, 0.12);
+  color: rgba(220, 38, 38, 0.98);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.btn-danger-xs:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.stat-card-link {
+  margin-top: 2px;
+  align-self: flex-start;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--accent, rgba(37, 99, 235, 0.92));
+  font-size: 12px;
+  cursor: pointer;
+  text-decoration: underline;
+}
+
 @media (max-width: 820px) {
   .local-lib-books-layout {
     flex-direction: column;

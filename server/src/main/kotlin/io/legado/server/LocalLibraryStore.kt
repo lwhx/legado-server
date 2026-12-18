@@ -1382,6 +1382,10 @@ class LocalLibraryStore(private val database: Database) {
         readStatus: String? = null,
         favorite: Boolean? = null,
         inShelf: Boolean? = null,
+        minWords: Long? = null,
+        maxWords: Long? = null,
+        minSizeBytes: Long? = null,
+        maxSizeBytes: Long? = null,
         includeHiddenDuplicates: Boolean = false,
         sort: String = "added_desc",
         randomSeed: Long? = null,
@@ -1470,6 +1474,22 @@ class LocalLibraryStore(private val database: Database) {
         }
         if (inShelf != null) {
             where.add(if (inShelf) "s.book_url is not null" else "s.book_url is null")
+        }
+        if (minWords != null && minWords > 0L) {
+            where.add("b.word_count >= ?")
+            params.add(minWords)
+        }
+        if (maxWords != null && maxWords > 0L) {
+            where.add("b.word_count <= ?")
+            params.add(maxWords)
+        }
+        if (minSizeBytes != null && minSizeBytes > 0L) {
+            where.add("b.file_size >= ?")
+            params.add(minSizeBytes)
+        }
+        if (maxSizeBytes != null && maxSizeBytes > 0L) {
+            where.add("b.file_size <= ?")
+            params.add(maxSizeBytes)
         }
 
         val whereClause = if (where.isEmpty()) "" else "where " + where.joinToString(" and ")
@@ -1983,6 +2003,252 @@ class LocalLibraryStore(private val database: Database) {
         db.prepareStatement("select count(*) from library_books where parse_status = 'failed' and file_size = 0").use { st ->
             st.executeQuery().use { rs -> if (rs.next()) rs.getLong(1) else 0L }
         }
+    }
+
+    /** 按关键词搜索单本本地书库书籍的章节标题（支持阅读器与书库书内目录检索）。 */
+    fun searchBookTocChapters(bookId: String, query: String, limit: Int): List<SearchHit> = database.withRead { db ->
+        val needle = query.trim()
+        if (needle.isEmpty() || limit <= 0) return@withRead emptyList()
+        val likeParam = "%${escapeLikeLiteral(needle.lowercase())}%"
+        db.prepareStatement(
+            """
+            select c.chapter_index, c.title, b.book_url, b.title, b.author, b.cover_key
+            from library_chapters c
+            join library_books b on b.id = c.book_id
+            where c.book_id = ? and lower(c.title) like ? escape '\'
+            order by c.chapter_index asc
+            limit ?
+            """.trimIndent(),
+        ).use { st ->
+            st.setString(1, bookId)
+            st.setString(2, likeParam)
+            st.setInt(3, limit)
+            st.executeQuery().use { rs ->
+                buildList {
+                    while (rs.next()) {
+                        val idx = rs.getInt(1)
+                        val bookUrl = rs.getString(3)
+                        add(
+                            SearchHit(
+                                kind = "toc",
+                                sourceId = LocalBookParser.LOC_BOOK_SOURCE_ID,
+                                bookUrl = bookUrl,
+                                bookName = rs.getString(4).orEmpty(),
+                                bookAuthor = rs.getString(5)?.takeIf { it.isNotBlank() },
+                                coverKey = rs.getString(6)?.takeIf { it.isNotBlank() },
+                                chapterIndex = idx,
+                                chapterTitle = rs.getString(2).orEmpty(),
+                                chapterUrl = "$bookUrl/chapter/$idx",
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    /** 书架全局目录搜索补充：覆盖已加入书架的独立本地书库书籍章节标题。 */
+    fun searchShelfLocalLibraryToc(query: String, limit: Int): List<SearchHit> = database.withRead { db ->
+        val needle = query.trim()
+        if (needle.isEmpty() || limit <= 0) return@withRead emptyList()
+        val likeParam = "%${escapeLikeLiteral(needle.lowercase())}%"
+        db.prepareStatement(
+            """
+            select c.chapter_index, c.title, b.book_url, b.title, b.author, b.cover_key
+            from library_chapters c
+            join library_books b on b.id = c.book_id
+            join book_shelf s on s.source_id = ? and s.book_url = b.book_url
+            where lower(c.title) like ? escape '\'
+            order by coalesce(s.last_read_at, 0) desc, c.chapter_index asc
+            limit ?
+            """.trimIndent(),
+        ).use { st ->
+            st.setString(1, LocalBookParser.LOC_BOOK_SOURCE_ID)
+            st.setString(2, likeParam)
+            st.setInt(3, limit)
+            st.executeQuery().use { rs ->
+                buildList {
+                    while (rs.next()) {
+                        val idx = rs.getInt(1)
+                        val bookUrl = rs.getString(3)
+                        add(
+                            SearchHit(
+                                kind = "toc",
+                                sourceId = LocalBookParser.LOC_BOOK_SOURCE_ID,
+                                bookUrl = bookUrl,
+                                bookName = rs.getString(4).orEmpty(),
+                                bookAuthor = rs.getString(5)?.takeIf { it.isNotBlank() },
+                                coverKey = rs.getString(6)?.takeIf { it.isNotBlank() },
+                                chapterIndex = idx,
+                                chapterTitle = rs.getString(2).orEmpty(),
+                                chapterUrl = "$bookUrl/chapter/$idx",
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun classifyAnomalyType(parseStatus: String, fileSize: Long, parseError: String): String = when {
+        parseStatus == "missing" -> "missing"
+        fileSize <= 0L -> "empty"
+        parseError.contains("超过配置上限") -> "oversized"
+        else -> "parse_failed"
+    }
+
+    /** 汇总并列出所有异常/失效书籍记录（文件缺失、0 字节空文件、超限文件、解析失败）。 */
+    fun listAnomalies(type: String = "all", limit: Int = 200): LocalLibraryAnomalyListResponse = database.withRead { db ->
+        val safeLimit = limit.coerceIn(1, 500)
+        val filterType = type.trim().lowercase()
+
+        var missingCount = 0L
+        var emptyCount = 0L
+        var oversizedCount = 0L
+        var parseFailedCount = 0L
+        val allRows = mutableListOf<LocalLibraryAnomalyItem>()
+
+        db.prepareStatement(
+            """
+            select b.id, b.title, b.format,
+                   coalesce((select f.relative_path from library_files f where f.book_id = b.id order by f.is_primary desc, f.id asc limit 1), '') as rel_path,
+                   b.file_size, b.parse_status, coalesce(b.parse_error, ''),
+                   case when s.book_url is not null then 1 else 0 end as in_shelf,
+                   b.updated_at
+            from library_books b
+            left join book_shelf s on s.source_id = ? and s.book_url = b.book_url
+            where b.parse_status in ('missing', 'failed')
+            order by case when b.parse_status = 'missing' then 0 else 1 end, b.updated_at desc
+            """.trimIndent(),
+        ).use { st ->
+            st.setString(1, LocalBookParser.LOC_BOOK_SOURCE_ID)
+            st.executeQuery().use { rs ->
+                while (rs.next()) {
+                    val parseStatus = rs.getString(6) ?: "failed"
+                    val fileSize = rs.getLong(5)
+                    val err = rs.getString(7) ?: ""
+                    val aType = classifyAnomalyType(parseStatus, fileSize, err)
+                    when (aType) {
+                        "missing" -> missingCount++
+                        "empty" -> emptyCount++
+                        "oversized" -> oversizedCount++
+                        else -> parseFailedCount++
+                    }
+                    if (allRows.size < safeLimit && (filterType == "all" || filterType.isEmpty() || filterType == aType || (filterType == "failed" && aType != "missing"))) {
+                        allRows.add(
+                            LocalLibraryAnomalyItem(
+                                bookId = rs.getString(1),
+                                title = rs.getString(2) ?: "",
+                                format = rs.getString(3) ?: "txt",
+                                relativePath = rs.getString(4) ?: "",
+                                fileSize = fileSize,
+                                parseStatus = parseStatus,
+                                anomalyType = aType,
+                                errorMessage = err,
+                                inBookshelf = rs.getInt(8) == 1,
+                                updatedAt = rs.getLong(9),
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+
+        val summary = LocalLibraryAnomalySummary(
+            missingCount = missingCount,
+            emptyCount = emptyCount,
+            oversizedCount = oversizedCount,
+            parseFailedCount = parseFailedCount,
+            totalCount = missingCount + emptyCount + oversizedCount + parseFailedCount,
+        )
+        LocalLibraryAnomalyListResponse(summary = summary, items = allRows)
+    }
+
+    /** 查询当前处于 `parse_status = 'missing'` 的书籍 ID（可选限定在指定 [bookIds] 子集内）。 */
+    fun listMissingBookIds(bookIds: List<String>? = null): List<String> = database.withRead { db ->
+        if (bookIds != null && bookIds.isEmpty()) return@withRead emptyList()
+        val sql = if (bookIds == null) {
+            "select id from library_books where parse_status = 'missing'"
+        } else {
+            val placeholders = bookIds.joinToString(",") { "?" }
+            "select id from library_books where parse_status = 'missing' and id in ($placeholders)"
+        }
+        db.prepareStatement(sql).use { st ->
+            bookIds?.forEachIndexed { idx, id -> st.setString(idx + 1, id) }
+            st.executeQuery().use { rs ->
+                buildList { while (rs.next()) add(rs.getString(1)) }
+            }
+        }
+    }
+
+    /**
+     * 仅从数据库清理已核实缺失原文件的失效书库索引记录（绝不删除磁盘原文件）。
+     * 返回 `(cleanedBooks, removedShelfRows)`。
+     */
+    fun deleteMissingBooksFromDb(bookIds: List<String>, removeFromShelf: Boolean = true): Pair<Int, Int> = database.withWrite { db ->
+        if (bookIds.isEmpty()) return@withWrite 0 to 0
+        val prevAutoCommit = db.autoCommit
+        db.autoCommit = false
+        var cleaned = 0
+        var removedShelf = 0
+        try {
+            for (bookId in bookIds.distinct()) {
+                val bookUrl = db.prepareStatement("select book_url from library_books where id = ? and parse_status = 'missing'").use { st ->
+                    st.setString(1, bookId)
+                    st.executeQuery().use { rs -> if (rs.next()) rs.getString(1) else null }
+                } ?: continue
+
+                db.prepareStatement("delete from library_chapters where book_id = ?").use { st ->
+                    st.setString(1, bookId)
+                    st.executeUpdate()
+                }
+                db.prepareStatement("delete from library_files where book_id = ?").use { st ->
+                    st.setString(1, bookId)
+                    st.executeUpdate()
+                }
+                db.prepareStatement("delete from library_duplicates where book_id = ?").use { st ->
+                    st.setString(1, bookId)
+                    st.executeUpdate()
+                }
+                db.prepareStatement("delete from library_scan_batch_items where book_id = ?").use { st ->
+                    st.setString(1, bookId)
+                    st.executeUpdate()
+                }
+                db.prepareStatement("delete from library_tasks where target_id = ? and task_type in ('parse_book', 'reparse_book')").use { st ->
+                    st.setString(1, bookId)
+                    st.executeUpdate()
+                }
+                if (ftsAvailable) {
+                    runCatching {
+                        db.prepareStatement("delete from library_books_fts where book_id = ?").use { st ->
+                            st.setString(1, bookId)
+                            st.executeUpdate()
+                        }
+                    }
+                }
+                val deletedBook = db.prepareStatement("delete from library_books where id = ? and parse_status = 'missing'").use { st ->
+                    st.setString(1, bookId)
+                    st.executeUpdate()
+                }
+                if (deletedBook > 0) {
+                    cleaned++
+                    if (removeFromShelf) {
+                        removedShelf += db.prepareStatement("delete from book_shelf where source_id = ? and book_url = ?").use { st ->
+                            st.setString(1, LocalBookParser.LOC_BOOK_SOURCE_ID)
+                            st.setString(2, bookUrl)
+                            st.executeUpdate()
+                        }
+                    }
+                }
+            }
+            db.commit()
+        } catch (t: Throwable) {
+            runCatching { db.rollback() }
+            throw t
+        } finally {
+            db.autoCommit = prevAutoCommit
+        }
+        cleaned to removedShelf
     }
 
     fun updateReadingProgress(bookId: String, chapterIndex: Int, chapterName: String?) = database.withWrite { db ->

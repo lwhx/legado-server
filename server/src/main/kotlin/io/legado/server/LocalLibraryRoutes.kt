@@ -48,6 +48,10 @@ fun Route.localLibraryRoutes(
                 readStatus = q["readStatus"],
                 favorite = q["favorite"]?.toBooleanStrictOrNull(),
                 inShelf = q["inShelf"]?.toBooleanStrictOrNull(),
+                minWords = q["minWords"]?.toLongOrNull(),
+                maxWords = q["maxWords"]?.toLongOrNull(),
+                minSizeBytes = q["minSizeBytes"]?.toLongOrNull(),
+                maxSizeBytes = q["maxSizeBytes"]?.toLongOrNull(),
                 includeHiddenDuplicates = q["includeHidden"]?.toBooleanStrictOrNull() ?: false,
                 sort = q["sort"] ?: "added_desc",
                 randomSeed = q["randomSeed"]?.toLongOrNull(),
@@ -134,6 +138,18 @@ fun Route.localLibraryRoutes(
             call.respond(report)
         }
 
+        // 5.2 分章正则只读试分章预览（不落库、不修改缓存与原文件）
+        post("/books/{id}/preview-toc") {
+            if (auth.requireSession(call, true) == null) return@post
+            val id = call.parameters["id"].orEmpty()
+            val req = runCatching { call.receive<LocalLibraryTocPreviewRequest>() }.getOrDefault(LocalLibraryTocPreviewRequest())
+            val preview = service.previewBookToc(id, req) ?: run {
+                call.respond(HttpStatusCode.NotFound, ApiError("not_found", "本地书籍不存在"))
+                return@post
+            }
+            call.respond(preview)
+        }
+
         // 6. 加入 / 移出书架
         post("/books/{id}/shelf") {
             if (auth.requireSession(call, true) == null) return@post
@@ -218,6 +234,23 @@ fun Route.localLibraryRoutes(
             if (auth.requireSession(call) == null) return@get
             val limit = call.request.queryParameters["limit"]?.toIntOrNull() ?: 100
             call.respond(service.store.listEmptyFailedFiles(limit))
+        }
+        get("/anomalies") {
+            if (auth.requireSession(call) == null) return@get
+            val type = call.request.queryParameters["type"] ?: "all"
+            val limit = call.request.queryParameters["limit"]?.toIntOrNull() ?: 200
+            call.respond(service.listAnomalies(type, limit))
+        }
+        post("/anomalies/cleanup-missing") {
+            if (auth.requireSession(call, true) == null) return@post
+            val req = runCatching { call.receive<LocalLibraryCleanupMissingRequest>() }
+                .getOrDefault(LocalLibraryCleanupMissingRequest())
+            val res = service.cleanupMissingRecords(req)
+            if (res.ok) {
+                call.respond(res)
+            } else {
+                call.respond(HttpStatusCode.Conflict, res)
+            }
         }
 
         // 12. 扫描与后台任务管理 + SSE 实时进度

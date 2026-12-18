@@ -1,11 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Icon } from './icons'
 import { toast } from './Toast'
+import { GlobalSearchModal } from './GlobalSearchModal'
+import type { ReaderTheme } from './readerSettings'
 import { LocalLibraryFolderTree } from './LocalLibraryFolderTree'
 import {
   formatBytes,
   formatWords,
   localLibraryApi,
+  type LocalLibraryAnomalyListResponse,
+  type LocalLibraryAnomalyType,
   type LocalLibraryBookDetail,
   type LocalLibraryBookItem,
   type LocalLibraryCategoryNode,
@@ -17,6 +21,7 @@ import {
   type LocalLibraryStatsResponse,
   type LocalLibrarySubdirsResponse,
   type LocalLibraryTaskItem,
+  type LocalLibraryTocPreviewResponse,
 } from './localLibraryApi'
 import {
   createProgressRefreshCoordinator,
@@ -26,22 +31,29 @@ import {
 } from './localLibraryProgress'
 import {
   LOCAL_LIBRARY_PAGE_SIZES,
+  TOC_REGEX_PRESETS,
+  WORD_RANGE_OPTIONS,
   buildLocalLibraryReaderHash,
   buildPageNumbers,
   clampPage,
+  hasActiveBrowseFilters,
   loadLocalLibraryBrowseState,
   loadOpenInNewTabPref,
   parseJumpPage,
   saveLocalLibraryBrowseState,
   saveOpenInNewTabPref,
+  wordRangeToBounds,
   type LocalLibraryFavoriteFilter,
+  type LocalLibraryInShelfFilter,
   type LocalLibrarySearchField,
   type LocalLibrarySubTab,
   type LocalLibraryViewMode,
+  type LocalLibraryWordRange,
 } from './localLibraryPagination'
 
 export type LocalLibraryPageProps = {
-  onReadBook: (book: LocalLibraryBookItem) => Promise<void> | void
+  onReadBook: (book: LocalLibraryBookItem, startChapterIndex?: number) => Promise<void> | void
+  theme?: ReaderTheme
 }
 
 type SubTab = LocalLibrarySubTab
@@ -51,7 +63,8 @@ const SORT_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
   { value: 'added_desc', label: '最近添加' },
   { value: 'last_read_desc', label: '最近阅读' },
   { value: 'mtime_desc', label: '文件修改时间' },
-  { value: 'size_desc', label: '文件大小' },
+  { value: 'size_desc', label: '文件从大到小' },
+  { value: 'size_asc', label: '文件从小到大' },
   { value: 'title_asc', label: '书名排序' },
   { value: 'author_asc', label: '作者排序' },
   { value: 'words_desc', label: '字数排序' },
@@ -86,6 +99,13 @@ const READ_STATUS_LABELS: Record<string, string> = {
   finished: '已读',
 }
 
+const ANOMALY_TYPE_LABELS: Record<string, string> = {
+  missing: '文件缺失',
+  empty: '0字节空文件',
+  oversized: '超出大小上限',
+  parse_failed: '解析失败',
+}
+
 const INTEGRITY_ISSUE_LABELS: Record<string, string> = {
   missing_chapter: '疑似缺章',
   duplicate_chapter: '重复章节',
@@ -101,6 +121,12 @@ const INTEGRITY_STATUS_LABELS: Record<string, string> = {
   uncheckable: '无法抽检',
   partial: '部分检查',
   issues: '发现异常',
+}
+
+function matchPresetValue(pattern: string): string {
+  const trimmed = pattern.trim()
+  const found = TOC_REGEX_PRESETS.find(p => p.pattern === trimmed)
+  return found ? found.id : '__custom__'
 }
 
 function nextRandomSeed(): number {
@@ -127,7 +153,7 @@ function formatTime(ts: number): string {
   }
 }
 
-export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
+export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPageProps) {
   const initialBrowse = useMemo(() => loadLocalLibraryBrowseState(), [])
   const [subTab, setSubTab] = useState<SubTab>(initialBrowse.subTab)
   const [viewMode, setViewMode] = useState<ViewMode>(initialBrowse.viewMode)
@@ -144,6 +170,8 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
   const [parseStatus, setParseStatus] = useState(initialBrowse.parseStatus)
   const [readStatus, setReadStatus] = useState(initialBrowse.readStatus)
   const [favoriteFilter, setFavoriteFilter] = useState<LocalLibraryFavoriteFilter>(initialBrowse.favoriteFilter)
+  const [inShelfFilter, setInShelfFilter] = useState<LocalLibraryInShelfFilter>(initialBrowse.inShelfFilter)
+  const [wordRange, setWordRange] = useState<LocalLibraryWordRange>(initialBrowse.wordRange)
   const [sort, setSort] = useState(initialBrowse.sort)
   const [randomSeed, setRandomSeed] = useState<number | null>(initialBrowse.randomSeed)
   const [page, setPage] = useState(initialBrowse.page)
@@ -169,13 +197,19 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
   const [batchEncoding, setBatchEncoding] = useState('')
   const [openingId, setOpeningId] = useState<string | null>(null)
 
-  // 任务、进度、统计、日志
+  // 任务、进度、统计、日志、异常治理
   const [progress, setProgress] = useState<LocalLibraryScanProgress | null>(null)
   const [stats, setStats] = useState<LocalLibraryStatsResponse | null>(null)
   const [tasks, setTasks] = useState<LocalLibraryTaskItem[]>([])
   const [logs, setLogs] = useState<LocalLibraryLogItem[]>([])
   const [showLogs, setShowLogs] = useState(false)
   const [scanSubDir, setScanSubDir] = useState('')
+  const [anomalies, setAnomalies] = useState<LocalLibraryAnomalyListResponse | null>(null)
+  const [anomalyFilter, setAnomalyFilter] = useState<'all' | LocalLibraryAnomalyType>('all')
+  const [loadingAnomalies, setLoadingAnomalies] = useState(false)
+  const [cleaningMissing, setCleaningMissing] = useState(false)
+  const [removeMissingFromShelf, setRemoveMissingFromShelf] = useState(true)
+  const anomalyPanelRef = useRef<HTMLDivElement | null>(null)
 
   // 重复书籍
   const [duplicates, setDuplicates] = useState<LocalLibraryDuplicateGroup[]>([])
@@ -186,7 +220,7 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
   const [savingSettings, setSavingSettings] = useState(false)
   const [unusedDays, setUnusedDays] = useState(30)
 
-  // 书籍详情 / 编辑 / 完整性检测弹窗
+  // 书籍详情 / 编辑 / 完整性检测 / 试分章预览 / 书内搜索弹窗
   const [detailModal, setDetailModal] = useState<LocalLibraryBookDetail | null>(null)
   const [editTitle, setEditTitle] = useState('')
   const [editAuthor, setEditAuthor] = useState('')
@@ -198,7 +232,26 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
   const [savingEdit, setSavingEdit] = useState(false)
   const [integrityReport, setIntegrityReport] = useState<LocalLibraryIntegrityReport | null>(null)
   const [checkingIntegrity, setCheckingIntegrity] = useState(false)
+  const [tocPreview, setTocPreview] = useState<LocalLibraryTocPreviewResponse | null>(null)
+  const [previewingToc, setPreviewingToc] = useState(false)
+  const [searchBookModal, setSearchBookModal] = useState<LocalLibraryBookItem | null>(null)
   const coverInputRef = useRef<HTMLInputElement | null>(null)
+
+  const filtersActive = useMemo(
+    () =>
+      hasActiveBrowseFilters({
+        keyword,
+        category,
+        selectedFolder,
+        format,
+        parseStatus,
+        readStatus,
+        favoriteFilter,
+        inShelfFilter,
+        wordRange,
+      }),
+    [keyword, category, selectedFolder, format, parseStatus, readStatus, favoriteFilter, inShelfFilter, wordRange],
+  )
 
   // 持久化当前标签、筛选条件、排序与页码，确保从阅读器返回或刷新后原地恢复
   useEffect(() => {
@@ -214,6 +267,8 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
       parseStatus,
       readStatus,
       favoriteFilter,
+      inShelfFilter,
+      wordRange,
       sort,
       randomSeed,
       page,
@@ -232,6 +287,8 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
     parseStatus,
     readStatus,
     favoriteFilter,
+    inShelfFilter,
+    wordRange,
     sort,
     randomSeed,
     page,
@@ -260,6 +317,7 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
     const silent = Boolean(opts?.silent)
     if (!silent) setLoadingBooks(true)
     try {
+      const wordBounds = wordRangeToBounds(wordRange)
       const res = await localLibraryApi.listBooks({
         q: keyword || undefined,
         field: searchField,
@@ -269,6 +327,9 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
         parseStatus,
         readStatus,
         favorite: favoriteFilter === 'all' ? undefined : favoriteFilter === 'true',
+        inShelf: inShelfFilter === 'all' ? undefined : inShelfFilter === 'true',
+        minWords: wordBounds.minWords,
+        maxWords: wordBounds.maxWords,
         sort,
         randomSeed: sort === 'random' ? (randomSeed ?? undefined) : undefined,
         page,
@@ -294,7 +355,7 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
     } finally {
       if (!silent) setLoadingBooks(false)
     }
-  }, [keyword, searchField, category, selectedFolder, format, parseStatus, readStatus, favoriteFilter, sort, randomSeed, page, pageSize])
+  }, [keyword, searchField, category, selectedFolder, format, parseStatus, readStatus, favoriteFilter, inShelfFilter, wordRange, sort, randomSeed, page, pageSize])
 
   const loadCategoriesAndSubdirs = useCallback(async () => {
     try {
@@ -326,6 +387,21 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
       }
     }
   }, [])
+
+  const loadAnomalies = useCallback(async (filterType: 'all' | LocalLibraryAnomalyType = anomalyFilter, opts?: { silent?: boolean }) => {
+    const silent = Boolean(opts?.silent)
+    if (!silent) setLoadingAnomalies(true)
+    try {
+      const resp = await localLibraryApi.listAnomalies(filterType, 200)
+      setAnomalies(resp)
+    } catch (err) {
+      if (!silent) {
+        toast.error(err instanceof Error ? err.message : '加载异常清单失败')
+      }
+    } finally {
+      if (!silent) setLoadingAnomalies(false)
+    }
+  }, [anomalyFilter])
 
   const loadLogs = useCallback(async () => {
     try {
@@ -378,8 +454,11 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
       if (subTab === 'tasks' || subTab === 'settings') {
         void loadStatsAndTasks({ silent: true })
       }
+      if (subTab === 'tasks') {
+        void loadAnomalies(anomalyFilter, { silent: true })
+      }
     }
-  }, [loadBooks, loadCategoriesAndSubdirs, loadStatsAndTasks, subTab])
+  }, [loadBooks, loadCategoriesAndSubdirs, loadStatsAndTasks, loadAnomalies, anomalyFilter, subTab])
 
   // 订阅 SSE 实时扫描进度：分批入库后节流刷新书籍/目录/计数，结束回到 idle 时补做一次最终刷新
   useEffect(() => {
@@ -413,9 +492,11 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
   useEffect(() => {
     if (subTab === 'tasks') {
       void loadStatsAndTasks()
+      void loadAnomalies(anomalyFilter)
       if (showLogs) void loadLogs()
       const timer = setInterval(() => {
-        void loadStatsAndTasks()
+        void loadStatsAndTasks({ silent: true })
+        void loadAnomalies(anomalyFilter, { silent: true })
         if (showLogs) void loadLogs()
       }, 4000)
       return () => clearInterval(timer)
@@ -428,12 +509,27 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
       void loadStatsAndTasks()
     }
     return undefined
-  }, [subTab, showLogs, loadStatsAndTasks, loadLogs, loadDuplicates, loadSettings])
+  }, [subTab, showLogs, anomalyFilter, loadStatsAndTasks, loadAnomalies, loadLogs, loadDuplicates, loadSettings])
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault()
     setPage(1)
     setKeyword(searchInput.trim())
+  }
+
+  const handleResetFilters = () => {
+    setSearchInput('')
+    setKeyword('')
+    setSearchField('all')
+    setCategory('')
+    setSelectedFolder('')
+    setFormat('all')
+    setParseStatus('all')
+    setReadStatus('all')
+    setFavoriteFilter('all')
+    setInShelfFilter('all')
+    setWordRange('all')
+    setPage(1)
   }
 
   const handleSortChange = (nextSort: string) => {
@@ -487,19 +583,55 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
                 : await localLibraryApi.retryFailed()
       toast.success(res.message || '操作已执行')
       void loadStatsAndTasks()
+      if (subTab === 'tasks') void loadAnomalies(anomalyFilter, { silent: true })
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '任务控制失败')
     }
   }
 
-  const handleOpenBook = async (book: LocalLibraryBookItem) => {
+  const handleCleanupMissing = async (bookIds?: string[]) => {
+    const targetDesc = bookIds && bookIds.length === 1 ? '这条文件缺失的失效索引记录' : '全部确认已缺失的失效索引记录'
+    const shelfHint = removeMissingFromShelf ? '（同时移除书架上指向该失效书的孤立条目）' : '（保留书架条目不变）'
+    if (
+      !confirm(
+        `确定清理${targetDesc}吗？${shelfHint}\n\n安全说明：此操作仅清理数据库中的失效索引记录与可重建缓存，绝不删除或修改 /books 磁盘上的任何原始文件；若磁盘文件已重新出现会自动跳过。`,
+      )
+    ) {
+      return
+    }
+    setCleaningMissing(true)
+    try {
+      const res = await localLibraryApi.cleanupMissing({
+        bookIds,
+        removeFromShelf: removeMissingFromShelf,
+      })
+      toast.success(res.message || '清理完成')
+      void loadAnomalies(anomalyFilter)
+      void loadStatsAndTasks({ silent: true })
+      void loadBooks({ silent: true })
+      void loadCategoriesAndSubdirs()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '清理失效记录失败')
+    } finally {
+      setCleaningMissing(false)
+    }
+  }
+
+  const jumpToAnomalies = (filter: 'all' | LocalLibraryAnomalyType) => {
+    setAnomalyFilter(filter)
+    if (typeof window !== 'undefined' && anomalyPanelRef.current && typeof anomalyPanelRef.current.scrollIntoView === 'function') {
+      anomalyPanelRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    }
+  }
+
+  const handleOpenBook = async (book: LocalLibraryBookItem, startChapterIndex?: number) => {
     if (book.parseStatus === 'missing') {
       toast.error('原始文件已缺失，无法阅读')
       return
     }
     setOpeningId(book.id)
     try {
-      await onReadBook(book)
+      await onReadBook(book, startChapterIndex)
     } finally {
       setOpeningId(null)
     }
@@ -562,11 +694,12 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
     }
   }
 
-  const openDetailModal = async (book: LocalLibraryBookItem) => {
+  const openDetailModalById = async (bookId: string) => {
     try {
-      const detail = await localLibraryApi.getBookDetail(book.id)
+      const detail = await localLibraryApi.getBookDetail(bookId)
       setDetailModal(detail)
       setIntegrityReport(null)
+      setTocPreview(null)
       setEditTitle(detail.book.title)
       setEditAuthor(detail.book.author)
       setEditCategory(detail.book.category)
@@ -576,6 +709,30 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
       setEditRegex(detail.book.customTocRegex ?? '')
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '获取详情失败')
+    }
+  }
+
+  const openDetailModal = (book: LocalLibraryBookItem) => openDetailModalById(book.id)
+
+  const handlePreviewToc = async () => {
+    if (!detailModal) return
+    setPreviewingToc(true)
+    try {
+      const preview = await localLibraryApi.previewBookToc(detailModal.book.id, {
+        encoding: editEncoding || 'auto',
+        customTocRegex: editRegex,
+        maxChapters: 30,
+      })
+      setTocPreview(preview)
+      if (!preview.ok) {
+        toast.error(preview.errorMessage || '试分章预览失败')
+      } else {
+        toast.success(`试分章预览完成：共识别 ${preview.totalChapters} 章（未修改数据库与原文件）`)
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '试分章预览失败')
+    } finally {
+      setPreviewingToc(false)
     }
   }
 
@@ -852,6 +1009,18 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
                 <option value="false">未收藏</option>
               </select>
 
+              <select aria-label="书架状态" value={inShelfFilter} onChange={e => { setInShelfFilter(e.target.value as LocalLibraryInShelfFilter); setPage(1) }}>
+                <option value="all">全部书架状态</option>
+                <option value="true">已加书架</option>
+                <option value="false">未加书架</option>
+              </select>
+
+              <select aria-label="字数规模" value={wordRange} onChange={e => { setWordRange(e.target.value as LocalLibraryWordRange); setPage(1) }}>
+                {WORD_RANGE_OPTIONS.map(opt => (
+                  <option key={opt.value} value={opt.value}>{opt.label}</option>
+                ))}
+              </select>
+
               <select aria-label="排序方式" value={sort} onChange={e => handleSortChange(e.target.value)}>
                 {SORT_OPTIONS.map(opt => (
                   <option key={opt.value} value={opt.value}>{opt.label}</option>
@@ -861,6 +1030,12 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
               {sort === 'random' && (
                 <button type="button" className="btn-ghost-sm" onClick={handleShuffleRandom}>
                   换一批
+                </button>
+              )}
+
+              {filtersActive && (
+                <button type="button" className="btn-ghost-sm" onClick={handleResetFilters}>
+                  重置筛选
                 </button>
               )}
 
@@ -983,9 +1158,15 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
               ) : books.length === 0 ? (
                 <div className="local-lib-empty">
                   <p>当前条件下暂无本地小说。</p>
-                  <p className="muted-tip">
-                    请将 TXT / EPUB 小说文件挂载到容器 <code>/books</code> 目录后点击右上角「增量扫描」。
-                  </p>
+                  {filtersActive ? (
+                    <button type="button" className="btn-ghost-sm" onClick={handleResetFilters}>
+                      重置所有筛选条件
+                    </button>
+                  ) : (
+                    <p className="muted-tip">
+                      请将 TXT / EPUB 小说文件挂载到容器 <code>/books</code> 目录后点击右上角「增量扫描」。
+                    </p>
+                  )}
                 </div>
               ) : viewMode === 'grid' ? (
                 <div className="local-lib-grid">
@@ -1069,6 +1250,17 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
                               >
                                 新标签↗
                               </a>
+                            )}
+                            {!isMissing && (
+                              <button
+                                type="button"
+                                className="btn-ghost-xs"
+                                title="搜索本书正文与目录"
+                                aria-label={`书内搜索 ${book.title}`}
+                                onClick={() => setSearchBookModal(book)}
+                              >
+                                搜书
+                              </button>
                             )}
                             <button type="button" className="btn-ghost-xs" onClick={() => void handleToggleShelf(book)}>
                               {book.inBookshelf ? '移出书架' : '加书架'}
@@ -1156,6 +1348,17 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
                                 >
                                   新标签↗
                                 </a>
+                              )}
+                              {!isMissing && (
+                                <button
+                                  type="button"
+                                  className="btn-ghost-xs"
+                                  title="搜索本书正文与目录"
+                                  aria-label={`书内搜索 ${book.title}`}
+                                  onClick={() => setSearchBookModal(book)}
+                                >
+                                  搜书
+                                </button>
                               )}
                               <button type="button" className="btn-ghost-xs" onClick={() => void handleToggleShelf(book)}>
                                 {book.inBookshelf ? '移出书架' : '加书架'}
@@ -1302,8 +1505,26 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
             <div className="local-lib-stats-grid">
               <div className="stat-card"><label>小说总数</label><strong>{stats.totalBooks}</strong><span>TXT {stats.txtCount} / EPUB {stats.epubCount}</span></div>
               <div className="stat-card"><label>原始小说容量</label><strong>{formatBytes(stats.totalOriginalBytes)}</strong><span>只读引用零复制</span></div>
-              <div className="stat-card"><label>解析状态</label><strong>已解析 {stats.parsedCount}</strong><span>待解析 {stats.pendingCount} / 失败 {stats.failedCount}</span></div>
-              <div className="stat-card"><label>重复 / 缺失</label><strong>重复 {stats.duplicateCount}</strong><span>文件缺失 {stats.missingCount}</span></div>
+              <div className="stat-card">
+                <label>解析状态</label>
+                <strong>已解析 {stats.parsedCount}</strong>
+                <span>待解析 {stats.pendingCount} / 失败 {stats.failedCount}</span>
+                {stats.failedCount > 0 && (
+                  <button type="button" className="stat-card-link" onClick={() => jumpToAnomalies('parse_failed')}>
+                    查看失败记录 ↓
+                  </button>
+                )}
+              </div>
+              <div className="stat-card">
+                <label>重复 / 缺失</label>
+                <strong>重复 {stats.duplicateCount}</strong>
+                <span>文件缺失 {stats.missingCount}</span>
+                {stats.missingCount > 0 && (
+                  <button type="button" className="stat-card-link" onClick={() => jumpToAnomalies('missing')}>
+                    去清理失效记录 ↓
+                  </button>
+                )}
+              </div>
               <div className="stat-card"><label>阅读进度</label><strong>已读/在读 {stats.readCount}</strong><span>未读 {stats.unreadCount} / 书架 {stats.inShelfCount}</span></div>
               <div className="stat-card"><label>数据库 & 缓存</label><strong>DB {formatBytes(stats.databaseBytes)}</strong><span>EPUB缓存 {formatBytes(stats.epubCacheBytes)} / 封面 {formatBytes(stats.coverCacheBytes)}</span></div>
               <div className="stat-card">
@@ -1319,37 +1540,137 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
             </div>
           )}
 
-          {/* 0 字节超时空文件单独清单 */}
-          {stats && (stats.emptyFiles?.length ?? 0) > 0 && (
-            <div className="local-lib-panel">
-              <div className="panel-header-row">
-                <h3>空文件超时清单（{stats.emptyFileCount ?? stats.emptyFiles?.length ?? 0} 个 0 字节文件，恢复内容后可重试）</h3>
-                <button type="button" className="btn-ghost-sm" onClick={() => void handleTaskControl('retry')}>
-                  重试已恢复文件
+          {/* 异常与失效记录治理面板（缺失文件仅清理数据库索引与缓存，绝不删除磁盘原文件） */}
+          <div className="local-lib-panel" ref={anomalyPanelRef}>
+            <div className="panel-header-row">
+              <h3>异常与失效记录治理（仅操作索引，绝不删除磁盘原文件）</h3>
+              <div className="local-lib-control-row">
+                <button type="button" className="btn-ghost-sm" onClick={() => void loadAnomalies(anomalyFilter)}>
+                  刷新异常
+                </button>
+                {((anomalies?.summary.emptyCount ?? 0) + (anomalies?.summary.oversizedCount ?? 0) + (anomalies?.summary.parseFailedCount ?? 0)) > 0 && (
+                  <button type="button" className="btn-ghost-sm" onClick={() => void handleTaskControl('retry')}>
+                    重试全部失败
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn-danger-sm"
+                  disabled={cleaningMissing || (anomalies?.summary.missingCount ?? stats?.missingCount ?? 0) === 0}
+                  onClick={() => void handleCleanupMissing()}
+                >
+                  {cleaningMissing
+                    ? '清理中...'
+                    : `清理全部失效记录 (${anomalies?.summary.missingCount ?? stats?.missingCount ?? 0})`}
                 </button>
               </div>
+            </div>
+
+            <div className="anomaly-filter-pills" role="group" aria-label="异常类型筛选">
+              <button
+                type="button"
+                className={anomalyFilter === 'all' ? 'active' : ''}
+                onClick={() => setAnomalyFilter('all')}
+              >
+                全部 ({anomalies?.summary.totalCount ?? ((stats?.missingCount ?? 0) + (stats?.failedCount ?? 0))})
+              </button>
+              <button
+                type="button"
+                className={anomalyFilter === 'missing' ? 'active' : ''}
+                onClick={() => setAnomalyFilter('missing')}
+              >
+                文件缺失 ({anomalies?.summary.missingCount ?? stats?.missingCount ?? 0})
+              </button>
+              <button
+                type="button"
+                className={anomalyFilter === 'empty' ? 'active' : ''}
+                onClick={() => setAnomalyFilter('empty')}
+              >
+                0字节空文件 ({anomalies?.summary.emptyCount ?? stats?.emptyFileCount ?? 0})
+              </button>
+              <button
+                type="button"
+                className={anomalyFilter === 'oversized' ? 'active' : ''}
+                onClick={() => setAnomalyFilter('oversized')}
+              >
+                超出大小上限 ({anomalies?.summary.oversizedCount ?? 0})
+              </button>
+              <button
+                type="button"
+                className={anomalyFilter === 'parse_failed' ? 'active' : ''}
+                onClick={() => setAnomalyFilter('parse_failed')}
+              >
+                解析失败 ({anomalies?.summary.parseFailedCount ?? 0})
+              </button>
+            </div>
+
+            <div className="anomaly-cleanup-options">
+              <label className="setting-check">
+                <input
+                  type="checkbox"
+                  checked={removeMissingFromShelf}
+                  onChange={e => setRemoveMissingFromShelf(e.target.checked)}
+                />
+                <span>清理文件缺失记录时同步移出书架孤立条目</span>
+              </label>
+              <span className="muted-tip">清理前会实时复核挂载目录与磁盘状态：若文件已恢复会自动跳过，原文件永不被触碰。</span>
+            </div>
+
+            {loadingAnomalies && !anomalies ? (
+              <p className="muted-tip">正在加载异常清单...</p>
+            ) : !anomalies || anomalies.items.length === 0 ? (
+              <p className="muted-tip">当前筛选条件下无异常或失效记录。</p>
+            ) : (
               <div className="local-lib-list-table-wrap">
                 <table className="local-lib-list-table">
                   <thead>
                     <tr>
-                      <th>文件路径</th>
+                      <th>书名 / 格式</th>
+                      <th>异常类型</th>
+                      <th>相对路径</th>
                       <th>状态说明</th>
                       <th>更新时间</th>
+                      <th>操作</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {(stats.emptyFiles ?? []).map(ef => (
-                      <tr key={ef.bookId}>
-                        <td className="path-cell">{ef.relativePath || ef.fileName}</td>
-                        <td className="error-cell">{ef.errorMessage}</td>
-                        <td>{formatTime(ef.updatedAt)}</td>
+                    {anomalies.items.map(item => (
+                      <tr key={item.bookId}>
+                        <td>
+                          {item.title}
+                          <span className="local-lib-cat-tag">{item.format.toUpperCase()}</span>
+                          {item.inBookshelf && <span className="local-lib-cat-tag">在书架</span>}
+                        </td>
+                        <td>
+                          <span className={`anomaly-badge type-${item.anomalyType}`}>
+                            {ANOMALY_TYPE_LABELS[item.anomalyType] || item.anomalyType}
+                          </span>
+                        </td>
+                        <td className="path-cell">{item.relativePath || '-'}</td>
+                        <td className="error-cell">{item.errorMessage || (item.anomalyType === 'missing' ? '磁盘原文件已消失' : '-')}</td>
+                        <td>{formatTime(item.updatedAt)}</td>
+                        <td className="local-lib-row-actions">
+                          {item.anomalyType === 'missing' && (
+                            <button
+                              type="button"
+                              className="btn-danger-xs"
+                              disabled={cleaningMissing}
+                              onClick={() => void handleCleanupMissing([item.bookId])}
+                            >
+                              清理记录
+                            </button>
+                          )}
+                          <button type="button" className="btn-ghost-xs" onClick={() => void openDetailModalById(item.bookId)}>
+                            详情
+                          </button>
+                        </td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
-            </div>
-          )}
+            )}
+          </div>
 
           {/* 后台任务列表 */}
           <div className="local-lib-panel">
@@ -1603,7 +1924,29 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
 
               <label className="setting-field setting-field-wide">
                 <span>默认自定义章节正则（留空使用内置智能规则）</span>
-                <input type="text" value={settings.customTocRegex} onChange={e => setSettings({ ...settings, customTocRegex: e.target.value })} placeholder="例如：^第[0-9一二三四五六七八九十百千万]+[章回].*" />
+                <div className="modal-regex-row">
+                  <select
+                    aria-label="默认分章正则模板"
+                    value={matchPresetValue(settings.customTocRegex)}
+                    onChange={e => {
+                      const preset = TOC_REGEX_PRESETS.find(p => p.id === e.target.value)
+                      if (preset) {
+                        setSettings({ ...settings, customTocRegex: preset.pattern })
+                      }
+                    }}
+                  >
+                    {TOC_REGEX_PRESETS.map(p => (
+                      <option key={p.id} value={p.id}>{p.label}</option>
+                    ))}
+                    <option value="__custom__">自定义正则</option>
+                  </select>
+                  <input
+                    type="text"
+                    value={settings.customTocRegex}
+                    onChange={e => setSettings({ ...settings, customTocRegex: e.target.value })}
+                    placeholder="例如：^第[0-9一二三四五六七八九十百千万]+[章回].*"
+                  />
+                </div>
               </label>
             </div>
 
@@ -1639,7 +1982,7 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
         </div>
       )}
 
-      {/* ==================== 单书详情 / 编辑 / 重析 / 完整性检测弹窗 ==================== */}
+      {/* ==================== 单书详情 / 编辑 / 重析 / 试分章预览 / 完整性检测弹窗 ==================== */}
       {detailModal && (
         <div className="local-lib-modal-backdrop" onClick={() => setDetailModal(null)}>
           <div className="local-lib-modal" onClick={e => e.stopPropagation()}>
@@ -1665,16 +2008,92 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
                   <label>版本标签 <input type="text" value={editVersionTag} onChange={e => setEditVersionTag(e.target.value)} placeholder="如：精校版" /></label>
                   <label>
                     文件编码（当前：{detailModal.book.encoding || '未识别'} · {detailModal.book.manualEncoding ? '手动指定' : '自动识别'}）
-                    <select value={editEncoding} onChange={e => setEditEncoding(e.target.value)}>
+                    <select value={editEncoding} onChange={e => { setEditEncoding(e.target.value); setTocPreview(null) }}>
                       {ENCODING_OPTIONS.map(opt => (
                         <option key={opt.value} value={opt.value}>{opt.label}</option>
                       ))}
                     </select>
                   </label>
-                  <label>自定义章节正则 <input type="text" value={editRegex} onChange={e => setEditRegex(e.target.value)} placeholder="留空使用默认规则" /></label>
+                  <label>
+                    分章正则模板
+                    <select
+                      aria-label="分章正则模板"
+                      value={matchPresetValue(editRegex)}
+                      onChange={e => {
+                        const preset = TOC_REGEX_PRESETS.find(p => p.id === e.target.value)
+                        if (preset) {
+                          setEditRegex(preset.pattern)
+                          setTocPreview(null)
+                        }
+                      }}
+                    >
+                      {TOC_REGEX_PRESETS.map(p => (
+                        <option key={p.id} value={p.id}>{p.label}</option>
+                      ))}
+                      <option value="__custom__">自定义正则</option>
+                    </select>
+                  </label>
+                  <label>
+                    自定义章节正则
+                    <div className="modal-regex-row">
+                      <input
+                        type="text"
+                        value={editRegex}
+                        onChange={e => { setEditRegex(e.target.value); setTocPreview(null) }}
+                        placeholder="留空使用默认规则"
+                      />
+                      <button
+                        type="button"
+                        className="btn-ghost-sm"
+                        disabled={previewingToc || detailModal.book.parseStatus === 'missing'}
+                        onClick={() => void handlePreviewToc()}
+                      >
+                        {previewingToc ? '试分章中...' : '试分章预览'}
+                      </button>
+                    </div>
+                  </label>
                   <label>简介 <textarea rows={3} value={editIntro} onChange={e => setEditIntro(e.target.value)} /></label>
                 </div>
               </div>
+
+              {tocPreview && (
+                <div className="modal-toc-preview">
+                  {!tocPreview.ok ? (
+                    <div className="parse-error-banner">
+                      {tocPreview.errorMessage || '试分章预览失败'}
+                    </div>
+                  ) : (
+                    <>
+                      <div className="toc-preview-summary">
+                        <span>
+                          <strong>只读试分章结果：</strong>
+                          共识别 <strong>{tocPreview.totalChapters}</strong> 章 · 总字数 {formatWords(tocPreview.totalWordCount)} · 编码 {tocPreview.detectedEncoding || '-'}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn-primary-xs"
+                          onClick={() => void handleReparseFromModal(false)}
+                        >
+                          应用规则并重析
+                        </button>
+                      </div>
+                      <div className="muted-tip">
+                        以下为前 {tocPreview.previewChapters.length} 章只读试解析结果，尚未修改数据库索引、缓存或原文件。
+                      </div>
+                      <ol className="toc-preview-list">
+                        {tocPreview.previewChapters.map(ch => (
+                          <li key={ch.index} className="toc-preview-item">
+                            <span className="toc-preview-title">
+                              {ch.index + 1}. {ch.title}
+                            </span>
+                            <span className="toc-preview-words">{formatWords(ch.wordCount)}</span>
+                          </li>
+                        ))}
+                      </ol>
+                    </>
+                  )}
+                </div>
+              )}
 
               <div className="modal-files-info">
                 <h4>关联原始文件（只读）</h4>
@@ -1736,6 +2155,19 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
               <button type="button" className="btn-ghost-sm" disabled={checkingIntegrity} onClick={() => void handleCheckIntegrity()}>
                 {checkingIntegrity ? '检测中...' : '完整性检测'}
               </button>
+              {detailModal.book.parseStatus !== 'missing' && (
+                <button
+                  type="button"
+                  className="btn-ghost-sm"
+                  onClick={() => {
+                    const target = detailModal.book
+                    setDetailModal(null)
+                    setSearchBookModal(target)
+                  }}
+                >
+                  书内搜索
+                </button>
+              )}
               <button type="button" className="btn-ghost-sm" onClick={() => void handleClearProgressFromModal()}>清空阅读记录</button>
               {detailModal.book.parseStatus !== 'missing' && (
                 <a
@@ -1759,6 +2191,21 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
             </div>
           </div>
         </div>
+      )}
+
+      {/* ==================== 书内全文与目录搜索弹窗（复用 GlobalSearchModal） ==================== */}
+      {searchBookModal && (
+        <GlobalSearchModal
+          theme={theme}
+          modes={['content', 'toc']}
+          scope={{ sourceId: searchBookModal.sourceId, bookUrl: searchBookModal.bookUrl }}
+          onClose={() => setSearchBookModal(null)}
+          onPick={hit => {
+            const targetBook = searchBookModal
+            setSearchBookModal(null)
+            void handleOpenBook(targetBook, typeof hit.chapterIndex === 'number' ? hit.chapterIndex : undefined)
+          }}
+        />
       )}
     </section>
   )

@@ -602,18 +602,36 @@ object LocalLibraryParser {
         return result
     }
 
+    data class BookContentSearchMatch(
+        val chapterIndex: Int,
+        val chapterTitle: String,
+        val snippet: String,
+    )
+
     /**
      * 根据字节偏移量从原始 TXT 文件流式分块读取完整章节正文。
      * 绝不做 16MB 静默截断，使用流式 [CharsetDecoder] 处理任意跨块多字节字符边界，保证正文 100% 完整。
      */
     fun readTxtChapter(file: Path, startOffset: Long, endOffset: Long, encoding: String): String {
         val fileSize = Files.size(file)
+        val charset = resolveCharset(encoding.ifBlank { "UTF-8" })
+        FileChannel.open(file, StandardOpenOption.READ).use { channel ->
+            return readTxtChapterFromChannel(channel, fileSize, startOffset, endOffset, charset)
+        }
+    }
+
+    private fun readTxtChapterFromChannel(
+        channel: FileChannel,
+        fileSize: Long,
+        startOffset: Long,
+        endOffset: Long,
+        charset: Charset,
+    ): String {
         val safeStart = startOffset.coerceIn(0L, fileSize)
         val safeEnd = endOffset.coerceIn(safeStart, fileSize)
         val totalBytes = safeEnd - safeStart
         if (totalBytes <= 0L) return ""
 
-        val charset = resolveCharset(encoding.ifBlank { "UTF-8" })
         val decoder = charset.newDecoder()
             .onMalformedInput(CodingErrorAction.REPLACE)
             .onUnmappableCharacter(CodingErrorAction.REPLACE)
@@ -623,46 +641,135 @@ object LocalLibraryParser {
         val charBuf = CharBuffer.allocate(bufSize.coerceAtMost(262144))
         val sb = StringBuilder(totalBytes.coerceAtMost(64L * 1024 * 1024).toInt())
 
-        FileChannel.open(file, StandardOpenOption.READ).use { channel ->
-            channel.position(safeStart)
-            var remaining = totalBytes
-            while (remaining > 0L) {
-                val maxRead = remaining.coerceAtMost(byteBuf.remaining().toLong()).toInt()
-                val oldLimit = byteBuf.limit()
-                byteBuf.limit(byteBuf.position() + maxRead)
-                val read = channel.read(byteBuf)
-                byteBuf.limit(oldLimit)
-                if (read <= 0) break
-                remaining -= read
+        channel.position(safeStart)
+        var remaining = totalBytes
+        while (remaining > 0L) {
+            val maxRead = remaining.coerceAtMost(byteBuf.remaining().toLong()).toInt()
+            val oldLimit = byteBuf.limit()
+            byteBuf.limit(byteBuf.position() + maxRead)
+            val read = channel.read(byteBuf)
+            byteBuf.limit(oldLimit)
+            if (read <= 0) break
+            remaining -= read
 
-                byteBuf.flip()
-                val isLast = remaining == 0L
-                while (true) {
-                    val res = decoder.decode(byteBuf, charBuf, isLast)
-                    charBuf.flip()
-                    sb.append(charBuf)
-                    charBuf.clear()
-                    if (res.isUnderflow) break
-                }
-                byteBuf.compact()
-            }
-            // Flush decoder tail
             byteBuf.flip()
-            if (byteBuf.hasRemaining()) {
-                decoder.decode(byteBuf, charBuf, true)
-                charBuf.flip()
-                sb.append(charBuf)
-                charBuf.clear()
-            }
+            val isLast = remaining == 0L
             while (true) {
-                val res = decoder.flush(charBuf)
+                val res = decoder.decode(byteBuf, charBuf, isLast)
                 charBuf.flip()
                 sb.append(charBuf)
                 charBuf.clear()
                 if (res.isUnderflow) break
             }
+            byteBuf.compact()
+        }
+        // Flush decoder tail
+        byteBuf.flip()
+        if (byteBuf.hasRemaining()) {
+            decoder.decode(byteBuf, charBuf, true)
+            charBuf.flip()
+            sb.append(charBuf)
+            charBuf.clear()
+        }
+        while (true) {
+            val res = decoder.flush(charBuf)
+            charBuf.flip()
+            sb.append(charBuf)
+            charBuf.clear()
+            if (res.isUnderflow) break
         }
         return sb.toString().replace("\r\n", "\n").replace("\r", "\n").trim()
+    }
+
+    /**
+     * 只读流式搜索 TXT 书籍全文（单次打开 FileChannel 按章节偏移顺序扫描，命满 [maxHits] 即早停）。
+     */
+    fun searchTxtBookChapters(
+        file: Path,
+        encoding: String,
+        chapters: List<LocalLibraryStore.StoredChapter>,
+        query: String,
+        maxHits: Int,
+    ): List<BookContentSearchMatch> {
+        val needle = query.trim()
+        if (needle.isEmpty() || chapters.isEmpty() || maxHits <= 0) return emptyList()
+        val fileSize = Files.size(file)
+        val defaultEncoding = encoding.ifBlank { "UTF-8" }
+        val defaultCharset = resolveCharset(defaultEncoding)
+        val hits = mutableListOf<BookContentSearchMatch>()
+        FileChannel.open(file, StandardOpenOption.READ).use { channel ->
+            for (ch in chapters) {
+                if (hits.size >= maxHits) break
+                val chCharset = if (ch.encoding.isNullOrBlank() || ch.encoding.equals(defaultEncoding, ignoreCase = true)) {
+                    defaultCharset
+                } else {
+                    resolveCharset(ch.encoding)
+                }
+                val text = readTxtChapterFromChannel(channel, fileSize, ch.startOffset, ch.endOffset, chCharset)
+                if (text.contains(needle, ignoreCase = true)) {
+                    hits.add(BookContentSearchMatch(ch.chapterIndex, ch.title, buildSearchSnippet(text, needle)))
+                }
+            }
+        }
+        return hits
+    }
+
+    /**
+     * 只读搜索 EPUB 书籍全文：优先命中有效章节文本缓存，未缓存章节单次打开 ZipFile 在内存中提取纯文本（绝不写盘）。
+     */
+    fun searchEpubBookChapters(
+        file: Path,
+        epubCacheDir: Path,
+        expectedVersion: Int,
+        chapters: List<LocalLibraryStore.StoredChapter>,
+        query: String,
+        maxHits: Int,
+    ): List<BookContentSearchMatch> {
+        val needle = query.trim()
+        if (needle.isEmpty() || chapters.isEmpty() || maxHits <= 0) return emptyList()
+        val cacheValid = isEpubCacheValid(epubCacheDir, expectedVersion)
+        val chaptersCacheDir = epubCacheDir.resolve("chapters")
+        val hits = mutableListOf<BookContentSearchMatch>()
+        var openZip: ZipFile? = null
+        var entryMap: Map<String, java.util.zip.ZipEntry>? = null
+
+        fun readZipChapterPlainText(href: String): String {
+            val zip = openZip ?: ZipFile(file.toFile(), StandardCharsets.UTF_8).also { opened ->
+                openZip = opened
+                val map = LinkedHashMap<String, java.util.zip.ZipEntry>()
+                val en = opened.entries()
+                while (en.hasMoreElements()) {
+                    val e = en.nextElement()
+                    if (!e.isDirectory) map[normalizeZipPath(e.name)] = e
+                }
+                entryMap = map
+            }
+            val map = entryMap ?: return ""
+            val norm = normalizeZipPath(href)
+            val entry = map[norm] ?: map.entries.firstOrNull { it.key.equals(norm, ignoreCase = true) }?.value ?: return ""
+            if (entry.size > MAX_EPUB_SINGLE_ENTRY_BYTES) return ""
+            val bytes = zip.getInputStream(entry).use { it.readAllBytes() }
+            return Jsoup.parse(String(bytes, StandardCharsets.UTF_8)).text()
+        }
+
+        try {
+            for (ch in chapters) {
+                if (hits.size >= maxHits) break
+                val cachedFile = if (cacheValid) chaptersCacheDir.resolve("${ch.chapterIndex}.txt") else null
+                val text = if (cachedFile != null && Files.isRegularFile(cachedFile)) {
+                    Files.readString(cachedFile, StandardCharsets.UTF_8)
+                } else {
+                    val href = ch.epubHref?.takeIf { it.isNotBlank() } ?: continue
+                    runCatching { readZipChapterPlainText(href) }.getOrDefault("")
+                }
+                if (text.contains(needle, ignoreCase = true)) {
+                    hits.add(BookContentSearchMatch(ch.chapterIndex, ch.title, buildSearchSnippet(text, needle)))
+                }
+            }
+        } finally {
+            runCatching { openZip?.close() }
+        }
+        return hits
     }
 
     /** 检查 EPUB 缓存目录的版本标记是否与当前书籍 `content_version` 一致。 */
