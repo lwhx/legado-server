@@ -122,6 +122,11 @@ object ConfigFile {
         cover:
           # 封面自愈巡检（等价 LEGADO_COVER_SELFHEAL）：定时给缺封面的书架书补抓
           self_heal: ${v("cover.self_heal", "true")}
+
+        video:
+          # 视频与短剧播放入口总开关（等价 LEGADO_VIDEO_ENABLED）
+          # 关闭后既有书目与观看进度保留，且视频不会误入正文阅读器
+          enabled: ${v("video.enabled", "true")}
         """.trimIndent() + "\n"
     }
 

@@ -62,6 +62,12 @@ fun Application.legadoApplication(
      * 这些只在网络边界上才成立的校验，必须能注入上游字节，否则只能造假绿。
      */
     injectedImageFetcher: MangaImageFetcher? = null,
+    /** 测试注入接缝：替换视频解析服务（默认 null ⇒ 走真实生产配置）。 */
+    injectedVideoResolver: VideoResolverService? = null,
+    /** 测试注入接缝：使用当前应用实例的 Database 与 RuleRunner 构造视频解析服务。 */
+    injectedVideoResolverFactory: ((Database, RuleRunner) -> VideoResolverService)? = null,
+    /** 测试注入接缝：替换书源执行器（默认 null ⇒ 真实网络抓取）。 */
+    injectedRunner: RuleRunner? = null,
 ) {
     val database = Database(config.databaseSpec())
     database.initialize(config.initialAdminPassword)
@@ -81,7 +87,15 @@ fun Application.legadoApplication(
     )
     val auth = AuthService(database, config.secureCookies)
     val subscriptions = SubscriptionService(database) { message -> log.info(message) }
-    val runner = RuleRunner(database = database, defaultHeaders = config.defaultHeaders)
+    val runner = injectedRunner?.also { it.database = database }
+        ?: RuleRunner(database = database, defaultHeaders = config.defaultHeaders)
+    val videoResolver = injectedVideoResolver
+        ?: injectedVideoResolverFactory?.invoke(database, runner)
+        ?: VideoResolverService(
+            database = database,
+            runner = runner,
+            enabled = { config.videoEnabled },
+        )
     // 图片抓取的**唯一收口**（漫画与小说正文插图共用）：书源 header + 章节页 Referer + Cookie、
     // 全局限流、gzip 魔数解压、单图体积上限、SSRF 防护都在这里（见 MangaImageFetcher 的说明）。
     // ⚠️ 必须用具名参数：`log` 不是最后一个参数（后面还有测试注入接缝），
@@ -203,7 +217,11 @@ fun Application.legadoApplication(
             environment.monitor.subscribe(ApplicationStopping) { audioGcJob.cancel() }
             environment.monitor.subscribe(ApplicationStopped) { audioGcJob.cancel() }
         }
-        authRoutes(auth)
+        authRoutes(
+            auth = auth,
+            videoEnabled = config.videoEnabled,
+            onLogout = { sessionId -> videoResolver.invalidateSession(sessionId) },
+        )
         // 自动缓存（小说 / 漫画 / 有声，三组各自独立）。
         // 「忽略内存大小限制」→ `pin = true`（既有 pinned 免 GC 机制，不新造配额旁路）。
         // 入队一律走**既有服务**：小说 BookCacheService，漫画 MangaPrefetchService，有声 AudioPrefetchService。
@@ -264,6 +282,7 @@ fun Application.legadoApplication(
             coverSelfHeal.takeIf { config.coverSelfHealEnabled },
             autoCacheScheduler,
             localLibraryService,
+            videoResolver,
         )
         localLibraryRoutes(auth, localLibraryService, coverCache)
         webDavRoutes(auth, webDavStorage, database, coverCache, runner)

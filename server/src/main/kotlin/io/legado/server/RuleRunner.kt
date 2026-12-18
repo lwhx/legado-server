@@ -101,7 +101,9 @@ internal fun Database.persistBookVariables(book: BookContext) {
  * 最后回退到书源声明。这样搜索页直接开书与书架开书使用同一套判定语义。
  */
 internal fun resolveBookKind(source: JsonObject, bookUrl: String, book: BookContext? = null): String? {
-    val explicit = book?.kind?.trim()?.lowercase()?.takeIf { it == "novel" || it == "comic" || it == "audio" }
+    val explicit = book?.kind?.trim()?.lowercase()?.takeIf {
+        it == "novel" || it == "comic" || it == "audio" || it == "video"
+    }
     return BookKind.resolveOrNull(explicit, bookUrl, source.toString())
 }
 
@@ -393,7 +395,7 @@ class RuleRunner(
      *
      * 聚合类书源用它把 book_id/来源/分栏等参数从搜索结果一路带到详情、目录和正文。
      */
-    private fun dataUrlPayload(url: String): String? {
+    internal fun dataUrlPayload(url: String): String? {
         val value = url.trim()
         if (!value.startsWith("data:", ignoreCase = true)) return null
         val comma = value.indexOf(',')
@@ -477,11 +479,43 @@ class RuleRunner(
                 val baseDoc = NodeValue.document(body)
                 chapterNodes = if (isJsRule(listRule)) jsListNodes(baseDoc, listRule, body, tocUrl) else nodes(body, listRule)
             }
+            val volumeRule = rule.string("isVolume")
             chapterNodes.mapIndexedNotNull { index, node ->
                 val chUrl = node.value(rule.string("chapterUrl"), jsSandbox, body, tocUrl)?.absolute(tocUrl) ?: return@mapIndexedNotNull null
-                Chapter(index, node.value(rule.string("chapterName"), jsSandbox, body, tocUrl) ?: "第 ${index + 1} 章", chUrl)
+                val title = node.value(rule.string("chapterName"), jsSandbox, body, tocUrl) ?: "第 ${index + 1} 章"
+                val isVol = isVolumeNode(node, volumeRule, chUrl, tocUrl, body)
+                Chapter(index, title, chUrl, isVolume = if (isVol) true else null)
             }
         }
+    }
+
+    /**
+     * 判断目录节点是否为分卷标题（不可播放/不可读）。
+     *
+     * 覆盖两种约定：
+     * 1. `ruleToc.isVolume` 显式求值为真（`true` / `1` / `卷`）；
+     * 2. 聚合书源目录条目自身声明 `source`/`sources == "卷"` 或 `isVolume == true`
+     *    （例如大灰狼短剧目录在 `sources == "卷"` 时将 `chapterUrl` 设为裸 `item_id`）。
+     */
+    private fun isVolumeNode(
+        node: NodeValue,
+        volumeRule: String?,
+        chapterUrl: String,
+        tocUrl: String,
+        body: String,
+    ): Boolean {
+        if (!volumeRule.isNullOrBlank()) {
+            val evaluated = runCatching { node.value(volumeRule, jsSandbox, body, tocUrl) }.getOrNull()?.trim()
+            if (evaluated != null && (evaluated.equals("true", ignoreCase = true) || evaluated == "1" || evaluated == "卷")) {
+                return true
+            }
+        }
+        val rawSource = node.jsonField("source") ?: node.jsonField("sources")
+        if (rawSource?.trim() == "卷") return true
+        val rawFlag = node.jsonField("isVolume")?.trim()
+        if (rawFlag != null && (rawFlag.equals("true", ignoreCase = true) || rawFlag == "1")) return true
+        if (chapterUrl.isBlank()) return true
+        return false
     }
 
     private fun isJsRule(rule: String): Boolean {
@@ -1106,8 +1140,92 @@ class RuleRunner(
         val charset: Charset = Charsets.UTF_8,
     )
 
-    private fun splitUrlOptions(value: String): Pair<String, UrlOptions?> {
-        val jsonStart = value.indexOf(",{")
+    // ------------------------------------------------------------------
+    // 视频与短剧（第 1 阶段）：保留原始规则结果与单次浏览器桥捕获
+    // ------------------------------------------------------------------
+
+    /**
+     * 视频解析的原始规则执行结果。
+     *
+     * 严禁在此执行正文净化（`cleanContent`）、替换规则（`ContentProcessor`）或 TTS 分段；
+     * 候选提取与媒体/网页分类统一交给 [VideoResolverService] 完成。
+     */
+    internal data class RawVideoRuleResult(
+        val rawOutput: String,
+        val openedUrls: List<OpenedBrowserUrl>,
+        val toastMessages: List<String>,
+        val lastError: String?,
+        val sourceBaseUrl: String,
+        val branch: String,
+    )
+
+    internal fun resolveVideoRaw(
+        sourceJson: String,
+        chapterUrl: String,
+        chapterIndex: Int,
+        chapterTitle: String? = null,
+        book: BookContext? = null,
+        simulateAndroidDevice: Boolean = false,
+    ): RawVideoRuleResult {
+        val source = sourceJson.objectValue()
+        val sourceKey = sourceId(source)
+        val base = sourceBaseUrl(source)
+        val branch = if (simulateAndroidDevice) "android_compat" else "default"
+
+        if (source.string("mainJs")?.isNotBlank() == true) {
+            val result = JsSourceRunner(this, source).content(chapterUrl, book)
+            return RawVideoRuleResult(
+                rawOutput = result.content.trim(),
+                openedUrls = emptyList(),
+                toastMessages = emptyList(),
+                lastError = null,
+                sourceBaseUrl = base,
+                branch = branch,
+            )
+        }
+
+        val execContext = sourceContext(source, sourceKey, book).copy(
+            chapterUrl = chapterUrl,
+            chapterIndex = chapterIndex,
+            chapterTitle = chapterTitle,
+            simulateAndroidDevice = simulateAndroidDevice,
+        )
+        return jsSandbox.withSourceContext(execContext) {
+            val rule = source.objectValue("ruleContent") ?: throw RuleExecutionException("该书源未配置 ruleContent")
+            val dataPayload = dataUrlPayload(chapterUrl)
+            val body: String
+            val root: NodeValue
+            if (dataPayload != null) {
+                body = dataPayload
+                root = NodeValue.json(dataPayload)
+            } else {
+                val (url, options) = splitUrlOptions(chapterUrl)
+                val mergedOptions = mergeOptions(parseSourceHeaders(source, base), options)
+                body = fetchUrl(url, mergedOptions, null, base, database)
+                root = NodeValue.document(body)
+            }
+            val evaluated = root.value(rule.string("content"), jsSandbox, body, chapterUrl)?.trim().orEmpty()
+            // 防止规则脚本抛异常时 NodeValue 回退到未解码的原始 data 载荷并被误判成结果
+            val rawOutput = if (execContext.lastError != null && dataPayload != null && evaluated == dataPayload.trim()) {
+                ""
+            } else {
+                evaluated
+            }
+            RawVideoRuleResult(
+                rawOutput = rawOutput,
+                openedUrls = execContext.openedUrls.toList(),
+                toastMessages = execContext.toastMessages.toList(),
+                lastError = execContext.lastError,
+                sourceBaseUrl = base,
+                branch = branch,
+            )
+        }
+    }
+
+    internal fun resolveAbsoluteUrl(raw: String, base: String): String = raw.absolute(base)
+
+    internal fun splitUrlOptions(value: String): Pair<String, UrlOptions?> {
+        val jsonStart = findUrlOptionsStart(value)
         if (jsonStart < 0) return value to null
         val optionsText = value.substring(jsonStart + 1).trim()
         val optionsObject = runCatching { Json.parseToJsonElement(optionsText).jsonObject }.getOrNull() ?: return value to null
@@ -1117,6 +1235,20 @@ class RuleRunner(
             headers = optionsObject.objectValue("headers")?.entries?.filter { it.value is JsonPrimitive }?.associate { it.key to ((it.value as JsonPrimitive).contentOrNull ?: "") } ?: emptyMap(),
             charset = runCatching { Charset.forName(optionsObject.string("charset") ?: "UTF-8") }.getOrDefault(Charsets.UTF_8),
         )
+    }
+
+    /** 定位尾部 `,{"..."}` 选项块，避免 URL 查询串里的 JSON 片段被误切。 */
+    private fun findUrlOptionsStart(value: String): Int {
+        val first = value.indexOf(",{")
+        if (first < 0) return -1
+        if (runCatching { Json.parseToJsonElement(value.substring(first + 1).trim()).jsonObject }.isSuccess) {
+            return first
+        }
+        val last = value.lastIndexOf(",{")
+        if (last > first && runCatching { Json.parseToJsonElement(value.substring(last + 1).trim()).jsonObject }.isSuccess) {
+            return last
+        }
+        return -1
     }
 
     private fun parseUri(url: String): URI {
@@ -1546,6 +1678,11 @@ internal class NodeValue private constructor(
      */
     private val sourceText: String? = null,
 ) {
+    fun jsonField(key: String): String? {
+        val map = json as? Map<*, *> ?: return null
+        return map[key]?.toString()
+    }
+
     fun value(rule: String?, jsSandbox: JsSandbox? = null, rawBody: String? = null, baseUrl: String? = null): String? {
         if (rule.isNullOrBlank()) return null
         var trimmedRule = rule.trim()

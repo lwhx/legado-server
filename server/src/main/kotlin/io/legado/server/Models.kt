@@ -3,10 +3,19 @@ package io.legado.server
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 
-@Serializable data class ApiError(val code: String, val message: String)
+@Serializable data class ApiError(
+    val code: String,
+    val message: String,
+    val retryable: Boolean? = null,
+    val requestId: String? = null,
+)
 @Serializable data class LoginRequest(val password: String)
 @Serializable data class LoginResponse(val csrfToken: String)
-@Serializable data class SessionResponse(val authenticated: Boolean, val csrfToken: String? = null)
+@Serializable data class SessionResponse(
+    val authenticated: Boolean,
+    val csrfToken: String? = null,
+    val videoEnabled: Boolean = true,
+)
 @Serializable data class UserSession(val id: String)
 
 @Serializable data class SourceSummary(
@@ -421,6 +430,8 @@ data class SourceLoginStateRecord(
     val url: String,
     val contentVersion: Int? = null,
     val tocRevision: String? = null,
+    /** 分卷标题标记（例如聚合源 `sources == "卷"`）；为 true 时不可作为可播放剧集。 */
+    val isVolume: Boolean? = null,
 )
 @Serializable data class ContentRequest(val sourceId: String, val chapterUrl: String = "", val bookUrl: String? = null)
 @Serializable data class ChapterContent(
@@ -533,10 +544,45 @@ data class SourceLoginStateRecord(
      */
     val positionMs: Long? = null,
     /**
-     * 书籍类别（`novel` / `audio` / `comic` / `local` 等）。
-     * 区分 WebDAV 进度镜像文件：小说无后缀，有声带 `_audio`，漫画带 `_comic`，互不覆盖。
+     * 书籍类别（`novel` / `audio` / `comic` / `video` / `local` 等）。
+     * 区分 WebDAV 进度镜像文件：小说无后缀，有声带 `_audio`，漫画带 `_comic`，视频跳过镜像。
      */
     val bookKind: String? = null,
+    /** 稳定单集标识（视频剧集优先按此 ID 在目录重排后精确恢复）。 */
+    val episodeId: String? = null,
+    /** 视频单集自然播完标记（可空；自然结束写 true，重播首帧成功重置为 false）。 */
+    val completed: Boolean? = null,
+)
+
+// ---------------------------------------------------------------------------
+// 视频与短剧播放（第 1 阶段契约）
+// ---------------------------------------------------------------------------
+@Serializable data class VideoResolveRequest(
+    val sourceId: String,
+    val bookUrl: String,
+    val chapterUrl: String,
+    val chapterIndex: Int = 0,
+    val forceRefresh: Boolean = false,
+)
+
+@Serializable data class VideoMediaResponse(
+    val kind: String = "media",
+    val episodeId: String,
+    val chapterIndex: Int,
+    val title: String,
+    val format: String,
+    val transport: String = "direct",
+    val playUrl: String,
+    val expiresAt: Long? = null,
+    val requestId: String,
+)
+
+@Serializable data class VideoWebpageResponse(
+    val kind: String = "webpage",
+    val scope: String,
+    val title: String,
+    val pageUrl: String,
+    val requestId: String,
 )
 
 // ---------------------------------------------------------------------------

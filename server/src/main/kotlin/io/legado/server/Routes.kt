@@ -6,6 +6,7 @@ import io.ktor.server.http.content.LocalFileContent
 import io.ktor.server.request.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
+import io.ktor.server.sessions.*
 import io.ktor.server.websocket.*
 import io.ktor.websocket.*
 import kotlinx.coroutines.delay
@@ -105,7 +106,10 @@ fun Route.apiRoutes(
     autoCacheScheduler: AutoCacheScheduler? = null,
     /** 独立本地书库服务（可为 null 以兼容旧测试）。 */
     localLibraryService: LocalLibraryService? = null,
+    /** 视频/短剧解析服务（可为 null 时惰性构建以兼容旧测试）。 */
+    videoResolver: VideoResolverService? = null,
 ) {
+    val activeVideoResolver = videoResolver ?: VideoResolverService(database = database, runner = runner)
     fun currentMaxLocalBookBytes(): Long {
         val mb = localLibraryService?.getSettings()?.maxFileSizeMb
         return if (mb != null && mb > 0) mb.toLong() * 1024L * 1024L else MAX_LOCAL_BOOK_BYTES
@@ -198,6 +202,8 @@ fun Route.apiRoutes(
             // 另外按 bookKind 进行类型隔离（有声加 _audio，漫画加 _comic，小说保持无后缀），
             // 避免同名书籍互相覆盖，手机端开源阅读只同步小说。
             val kind = saved.bookKind?.takeIf { it.isNotBlank() } ?: shelf.bookKind
+            // 视频/短剧跳过小说 bookProgress 进度文件写回（§06）
+            if (BookKind.from(kind) == BookKind.VIDEO) return@runCatching
             progressSync.write(
                 bookName = shelf.name,
                 author = shelf.author,
@@ -532,13 +538,23 @@ fun Route.apiRoutes(
             put {
                 if (auth.requireSession(call, true) == null) return@put
                 val request = call.receive<SourceWriteRequest>()
-                try { call.respond(database.saveSource(SourceCodec.parse(request.json), request.version)); call.application.log.info("source updated: {}", call.parameters["id"]) }
+                try {
+                    val saved = database.saveSource(SourceCodec.parse(request.json), request.version)
+                    activeVideoResolver.invalidateSource(saved.id)
+                    call.respond(saved)
+                    call.application.log.info("source updated: {}", call.parameters["id"])
+                }
                 catch (_: VersionConflict) { call.respond(HttpStatusCode.Conflict, ApiError("version_conflict", "书源已在其他页面更新，请刷新后重试")) }
                 catch (error: IllegalArgumentException) { call.respond(HttpStatusCode.BadRequest, ApiError("invalid_source", error.message ?: "书源无效")) }
             }
             delete {
                 if (auth.requireSession(call, true) == null) return@delete
-                if (database.deleteSource(call.parameters["id"]!!)) { call.application.log.info("source deleted: {}", call.parameters["id"]); call.respond(HttpStatusCode.NoContent) } else call.respond(HttpStatusCode.NotFound, ApiError("not_found", "书源不存在"))
+                val sourceId = call.parameters["id"]!!
+                if (database.deleteSource(sourceId)) {
+                    activeVideoResolver.invalidateSource(sourceId)
+                    call.application.log.info("source deleted: {}", sourceId)
+                    call.respond(HttpStatusCode.NoContent)
+                } else call.respond(HttpStatusCode.NotFound, ApiError("not_found", "书源不存在"))
             }
             post("/validate") {
                 if (auth.requireSession(call, true) == null) return@post
@@ -588,12 +604,14 @@ fun Route.apiRoutes(
                 val sourceId = call.parameters["id"]!!
                 val req = call.receive<SourceLoginInfoUpdateRequest>()
                 database.saveSourceLoginInfo(sourceId, req.loginInfo)
+                activeVideoResolver.invalidateSource(sourceId)
                 call.respond(mapOf("ok" to true))
             }
             delete("/login-info") {
                 if (auth.requireSession(call, true) == null) return@delete
                 val sourceId = call.parameters["id"]!!
                 database.removeSourceLoginInfo(sourceId)
+                activeVideoResolver.invalidateSource(sourceId)
                 call.respond(mapOf("ok" to true))
             }
             post("/login-header") {
@@ -601,6 +619,7 @@ fun Route.apiRoutes(
                 val sourceId = call.parameters["id"]!!
                 val req = call.receive<SourceLoginHeaderUpdateRequest>()
                 database.saveSourceLoginHeader(sourceId, req.loginHeader)
+                activeVideoResolver.invalidateSource(sourceId)
                 call.respond(mapOf("ok" to true))
             }
             options("/login-cookie") {
@@ -632,6 +651,7 @@ fun Route.apiRoutes(
                         database.saveSourceLoginHeader(resolvedSourceId, Json.encodeToString(headerMap))
                     }
                     call.application.log.info("cookie synchronized for source: {}, count: {}, url: {}", resolvedSourceId, savedCount, req.url)
+                    activeVideoResolver.invalidateSource(resolvedSourceId)
                 }
                 call.respond(SourceLoginCookieResponse(ok = true, message = "Cookie 同步成功", count = savedCount))
             }
@@ -639,6 +659,7 @@ fun Route.apiRoutes(
                 if (auth.requireSession(call, true) == null) return@delete
                 val sourceId = call.parameters["id"]!!
                 database.removeSourceLoginHeader(sourceId)
+                activeVideoResolver.invalidateSource(sourceId)
                 call.respond(mapOf("ok" to true))
             }
             post("/login-action") {
@@ -646,6 +667,7 @@ fun Route.apiRoutes(
                 val source = database.getSource(call.parameters["id"]!!) ?: run { call.respond(HttpStatusCode.NotFound, ApiError("not_found", "书源不存在")); return@post }
                 val req = call.receive<SourceLoginActionRequest>()
                 val outcome = runner.executeLoginAction(source.json, req.action, req.loginData, req.isLongClick)
+                activeVideoResolver.invalidateSource(source.id)
                 call.respond(outcome)
             }
             get("/login-check") {
@@ -1290,6 +1312,14 @@ fun Route.apiRoutes(
                 call.respond(HttpStatusCode.NotFound, ApiError("not_found", "书源不存在"))
                 return@post
             }
+            // 视频作品绝不允许误入小说正文阅读与缓存路径（§03 / §09.5）
+            val resolvedKind = bookUrl?.let { url ->
+                database.rawBookKind(request.sourceId, url) ?: BookKind.resolveOrNull(null, url, source.json)
+            } ?: BookKind.resolveOrNull(null, request.chapterUrl, source.json)
+            if (BookKind.from(resolvedKind) == BookKind.VIDEO) {
+                call.respond(HttpStatusCode.UnprocessableEntity, ApiError("video_not_text", "视频作品不支持以正文阅读器打开"))
+                return@post
+            }
             // 正文里的插图按**出现顺序**登记一次（序号定死的唯一时机）：
             // 离线缓存与在线代理都按这份登记表取序号，缺它就只能"追加到章末"。
             // 任何失败都静默 —— 登记只是索引，绝不该让正文接口失败。
@@ -1707,6 +1737,54 @@ fun Route.apiRoutes(
         // ==================================================================
 
         /**
+         * 解析选中的视频/短剧单集（第 1 阶段契约 §04.1）。
+         *
+         * 必须为私有响应、禁止持久缓存；仅在已登录会话下按会话隔离缓存与限流。
+         */
+        post("/books/video") {
+            call.response.headers.append(HttpHeaders.CacheControl, "private, no-store, no-cache, must-revalidate")
+            call.response.headers.append(HttpHeaders.Pragma, "no-cache")
+            val session = call.sessions.get<UserSession>()
+            val csrf = session?.let(auth::csrf)
+            if (session == null || csrf == null) {
+                call.sessions.clear<UserSession>()
+                val requestId = "vid-" + java.util.UUID.randomUUID().toString().replace("-", "").take(12)
+                call.respond(
+                    HttpStatusCode.Unauthorized,
+                    ApiError("session_expired", "登录会话已失效，请重新登录", retryable = false, requestId = requestId),
+                )
+                return@post
+            }
+            if (call.request.headers[AuthService.CSRF_HEADER] != csrf) {
+                val requestId = "vid-" + java.util.UUID.randomUUID().toString().replace("-", "").take(12)
+                call.respond(
+                    HttpStatusCode.Forbidden,
+                    ApiError("csrf_invalid", "请求验证失败，请刷新页面后重试", retryable = false, requestId = requestId),
+                )
+                return@post
+            }
+            val request = runCatching { call.receive<VideoResolveRequest>() }.getOrNull()
+                ?: run {
+                    val requestId = "vid-" + java.util.UUID.randomUUID().toString().replace("-", "").take(12)
+                    call.respond(
+                        HttpStatusCode.BadRequest,
+                        ApiError("invalid_episode", "请求参数格式无效", retryable = false, requestId = requestId),
+                    )
+                    return@post
+                }
+            when (val outcome = activeVideoResolver.resolve(session.id, request)) {
+                is VideoResolveOutcome.Media -> call.respond(HttpStatusCode.OK, outcome.response)
+                is VideoResolveOutcome.Webpage -> call.respond(HttpStatusCode.OK, outcome.response)
+                is VideoResolveOutcome.Failure -> {
+                    outcome.retryAfterSeconds?.let { sec ->
+                        call.response.headers.append(HttpHeaders.RetryAfter, sec.toString())
+                    }
+                    call.respond(outcome.status, outcome.error)
+                }
+            }
+        }
+
+        /**
          * 解析一章的音频清单。
          *
          * 与漫画同一条铁律：**只回 key + 状态，绝不回上游 URL**
@@ -2026,7 +2104,7 @@ fun Route.apiRoutes(
             val textBook = BookKind.from(bookKind) == BookKind.NOVEL
             if (textBook && request.sourceId != LocalBookParser.LOC_BOOK_SOURCE_ID && !request.bookUrl.startsWith("local://")) {
                 bookCache.enqueue(CachedBookRequest(request.sourceId, request.bookUrl, request.tocUrl))
-            } else {
+            } else if (BookKind.from(bookKind) != BookKind.VIDEO) {
                 database.ensureLocalBookStatusReady(request.sourceId, request.bookUrl)
             }
             // 只在「这本书现在还没有本地副本」时才去补抓一次。
@@ -2245,6 +2323,10 @@ fun Route.apiRoutes(
                     database.ensureLocalBookStatusReady(item.sourceId, item.bookUrl)
                     call.respond(HttpStatusCode.Accepted, mapOf("status" to "ready"))
                 }
+                // 视频/短剧首版不做整剧离线缓存，也绝不进入正文/漫画/有声抓取队列
+                BookKind.VIDEO -> {
+                    call.respond(HttpStatusCode.Accepted, mapOf("status" to "unsupported_for_video"))
+                }
             }
         }
         get("/bookshelf/cached-chapters") {
@@ -2265,6 +2347,7 @@ fun Route.apiRoutes(
                 // 本地书（issue #66）：正文同样落在 `book_content_cache`（导入即写满），
                 // 所以"已缓存章节"的绿点口径与文本一致 —— 不新增数据源、不让前端退化。
                 BookKind.LOCAL -> database.cachedChapterUrls(sourceId, bookUrl).toList()
+                BookKind.VIDEO -> emptyList()
             }
             val total = database.getTocCache(sourceId, bookUrl)?.size ?: 0
             call.respond(CachedChaptersResponse(sourceId, bookUrl, cachedUrls, cachedUrls.size, total))
@@ -2286,6 +2369,7 @@ fun Route.apiRoutes(
                 // 本地书没有可取消的网络任务；真正的正文保护在 data 层
                 // （`Database.clearBookCacheContent` 对本地书恒返回 0，防 UI 绕过）。
                 BookKind.LOCAL -> Unit
+                BookKind.VIDEO -> Unit
             }
             if (clearData) {
                 database.clearBookCacheContent(sourceId, bookUrl)
@@ -2566,12 +2650,16 @@ fun Route.apiRoutes(
                 coverCache, book.coverUrl, altList,
                 CoverBookRef(book.name, book.sourceId, book.bookUrl),
             )
-            val bookKind = database.getSource(book.sourceId)?.let { BookKind.fromSourcePayload(it.json).name.lowercase() } ?: "novel"
+            val source = database.getSource(book.sourceId)
+            val bookKind = BookKind.resolve(book.bookKind, book.bookUrl, source?.json)
             val bookWithKind = book.copy(bookKind = bookKind)
             bookCache.cancel(request.oldSourceId, request.oldBookUrl)
             val (item, orphan) = database.switchBookshelf(request.oldSourceId, request.oldBookUrl, bookWithKind, cover, request.alternateSources)
             orphan?.let(coverCache::delete)
-            bookCache.enqueue(CachedBookRequest(book.sourceId, book.bookUrl, book.tocUrl))
+            activeVideoResolver.invalidateAll()
+            if (BookKind.from(bookKind) == BookKind.NOVEL) {
+                bookCache.enqueue(CachedBookRequest(book.sourceId, book.bookUrl, book.tocUrl))
+            }
             call.respond(item)
         }
         get("/bookshelf/groups") {
@@ -2751,29 +2839,49 @@ fun Route.apiRoutes(
             if (sourceId.isNullOrBlank() || bookUrl.isNullOrBlank()) { call.respond(HttpStatusCode.BadRequest, ApiError("invalid_progress", "缺少 sourceId 或 bookUrl")); return@get }
             database.getProgress(sourceId, bookUrl)?.let { call.respond(it) } ?: call.respond(HttpStatusCode.NoContent)
         }
+        delete("/reading-progress") {
+            if (auth.requireSession(call, true) == null) return@delete
+            val sourceId = call.request.queryParameters["sourceId"]
+            val bookUrl = call.request.queryParameters["bookUrl"]
+            if (sourceId.isNullOrBlank() || bookUrl.isNullOrBlank()) {
+                call.respond(HttpStatusCode.BadRequest, ApiError("invalid_progress", "缺少 sourceId 或 bookUrl"))
+                return@delete
+            }
+            database.deleteReadingProgress(sourceId, bookUrl)
+            call.respond(HttpStatusCode.NoContent)
+        }
         put("/reading-progress") {
             if (auth.requireSession(call, true) == null) return@put
             val progress = call.receive<ReadingProgress>()
-            // 有声书走 `position_ms`（毫秒），**因此这里刻意不动既有的 0..1 校验**
+            // 有声书/视频走 `position_ms`（毫秒），**因此这里刻意不动既有的 0..1 校验**
             // ——`scrollPosition` 仍然是比例语义，毫秒绝不塞进它（G2 §8 的裁决）。
             if (progress.sourceId.isBlank() || progress.bookUrl.isBlank() || progress.chapterUrl.isBlank() || progress.chapterIndex < 0 || !progress.scrollPosition.isFinite() || progress.scrollPosition !in 0.0..1.0 || (progress.positionMs != null && progress.positionMs < 0)) { call.respond(HttpStatusCode.BadRequest, ApiError("invalid_progress", "阅读进度无效")); return@put }
             val libBookId = if (progress.sourceId == LocalBookParser.LOC_BOOK_SOURCE_ID && progress.bookUrl.startsWith("local://lib/")) {
                 localLibraryService?.extractLibraryBookId(progress.bookUrl)
             } else null
-            val resetAt = if (libBookId != null) localLibraryService?.store?.getProgressResetAt(libBookId) ?: 0L else 0L
-            // 若该本地书已执行「清空阅读记录」，拦截清空前缓存的旧设备离线进度补传，避免旧章节死灰复燃
+            val libResetAt = if (libBookId != null) localLibraryService?.store?.getProgressResetAt(libBookId) ?: 0L else 0L
+            val generalResetAt = database.getProgressResetAt(progress.sourceId, progress.bookUrl)
+            val resetAt = maxOf(libResetAt, generalResetAt)
+            // 若该作品已执行「清空阅读/观看记录」，拦截清空前缓存的旧设备离线进度补传，避免旧记录死灰复燃
             if (resetAt > 0L && progress.updatedAt in 1L..resetAt) {
                 val existing = database.getProgress(progress.sourceId, progress.bookUrl)
                 call.respond(
                     existing ?: progress.copy(
                         chapterIndex = 0,
                         scrollPosition = 0.0,
+                        positionMs = if (progress.positionMs != null) 0L else null,
+                        completed = if (progress.completed != null) false else null,
                         updatedAt = resetAt,
                     ),
                 )
                 return@put
             }
-            val saved = database.saveProgress(progress, minUpdatedAt = if (resetAt > 0L) resetAt + 1L else 0L)
+            val effectiveProgress = if (BookKind.from(progress.bookKind) == BookKind.VIDEO && progress.episodeId.isNullOrBlank()) {
+                progress.copy(episodeId = VideoEpisodeIdentity.extractEpisodeId(progress.chapterUrl))
+            } else {
+                progress
+            }
+            val saved = database.saveProgress(effectiveProgress, minUpdatedAt = if (resetAt > 0L) resetAt + 1L else 0L)
             if (libBookId != null && localLibraryService != null) {
                 runCatching {
                     val title = progress.chapterTitle?.takeIf { it.isNotBlank() }
@@ -2827,6 +2935,11 @@ fun Route.apiRoutes(
             val shelf = database.getShelfBookByUrl(request.bookUrl)
             val dbProgress = database.getProgress(request.sourceId, request.bookUrl)
             val kind = request.bookKind?.takeIf { it.isNotBlank() } ?: shelf?.bookKind
+            // 视频/短剧跳过小说的 bookProgress 文件合并，严禁用“取更靠后的章节”阻止用户回看（§06）
+            if (BookKind.from(kind) == BookKind.VIDEO) {
+                call.respond(ProgressMergeResponse(source = "database", progress = dbProgress, fileFound = false))
+                return@post
+            }
 
             // 没有章节列表就无法做标题对齐；此时直接返回数据库进度
             val chapters = request.chapters
@@ -3886,6 +3999,8 @@ internal fun bookshelfWithMediaCache(
             // 本地书（issue #66）：缓存进度就是导入时落库的正文行数（`book_cache_status` 已是 ready），
             // 列表原样透出即可 —— 这是 `when` 的表达式分支，漏写会直接编译不过。
             BookKind.LOCAL -> item
+            // 视频/短剧首版不进入正文/漫画/有声离线缓存状态展示
+            BookKind.VIDEO -> item.copy(cachedChapters = 0, cacheState = "idle", cacheError = null)
         }
     }
 }

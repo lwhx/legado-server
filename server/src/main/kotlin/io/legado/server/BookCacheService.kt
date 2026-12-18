@@ -71,11 +71,17 @@ class BookCacheService(
             bookUrl.startsWith("file://")
     }
 
+    private fun isVideoBook(sourceId: String, bookUrl: String): Boolean {
+        val kind = database.rawBookKind(sourceId, bookUrl) ?: BookKind.resolveOrNull(null, bookUrl, null)
+        return BookKind.from(kind) == BookKind.VIDEO
+    }
+
     fun enqueue(book: CachedBookRequest) {
         if (isLocalBook(book.sourceId, book.bookUrl)) {
             database.ensureLocalBookStatusReady(book.sourceId, book.bookUrl)
             return
         }
+        if (isVideoBook(book.sourceId, book.bookUrl)) return
         val key = "${book.sourceId}\u0000${book.bookUrl}"
         if (jobs[key]?.isActive == true) return
         jobs[key] = scope.launch {
@@ -96,6 +102,7 @@ class BookCacheService(
             database.ensureLocalBookStatusReady(book.sourceId, book.bookUrl)
             return
         }
+        if (isVideoBook(book.sourceId, book.bookUrl)) return
         try {
             val source = database.getSource(book.sourceId) ?: throw IllegalArgumentException("书源不存在")
             // 离线缓存也必须带书籍上下文：缓存的正文/目录要跟在线读**一模一样**，

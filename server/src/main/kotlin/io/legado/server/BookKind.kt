@@ -27,7 +27,7 @@ import kotlinx.serialization.json.jsonPrimitive
  * ① 导入时显式写；② 启动/导入结束的幂等回填；③ 「加入书架」路由对本地书的显式保护。
  */
 enum class BookKind {
-    NOVEL, COMIC, AUDIO, LOCAL;
+    NOVEL, COMIC, AUDIO, VIDEO, LOCAL;
 
     /** 落库用的字符串（`book_shelf.book_kind`）。 */
     val wire: String get() = name.lowercase()
@@ -35,31 +35,37 @@ enum class BookKind {
     companion object {
         private val json = Json { ignoreUnknownKeys = true }
 
-        /** 从书源 payload (source.json) 的 `bookSourceType` 识别。Legado 语义：0=文本 1=音频 2=图像/漫画。 */
+        /** 从书源 payload (source.json) 的 `bookSourceType` 识别。Legado 语义：0=文本 1=音频 2=图像/漫画。
+         * 注意：禁止把数字 `3` 或 `8` 强行映射为视频（聚合源小说与短剧混用 8，另一分支用 3）。 */
         fun fromSourcePayload(payload: String?): BookKind {
             if (payload.isNullOrBlank()) return NOVEL
             return runCatching {
                 val obj = json.parseToJsonElement(payload.trim()).jsonObject
+                val explicitKind = obj["bookKind"]?.jsonPrimitive?.content?.trim()?.lowercase()
+                if (explicitKind == "video") return@runCatching VIDEO
                 val type = obj["bookSourceType"]?.jsonPrimitive?.content ?: return@runCatching NOVEL
-                when (type.trim()) {
+                when (type.trim().lowercase()) {
                     "2" -> COMIC
                     "1" -> AUDIO
+                    "video" -> VIDEO
                     else -> NOVEL
                 }
             }.getOrDefault(NOVEL)
         }
 
-        /** 从 Legado 备份 `bookshelf.json` 的 base64 载荷内 `tab` 字段识别（实现见 [ShelfKind.decodeTab]）。 */
-        fun fromTab(tab: String?): BookKind = when (tab) {
+        /** 从 Legado 备份 `bookshelf.json` 或聚合载荷内 `tab` 字段识别（实现见 [ShelfKind.decodeTab]）。 */
+        fun fromTab(tab: String?): BookKind = when (tab?.trim()) {
             "漫画" -> COMIC
             "听书" -> AUDIO
+            "短剧", "视频" -> VIDEO
             else -> NOVEL
         }
 
-        /** 从落库的字符串还原（`comic` / `audio` / `local` / 其它一律 `novel`）。 */
+        /** 从落库的字符串还原（`comic` / `audio` / `video` / `local` / 其它一律 `novel`）。 */
         fun from(value: String?): BookKind = when (value?.trim()?.lowercase()) {
             "comic" -> COMIC
             "audio" -> AUDIO
+            "video" -> VIDEO
             "local" -> LOCAL
             else -> NOVEL
         }
@@ -82,7 +88,9 @@ enum class BookKind {
          * @param sourcePayload 书源 payload（可空；聚合源常常没有 `bookSourceType`）
          */
         fun resolveOrNull(explicit: String?, bookUrl: String?, sourcePayload: String?): String? {
-            val normalized = explicit?.trim()?.lowercase()?.takeIf { it == "comic" || it == "audio" || it == "novel" }
+            val normalized = explicit?.trim()?.lowercase()?.takeIf {
+                it == "comic" || it == "audio" || it == "video" || it == "novel"
+            }
             if (normalized != null) return normalized
             if (bookUrl.isNullOrBlank()) return null
             // 注意顺序：先看书自己的 tab，再看源声明（聚合源不声明，只能靠前者）

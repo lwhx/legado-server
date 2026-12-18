@@ -438,6 +438,7 @@ class BackupImporter(
                 bookKind = when (kind) {
                     ShelfKind.AUDIO -> BookKind.AUDIO.wire
                     ShelfKind.COMIC -> BookKind.COMIC.wire
+                    ShelfKind.VIDEO -> BookKind.VIDEO.wire
                     // 本地图书会被过滤掉，这里给它一个确定值只为类型完整（不会落库）
                     ShelfKind.LOCAL -> null
                     ShelfKind.ONLINE -> BookKind.resolveOrNull(null, book.text("bookUrl"), null)

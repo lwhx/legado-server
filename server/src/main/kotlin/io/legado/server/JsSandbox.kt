@@ -22,6 +22,11 @@ import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
+data class OpenedBrowserUrl(
+    val url: String,
+    val title: String = "",
+)
+
 data class JsExecutionContext(
     val sourceId: String? = null,
     val sourceName: String? = null,
@@ -31,6 +36,8 @@ data class JsExecutionContext(
     val isLongClick: Boolean = false,
     val toastMessages: MutableList<String> = mutableListOf(),
     var openUrl: String? = null,
+    /** 本次请求中 `java.startBrowser` 等浏览器桥捕获的全部候选地址，随本次上下文销毁，不跨请求复用。 */
+    val openedUrls: MutableList<OpenedBrowserUrl> = mutableListOf(),
     var copyText: String? = null,
     var reRenderUi: Boolean = false,
     /** 脚本执行失败的原始原因，供登录动作回传给前端展示（否则按钮会「假成功」） */
@@ -41,7 +48,7 @@ data class JsExecutionContext(
     val bookAuthor: String? = null,
     val bookTocUrl: String? = null,
     val bookType: Int? = null,
-    /** 书籍类型（`novel`/`comic`/`audio`）—— 供 `book.kind` 读取（Legado 的 `Book.kind`）。 */
+    /** 书籍类型（`novel`/`comic`/`audio`/`video`）—— 供 `book.kind` 读取（Legado 的 `Book.kind`）。 */
     val bookKind: String? = null,
     val bookVariables: MutableMap<String, String> = mutableMapOf(),
     /** 当前章节上下文，供 chapter 桥接对象读取 */
@@ -50,6 +57,11 @@ data class JsExecutionContext(
     val chapterTitle: String? = null,
     /** 该书源的 jsLib：所有规则 JS 都应能调用其中的工具函数 */
     val jsLib: String? = null,
+    /**
+     * 仅在单次视频解析的显式单源兼容上下文中开启：隐藏 `java.deviceID`（保留 `java.androidId`），
+     * 避免全局改动所有书源的设备桥行为。
+     */
+    val simulateAndroidDevice: Boolean = false,
 )
 
 class JsSandbox(private val runner: RuleRunner? = null) {
@@ -663,7 +675,11 @@ class JsSandbox(private val runner: RuleRunner? = null) {
         val browserFn = object : BaseFunction() {
             override fun call(cx: Context, scope: Scriptable, thisObj: Scriptable, args: Array<out Any?>): Any {
                 val url = args.firstOrNull()?.toString() ?: ""
+                val title = args.getOrNull(1)?.toString() ?: ""
                 execContext?.openUrl = url
+                if (url.isNotBlank()) {
+                    execContext?.openedUrls?.add(OpenedBrowserUrl(url = url, title = title))
+                }
                 val resObj = NativeObject()
                 resObj.parentScope = scope
                 ScriptableObject.putProperty(resObj, "url", url)
@@ -918,7 +934,9 @@ class JsSandbox(private val runner: RuleRunner? = null) {
                 return "legado-headless-client-001"
             }
         }
-        ScriptableObject.putProperty(api, "deviceID", deviceIdFn)
+        if (execContext?.simulateAndroidDevice != true) {
+            ScriptableObject.putProperty(api, "deviceID", deviceIdFn)
+        }
         ScriptableObject.putProperty(api, "androidId", deviceIdFn)
 
         // java.timeFormat(timestamp)

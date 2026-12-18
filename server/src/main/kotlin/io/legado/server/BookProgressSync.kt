@@ -90,6 +90,8 @@ class BookProgressSync(
 
     /** 读取某本书的进度文件；不存在或格式非法返回 null（**绝不抛异常打断阅读**）。 */
     fun read(bookName: String, author: String?, bookKind: String? = null): FileProgress? = runCatching {
+        // 视频/短剧严禁参与小说 bookProgress 文件合并，避免同名小说与短剧串进度或阻止回看
+        if (BookKind.from(bookKind) == BookKind.VIDEO) return@runCatching null
         val file = findFile(bookName, author, bookKind) ?: return@runCatching null
         val text = file.readText()
         val obj = Json.parseToJsonElement(text) as? JsonObject ?: return@runCatching null
@@ -256,6 +258,8 @@ class BookProgressSync(
         /** 可选写入时间戳（毫秒），默认取当前系统时间。 */
         timestampMs: Long? = null,
     ): Boolean = runCatching {
+        // 视频/短剧严禁镜像写回小说 bookProgress 文件（§06）
+        if (BookKind.from(bookKind) == BookKind.VIDEO) return@runCatching false
         val dir = ensureDirectory() ?: return@runCatching false
         val existing = findFile(bookName, author, bookKind)
         val target = existing ?: run {

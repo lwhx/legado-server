@@ -394,6 +394,13 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
         }
     }
 
+    fun isSourceEnabled(id: String): Boolean = connect { db ->
+        db.prepareStatement("select enabled from source where id = ?").use {
+            it.setString(1, id)
+            it.executeQuery().use { rs -> rs.next() && rs.getInt(1) != 0 }
+        }
+    }
+
     /**
      * 书源分组概览：按 `source_group` 聚合，供「按分组搜书」的下拉与分组管理使用。
      *
@@ -645,22 +652,111 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
     }
     fun saveProgress(progress: ReadingProgress, minUpdatedAt: Long = 0L): ReadingProgress = write { db ->
         val now = maxOf(System.currentTimeMillis(), minUpdatedAt)
+        val isVideo = BookKind.from(progress.bookKind) == BookKind.VIDEO
+        val clientTs = if (isVideo && progress.updatedAt > 0L) progress.updatedAt else null
+        if (clientTs != null) {
+            val existingClientTs = db.prepareStatement(
+                "select video_client_ts from reading_progress where source_id=? and book_url=?",
+            ).use { st ->
+                st.setString(1, progress.sourceId); st.setString(2, progress.bookUrl)
+                st.executeQuery().use { rs -> if (rs.next()) (rs.getObject(1) as? Number)?.toLong() else null }
+            }
+            if (existingClientTs != null && clientTs < existingClientTs) {
+                return@write readProgressRow(db, progress.sourceId, progress.bookUrl) ?: progress
+            }
+        }
         // `position_ms` 用 `coalesce(excluded, ...)` 而不是直接覆盖：
         // 小说/漫画的写入路径从不带这个字段（null），绝不能因为一次文本阅读把音频的毫秒进度抹掉。
-        db.prepareStatement("""insert into reading_progress(source_id,book_url,chapter_url,chapter_index,scroll_position,position_ms,updated_at) values(?,?,?,?,?,?,?)
-            on conflict(source_id,book_url) do update set chapter_url=excluded.chapter_url,chapter_index=excluded.chapter_index,scroll_position=excluded.scroll_position,position_ms=coalesce(excluded.position_ms,reading_progress.position_ms),updated_at=excluded.updated_at""").use {
-            it.setString(1, progress.sourceId); it.setString(2, progress.bookUrl); it.setString(3, progress.chapterUrl); it.setInt(4, progress.chapterIndex); it.setDouble(5, progress.scrollPosition)
+        // 视频切集重播从头播放时会显式传入 `positionMs = 0`，coalesce 会如实写入 0。
+        db.prepareStatement(
+            """insert into reading_progress(source_id,book_url,chapter_url,chapter_index,scroll_position,position_ms,updated_at,chapter_title,book_kind,episode_id,completed,video_client_ts) values(?,?,?,?,?,?,?,?,?,?,?,?)
+            on conflict(source_id,book_url) do update set
+              chapter_url=excluded.chapter_url,
+              chapter_index=excluded.chapter_index,
+              scroll_position=excluded.scroll_position,
+              position_ms=coalesce(excluded.position_ms,reading_progress.position_ms),
+              updated_at=excluded.updated_at,
+              chapter_title=coalesce(excluded.chapter_title,reading_progress.chapter_title),
+              book_kind=coalesce(excluded.book_kind,reading_progress.book_kind),
+              episode_id=case when excluded.book_kind = 'video' then excluded.episode_id else coalesce(excluded.episode_id,reading_progress.episode_id) end,
+              completed=case when excluded.book_kind = 'video' then excluded.completed else coalesce(excluded.completed,reading_progress.completed) end,
+              video_client_ts=case when excluded.video_client_ts is not null and excluded.video_client_ts > coalesce(reading_progress.video_client_ts, 0) then excluded.video_client_ts else reading_progress.video_client_ts end""",
+        ).use {
+            it.setString(1, progress.sourceId)
+            it.setString(2, progress.bookUrl)
+            it.setString(3, progress.chapterUrl)
+            it.setInt(4, progress.chapterIndex)
+            it.setDouble(5, progress.scrollPosition)
             progress.positionMs?.let { value -> it.setLong(6, value) } ?: it.setNull(6, java.sql.Types.INTEGER)
-            it.setLong(7, now); it.executeUpdate()
+            it.setLong(7, now)
+            progress.chapterTitle?.takeIf { title -> title.isNotBlank() }?.let { title -> it.setString(8, title) } ?: it.setNull(8, java.sql.Types.VARCHAR)
+            progress.bookKind?.trim()?.lowercase()?.takeIf { kind -> kind.isNotEmpty() }?.let { kind -> it.setString(9, kind) } ?: it.setNull(9, java.sql.Types.VARCHAR)
+            progress.episodeId?.trim()?.takeIf { eid -> eid.isNotEmpty() }?.let { eid -> it.setString(10, eid) } ?: it.setNull(10, java.sql.Types.VARCHAR)
+            progress.completed?.let { done -> it.setInt(11, if (done) 1 else 0) } ?: it.setNull(11, java.sql.Types.INTEGER)
+            clientTs?.let { ts -> it.setLong(12, ts) } ?: it.setNull(12, java.sql.Types.INTEGER)
+            it.executeUpdate()
         }
         db.prepareStatement("update book_shelf set last_read_at=? where source_id=? and book_url=?").use {
             it.setLong(1, now); it.setString(2, progress.sourceId); it.setString(3, progress.bookUrl); it.executeUpdate()
         }
-        progress.copy(updatedAt = now)
+        readProgressRow(db, progress.sourceId, progress.bookUrl) ?: progress.copy(updatedAt = now)
     }
-    fun getProgress(sourceId: String, bookUrl: String): ReadingProgress? = connect { db -> db.prepareStatement("select source_id,book_url,chapter_url,chapter_index,scroll_position,updated_at,position_ms from reading_progress where source_id=? and book_url=?").use {
-        it.setString(1, sourceId); it.setString(2, bookUrl); it.executeQuery().use { rs -> if (rs.next()) ReadingProgress(rs.getString(1), rs.getString(2), rs.getString(3), rs.getInt(4), rs.getDouble(5), rs.getLong(6), positionMs = rs.readPositionMs(7)) else null }
-    } }
+
+    private fun readProgressRow(db: Connection, sourceId: String, bookUrl: String): ReadingProgress? =
+        db.prepareStatement(
+            "select source_id,book_url,chapter_url,chapter_index,scroll_position,updated_at,position_ms,chapter_title,book_kind,episode_id,completed from reading_progress where source_id=? and book_url=?",
+        ).use {
+            it.setString(1, sourceId); it.setString(2, bookUrl)
+            it.executeQuery().use { rs ->
+                if (rs.next()) {
+                    ReadingProgress(
+                        sourceId = rs.getString(1),
+                        bookUrl = rs.getString(2),
+                        chapterUrl = rs.getString(3),
+                        chapterIndex = rs.getInt(4),
+                        scrollPosition = rs.getDouble(5),
+                        updatedAt = rs.getLong(6),
+                        chapterTitle = rs.getString(8),
+                        positionMs = rs.readPositionMs(7),
+                        bookKind = rs.getString(9),
+                        episodeId = rs.getString(10),
+                        completed = (rs.getObject(11) as? Number)?.toInt()?.let { v -> v != 0 },
+                    )
+                } else null
+            }
+        }
+
+    fun getProgress(sourceId: String, bookUrl: String): ReadingProgress? = connect { db ->
+        readProgressRow(db, sourceId, bookUrl)
+    }
+
+    private fun progressResetSettingKey(sourceId: String, bookUrl: String): String {
+        val hash = java.security.MessageDigest.getInstance("SHA-256")
+            .digest("$sourceId\u0000$bookUrl".toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        return "progress_reset:$hash"
+    }
+
+    fun getProgressResetAt(sourceId: String, bookUrl: String): Long =
+        getSetting(progressResetSettingKey(sourceId, bookUrl))?.toLongOrNull() ?: 0L
+
+    /** 清空单作品阅读/观看进度（不移出书架），并登记重置时间戳拦截清空前的离线旧写入。 */
+    fun deleteReadingProgress(sourceId: String, bookUrl: String): Long = write { db ->
+        val resetAt = System.currentTimeMillis()
+        db.prepareStatement("delete from reading_progress where source_id=? and book_url=?").use {
+            it.setString(1, sourceId); it.setString(2, bookUrl); it.executeUpdate()
+        }
+        db.prepareStatement(
+            """insert into app_setting(key,value,updated_at) values(?,?,?)
+               on conflict(key) do update set value=excluded.value,updated_at=excluded.updated_at""",
+        ).use {
+            it.setString(1, progressResetSettingKey(sourceId, bookUrl))
+            it.setString(2, resetAt.toString())
+            it.setLong(3, resetAt)
+            it.executeUpdate()
+        }
+        resetAt
+    }
 
     /** 读取服务端设置（前端设置存 localStorage，但**服务端自己用的**配置必须可持久化）。 */
     fun getSetting(key: String): String? = connect { db ->
@@ -2464,7 +2560,7 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
      */
     fun searchContent(query: String, limit: Int, sourceId: String? = null, bookUrl: String? = null): List<SearchHit> = connect { db ->
         val like = "%$query%"
-        val where = StringBuilder("lower(cc.content) like lower(?)")
+        val where = StringBuilder("lower(cc.content) like lower(?) and coalesce(s.book_kind, 'novel') <> 'video'")
         val params = mutableListOf<String>(like)
         if (!sourceId.isNullOrBlank()) { where.append(" and cc.source_id = ?"); params.add(sourceId) }
         if (!bookUrl.isNullOrBlank()) { where.append(" and cc.book_url = ?"); params.add(bookUrl) }
@@ -4801,6 +4897,22 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
         // 幂等：老库补列，新库由上方 create table + 本句都安全。
         if ("position_ms" !in columns) {
             db.createStatement().use { it.executeUpdate("alter table reading_progress add column position_ms integer") }
+        }
+        // 视频/短剧进度与恢复元数据（均保持可空且幂等迁移，绝不影响既有小说/漫画/有声书记录）。
+        if ("chapter_title" !in columns) {
+            db.createStatement().use { it.executeUpdate("alter table reading_progress add column chapter_title text") }
+        }
+        if ("book_kind" !in columns) {
+            db.createStatement().use { it.executeUpdate("alter table reading_progress add column book_kind text") }
+        }
+        if ("episode_id" !in columns) {
+            db.createStatement().use { it.executeUpdate("alter table reading_progress add column episode_id text") }
+        }
+        if ("completed" !in columns) {
+            db.createStatement().use { it.executeUpdate("alter table reading_progress add column completed integer") }
+        }
+        if ("video_client_ts" !in columns) {
+            db.createStatement().use { it.executeUpdate("alter table reading_progress add column video_client_ts integer") }
         }
     }
     private fun migrateLocalLibraryTables(db: Connection) {

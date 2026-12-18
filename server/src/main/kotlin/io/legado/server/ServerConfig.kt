@@ -85,6 +85,11 @@ data class ServerConfig(
      */
     val coverSelfHealEnabled: Boolean = true,
     /**
+     * 视频与短剧播放总开关。`LEGADO_VIDEO_ENABLED=false`（或 `config.yaml` 中 `video.enabled: false`）
+     * 可独立关闭视频入口；关闭后既有书目与观看进度保留，且视频绝不会误入小说正文阅读器。
+     */
+    val videoEnabled: Boolean = true,
+    /**
      * 数据库类型：`sqlite`（默认）/ `postgres`。
      *
      * 两种都**真实可用**：postgres 会在启动时自动建库（若不存在）+ 自动建表，
@@ -245,6 +250,7 @@ data class ServerConfig(
             put("cache.audio.prefetch", config.audioPrefetchEnabled.toString())
             put("cache.audio.gc", config.audioGcEnabled.toString())
             put("cover.self_heal", config.coverSelfHealEnabled.toString())
+            put("video.enabled", config.videoEnabled.toString())
         }
 
         private fun formatGb(bytes: Long): String {
@@ -343,6 +349,7 @@ data class ServerConfig(
                 audioPrefetchEnabled = pickBoolean("LEGADO_AUDIO_PREFETCH", "cache.audio.prefetch", true),
                 audioGcEnabled = pickBoolean("LEGADO_AUDIO_GC", "cache.audio.gc", true),
                 coverSelfHealEnabled = pickBoolean("LEGADO_COVER_SELFHEAL", "cover.self_heal", true),
+                videoEnabled = pickBoolean("LEGADO_VIDEO_ENABLED", "video.enabled", true),
                 defaultHeaders = HeaderMerger.merge(HeaderMerger.DEFAULT_HEADERS, configuredHeaders),
                 databaseType = databaseType,
                 databaseJdbcUrl = externalJdbcUrl(databaseType, fileValues, env),

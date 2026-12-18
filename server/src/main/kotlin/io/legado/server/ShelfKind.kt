@@ -48,6 +48,9 @@ enum class ShelfKind {
 
     /** 漫画 —— 自漫画链路 P0 起正常入架，走漫画阅读器（`book_kind='comic'`）。 */
     COMIC,
+
+    /** 短剧 / 视频 —— 走视频播放器（`book_kind='video'`），不进正文缓存与小说进度镜像。 */
+    VIDEO,
     ;
 
     companion object {
@@ -68,10 +71,11 @@ enum class ShelfKind {
             // 第 1 步：本地图书（必须最先判）
             if (isLocalBook(bookUrl, origin, type)) return LOCAL
 
-            // 第 2 步：按 tab 区分音频 / 漫画 / 在线小说
-            return when (decodeTab(bookUrl)) {
+            // 第 2 步：按 tab 区分音频 / 漫画 / 短剧视频 / 在线小说
+            return when (decodeTab(bookUrl)?.trim()) {
                 "听书" -> AUDIO
                 "漫画" -> COMIC
+                "短剧", "视频" -> VIDEO
                 // 第 3 步：兜底 —— tab 为 "小说" 或解析失败，都归在线小说
                 else -> ONLINE
             }
@@ -113,8 +117,14 @@ enum class ShelfKind {
          * **任一步失败都返回 null（不抛异常）** —— 本地书走的就是这条路径，
          * 判 null 是正常流程而非错误。
          */
-        fun decodeTab(bookUrl: String?): String? {
-            val url = bookUrl.orEmpty()
+        /**
+         * 从 `bookUrl` / `chapterUrl` 的 base64 载荷里解出 JSON 对象。
+         *
+         * 避免二次解码：仅当存在 `eyJ` base64 锚点且解码结果是合法 JSON 对象时返回。
+         * 任一步失败均返回 null（不抛异常）。
+         */
+        fun decodePayloadObject(rawUrl: String?): kotlinx.serialization.json.JsonObject? {
+            val url = rawUrl.orEmpty()
             if (url.isEmpty()) return null
             return runCatching {
                 val start = url.indexOf(BASE64_ANCHOR)
@@ -124,9 +134,12 @@ enum class ShelfKind {
                 val payload = url.substring(start, if (end < 0) url.length else end)
                 if (payload.isEmpty()) return null
                 val decoded = String(Base64.getDecoder().decode(payload), Charsets.UTF_8)
-                json.parseToJsonElement(decoded).jsonObject["tab"]?.jsonPrimitive?.content
+                json.parseToJsonElement(decoded).jsonObject
             }.getOrNull()
         }
+
+        fun decodeTab(bookUrl: String?): String? =
+            decodePayloadObject(bookUrl)?.get("tab")?.jsonPrimitive?.content
 
         private fun isBase64Char(c: Char): Boolean =
             c in 'A'..'Z' || c in 'a'..'z' || c in '0'..'9' || c == '+' || c == '/' || c == '='
