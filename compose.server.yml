@@ -5,14 +5,14 @@ services:
     restart: unless-stopped
 
     ports:
-      - "8080:8080"
+      - "38080:8080"
 
     # 旧版部署若使用 Docker 命名卷 `legado-data:/data`：
     #   方式 A（零迁移沿用旧命名卷）：docker compose -f compose.server.yml -f compose.legacy-volume.yml up -d
     #   方式 B（迁移到宿主机目录 ./data）：见 docs/acceptance/LOCAL-LIBRARY-DEPLOY-GUIDE.md
     volumes:
-      - ${LEGADO_DATA_VOLUME:-./data}:/data
-      - ${LEGADO_BOOKS_VOLUME:-./books}:/books:ro
+      - ./data:/data
+      - ./books:/books:ro
 
     environment:
       TZ: Asia/Shanghai
