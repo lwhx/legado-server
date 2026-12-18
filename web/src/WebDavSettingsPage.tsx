@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { i18n } from './i18n'
-import { api, joinWebDavPath, webDavFileUrl, WebDavInfo, ProgressSyncSettings, BackupExportSettings, AutoCacheSettings } from './api'
+import { api, joinWebDavPath, webDavFileUrl, WebDavInfo, ProgressSyncSettings, BackupExportSettings, AutoCacheSettings, VideoProxySettings, VideoProxySourcePolicy, VideoDiagnosticsResponse, SourceSummary } from './api'
 import { toast } from './Toast'
 import { backupImportNotes } from './backupImportNotes'
 import { Icon } from './icons'
@@ -160,6 +160,16 @@ export function WebDavSettingsPage() {
   // 本地书籍导入（仅 TXT / EPUB）
   const localBookInputRef = useRef<HTMLInputElement>(null)
   const [localBookBusy, setLocalBookBusy] = useState(false)
+
+  // 视频与短剧第 2 阶段：受控媒体转发配置（默认关闭）与脱敏运行诊断
+  const [videoProxySettings, setVideoProxySettings] = useState<VideoProxySettings | null>(null)
+  const [videoDiagnostics, setVideoDiagnostics] = useState<VideoDiagnosticsResponse | null>(null)
+  const [videoSources, setVideoSources] = useState<SourceSummary[]>([])
+  const [videoProxySaving, setVideoProxySaving] = useState(false)
+  const [newPolicySourceId, setNewPolicySourceId] = useState('')
+  const [newPolicyDomains, setNewPolicyDomains] = useState('')
+  const [newPolicyPorts, setNewPolicyPorts] = useState('80,443')
+  const [newPolicyReferer, setNewPolicyReferer] = useState('')
 
   /** 产品约束：本地书籍只支持 TXT 与 EPUB，前端先过滤一次，避免上传后才发现不支持。 */
   const LOCAL_BOOK_ACCEPT = LOCAL_BOOK_ACCEPT_ATTR
@@ -455,9 +465,77 @@ export function WebDavSettingsPage() {
     void loadExportSettings()
   }, [loadExportSettings])
 
+  const loadVideoProxyState = useCallback(async () => {
+    try {
+      const [cfg, diag, srcList] = await Promise.all([
+        api.videoProxySettings(),
+        api.videoDiagnostics(),
+        api.sources().catch(() => [] as SourceSummary[]),
+      ])
+      setVideoProxySettings(cfg)
+      setVideoDiagnostics(diag)
+      setVideoSources(srcList)
+    } catch {
+      setVideoProxySettings(null)
+    }
+  }, [])
+
+  const persistVideoProxySettings = useCallback(async (next: VideoProxySettings, message?: string) => {
+    setVideoProxySaving(true)
+    try {
+      const saved = await api.saveVideoProxySettings(next)
+      setVideoProxySettings(saved)
+      const diag = await api.videoDiagnostics().catch(() => null)
+      if (diag) setVideoDiagnostics(diag)
+      if (message) toast.success(message)
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : t('webdav.saveFailed', { defaultValue: '保存失败' }))
+    } finally {
+      setVideoProxySaving(false)
+    }
+  }, [t])
+
+  const handleAddVideoProxyPolicy = () => {
+    if (!videoProxySettings) return
+    const sourceId = newPolicySourceId.trim()
+    const domains = newPolicyDomains.split(/[,，\s]+/).map(s => s.trim()).filter(Boolean)
+    const ports = newPolicyPorts.split(/[,，\s]+/).map(s => Number(s.trim())).filter(p => Number.isInteger(p) && p >= 1 && p <= 65535)
+    if (!sourceId) {
+      toast.warning(t('video.proxySelectSourceFirst', { defaultValue: '请先输入或选择要配置受控转发的书源 ID' }))
+      return
+    }
+    if (domains.length === 0) {
+      toast.warning(t('video.proxyDomainsRequired', { defaultValue: '必须至少填写一个允许转发的媒体域名（禁止通配符 *）' }))
+      return
+    }
+    const policy: VideoProxySourcePolicy = {
+      sourceId,
+      enabled: true,
+      allowedDomains: domains,
+      allowedPorts: ports.length > 0 ? ports : [80, 443],
+      allowedSchemes: ['https', 'http'],
+      allowReferer: true,
+      customReferer: newPolicyReferer.trim() || null,
+      customUserAgent: null,
+      allowUpstreamCookies: false,
+    }
+    const rest = videoProxySettings.sourcePolicies.filter(p => p.sourceId !== sourceId)
+    void persistVideoProxySettings(
+      { ...videoProxySettings, sourcePolicies: [...rest, policy] },
+      t('video.proxyPolicySaved', { defaultValue: '书源转发白名单已保存' }),
+    )
+    setNewPolicySourceId('')
+    setNewPolicyDomains('')
+    setNewPolicyReferer('')
+  }
+
   useEffect(() => {
     void loadAutoCacheSettings()
   }, [loadAutoCacheSettings])
+
+  useEffect(() => {
+    void loadVideoProxyState()
+  }, [loadVideoProxyState])
 
   const refresh = () => void load(path)
 
@@ -945,6 +1023,152 @@ export function WebDavSettingsPage() {
         <p className="webdav-section-desc">
           {t('webdav.localBooksHint', { defaultValue: '支持 TXT 与 EPUB 两种格式，可一次选择多本。TXT 会自动探测编码（UTF-8 / GB18030）并按章节标题智能分章；EPUB 会读取其自带目录与封面。导入后书籍进入书架，可直接在线阅读。' })}
         </p>
+      </section>
+
+      {/* 第 2 阶段：视频与短剧受控媒体转发配置（默认关闭）与脱敏诊断 */}
+      <section className="webdav-section" aria-label={t('video.proxySectionTitle', { defaultValue: '视频与短剧受控转发' })}>
+        <div className="webdav-files-head">
+          <h2 className="webdav-section-title">{t('video.proxySectionTitle', { defaultValue: '视频与短剧受控转发（默认关闭）' })}</h2>
+          <button
+            type="button"
+            className="subtle-button"
+            onClick={() => void loadVideoProxyState()}
+            disabled={videoProxySaving}
+          >
+            <Icon name="refresh" />
+            <span>{t('video.proxyRefreshDiag', { defaultValue: '刷新诊断' })}</span>
+          </button>
+        </div>
+        <p className="webdav-subtitle">
+          {t('video.proxySectionDesc', {
+            defaultValue: '仅对显式配置了域名、端口与协议白名单的书源签发短期会话绑定句柄，不提供任意 URL 开放代理，不透传本站 Cookie，不转码不落盘。',
+          })}
+        </p>
+
+        {videoProxySettings && (
+          <div style={{ display: 'grid', gap: 12 }}>
+            <label className="video-toggle-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+              <input
+                type="checkbox"
+                checked={videoProxySettings.enabled}
+                disabled={videoProxySaving || videoProxySettings.envOverrideEnabled !== null && videoProxySettings.envOverrideEnabled !== undefined}
+                onChange={e => void persistVideoProxySettings(
+                  { ...videoProxySettings, enabled: e.target.checked },
+                  e.target.checked
+                    ? t('video.proxyEnabledToast', { defaultValue: '已开启视频受控转发（仅白名单书源生效）' })
+                    : t('video.proxyDisabledToast', { defaultValue: '已关闭视频受控转发（恢复纯直连模式）' }),
+                )}
+              />
+              <span>
+                {t('video.proxyGlobalToggle', { defaultValue: '启用视频受控媒体转发' })}
+                {videoProxySettings.envOverrideEnabled !== null && videoProxySettings.envOverrideEnabled !== undefined && (
+                  ` (${t('video.proxyEnvLocked', { value: String(videoProxySettings.envOverrideEnabled), defaultValue: `已由环境变量强制设为 ${videoProxySettings.envOverrideEnabled}` })})`
+                )}
+              </span>
+            </label>
+
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+              <input
+                type="text"
+                list="video-proxy-source-list"
+                className="text-input"
+                placeholder={t('video.proxySourcePlaceholder', { defaultValue: '书源 ID（下拉选择或输入）' })}
+                value={newPolicySourceId}
+                onChange={e => setNewPolicySourceId(e.target.value)}
+                style={{ minWidth: 180 }}
+              />
+              <datalist id="video-proxy-source-list">
+                {videoSources.map(s => (
+                  <option key={s.id} value={s.id}>{s.name}</option>
+                ))}
+              </datalist>
+              <input
+                type="text"
+                className="text-input"
+                placeholder={t('video.proxyDomainsPlaceholder', { defaultValue: '允许域名，逗号分隔（如 cdn.example.com）' })}
+                value={newPolicyDomains}
+                onChange={e => setNewPolicyDomains(e.target.value)}
+                style={{ minWidth: 240, flex: 1 }}
+              />
+              <input
+                type="text"
+                className="text-input"
+                placeholder={t('video.proxyPortsPlaceholder', { defaultValue: '端口（默认 80,443）' })}
+                value={newPolicyPorts}
+                onChange={e => setNewPolicyPorts(e.target.value)}
+                style={{ width: 120 }}
+              />
+              <input
+                type="text"
+                className="text-input"
+                placeholder={t('video.proxyRefererPlaceholder', { defaultValue: '可选自定义 Referer' })}
+                value={newPolicyReferer}
+                onChange={e => setNewPolicyReferer(e.target.value)}
+                style={{ minWidth: 180 }}
+              />
+              <button
+                type="button"
+                className="primary-button"
+                disabled={videoProxySaving}
+                onClick={handleAddVideoProxyPolicy}
+              >
+                {t('video.proxyAddPolicy', { defaultValue: '保存白名单' })}
+              </button>
+            </div>
+
+            {videoProxySettings.sourcePolicies.length > 0 && (
+              <ul className="webdav-file-list">
+                {videoProxySettings.sourcePolicies.map(policy => (
+                  <li key={policy.sourceId} className="webdav-file-row">
+                    <div className="webdav-file-main">
+                      <span className="webdav-file-name">{policy.sourceId}</span>
+                      <span className="webdav-file-meta">
+                        {policy.allowedSchemes.join('/')} · {policy.allowedDomains.join(', ')} · :{policy.allowedPorts.join(',')}
+                        {policy.customReferer ? ` · Referer: ${policy.customReferer}` : ''}
+                      </span>
+                    </div>
+                    <div className="webdav-file-actions">
+                      <button
+                        type="button"
+                        className="subtle-button"
+                        disabled={videoProxySaving}
+                        onClick={() => void persistVideoProxySettings({
+                          ...videoProxySettings,
+                          sourcePolicies: videoProxySettings.sourcePolicies.map(p =>
+                            p.sourceId === policy.sourceId ? { ...p, enabled: !p.enabled } : p,
+                          ),
+                        })}
+                      >
+                        {policy.enabled ? t('common.disable', { defaultValue: '停用' }) : t('common.enable', { defaultValue: '启用' })}
+                      </button>
+                      <button
+                        type="button"
+                        className="danger-btn"
+                        disabled={videoProxySaving}
+                        onClick={() => void persistVideoProxySettings({
+                          ...videoProxySettings,
+                          sourcePolicies: videoProxySettings.sourcePolicies.filter(p => p.sourceId !== policy.sourceId),
+                        })}
+                      >
+                        {t('common.delete', { defaultValue: '删除' })}
+                      </button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            {videoDiagnostics && (
+              <div className="webdav-file-meta" style={{ display: 'flex', flexWrap: 'wrap', gap: 14 }}>
+                <span>{t('video.diagStreams', { count: videoDiagnostics.activeStreams, defaultValue: `活动流：${videoDiagnostics.activeStreams}` })}</span>
+                <span>{t('video.diagHandles', { count: videoDiagnostics.activeHandles, defaultValue: `有效句柄：${videoDiagnostics.activeHandles}` })}</span>
+                <span>{t('video.diagForwarded', { size: formatDavSize(videoDiagnostics.forwardedBytes), defaultValue: `已转发：${formatDavSize(videoDiagnostics.forwardedBytes)}` })}</span>
+                <span>{t('video.diagFirstByte', { ms: videoDiagnostics.averageFirstByteMs, defaultValue: `平均首字节：${videoDiagnostics.averageFirstByteMs} ms` })}</span>
+                <span>{t('video.diagCache', { hits: videoDiagnostics.cacheHits, misses: videoDiagnostics.cacheMisses, defaultValue: `解析缓存命中/未命中：${videoDiagnostics.cacheHits}/${videoDiagnostics.cacheMisses}` })}</span>
+              </div>
+            )}
+          </div>
+        )}
       </section>
 
       <section className="webdav-section">

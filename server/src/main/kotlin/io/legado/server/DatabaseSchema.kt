@@ -480,6 +480,35 @@ internal object DatabaseSchema {
                 );
                 create index if not exists idx_library_duplicates_group on library_duplicates(group_key);
                 create index if not exists idx_library_duplicates_book on library_duplicates(book_id);
+                -- ------------------------------------------------------------------
+                -- 视频与短剧第 2 阶段：逐集观看历史与跨设备版本仲裁
+                -- ------------------------------------------------------------------
+                create table if not exists video_episode_history (
+                  user_scope text not null default 'default',
+                  source_id text not null,
+                  book_url text not null,
+                  episode_id text not null,
+                  chapter_index integer not null default 0,
+                  chapter_title text,
+                  chapter_url text not null default '',
+                  position_ms integer not null default 0,
+                  duration_ms integer,
+                  completed integer not null default 0,
+                  revision integer not null default 1,
+                  reset_revision integer not null default 0,
+                  updated_at integer not null default 0,
+                  primary key (user_scope, source_id, book_url, episode_id)
+                );
+                create index if not exists idx_video_episode_history_book on video_episode_history(user_scope, source_id, book_url, updated_at desc);
+                create table if not exists video_series_revision (
+                  user_scope text not null default 'default',
+                  source_id text not null,
+                  book_url text not null,
+                  revision integer not null default 0,
+                  reset_revision integer not null default 0,
+                  updated_at integer not null default 0,
+                  primary key (user_scope, source_id, book_url)
+                );
                 """.trimIndent()
 
     private val CREATE_TABLE_RE = Regex("""(?is)^create\s+table\s+(?:if\s+not\s+exists\s+)?([`"\w.]+)\s*\((.*)\)$""")

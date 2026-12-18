@@ -6,7 +6,9 @@ import {
   type Chapter,
   type ReadingProgress,
   type SearchResult,
+  type VideoEpisodeHistoryItem,
   type VideoMediaResponse,
+  type VideoProgressConflictInfo,
   type VideoWebpageResponse,
 } from './api'
 import { Icon } from './icons'
@@ -25,13 +27,16 @@ import {
   VIDEO_EPISODE_SEGMENT_THRESHOLD,
   VIDEO_RATE_PRESETS,
   VideoProgressSaver,
+  type VideoProgressPayload,
   type VideoSyncState,
   buildEpisodeSegments,
   computeScrollRatio,
+  computeVideoRetryDelayMs,
   extractEpisodeId,
   findFirstPlayableIndex,
   findNextPlayableIndex,
   formatVideoTime,
+  isRetryableVideoResolveError,
   isVolumeChapter,
   loadVideoAutoNext,
   loadVideoPlaybackRate,
@@ -206,11 +211,19 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
 
   const [syncState, setSyncState] = useState<VideoSyncState>('idle')
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null)
+  const [episodeHistory, setEpisodeHistory] = useState<Record<string, VideoEpisodeHistoryItem>>({})
+  const [progressConflict, setProgressConflict] = useState<{
+    conflict: VideoProgressConflictInfo
+    localPayload: VideoProgressPayload
+  } | null>(null)
+  const [retryStatusText, setRetryStatusText] = useState<string | null>(null)
 
-  // Refs：并发控制、单集隔离与防重入
+  // Refs：并发控制、单集隔离、过期单次刷新与退避重试取消
   const artMountRef = useRef<HTMLDivElement | null>(null)
   const controllerRef = useRef<VideoPlaybackController | null>(null)
   const resolveAbortRef = useRef<AbortController | null>(null)
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const expiryRefreshedEpisodeRef = useRef<string | null>(null)
   const requestSeqRef = useRef(0)
   const endedHandledSeqRef = useRef<number>(-1)
   const pendingSeekSecRef = useRef<number>(
@@ -237,16 +250,17 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
   const selectedIndexRef = useRef(selectedIndex)
   selectedIndexRef.current = selectedIndex
 
-  // 串行进度保存器
+  // 串行进度保存器（支持第 2 阶段跨设备 revision 冲突检测与重置代数防复活）
   const saverRef = useRef<VideoProgressSaver | null>(null)
   if (!saverRef.current) {
     saverRef.current = new VideoProgressSaver({
-      send: async (payload, options) => {
-        await api.saveVideoProgress(payload, options)
-      },
+      send: async (payload, options) => api.saveVideoProgress(payload, options),
       onStateChange: (next, syncedAt) => {
         setSyncState(next)
         setLastSyncedAt(syncedAt)
+      },
+      onConflict: (conflict, localPayload) => {
+        setProgressConflict({ conflict, localPayload })
       },
     })
   }
@@ -299,10 +313,26 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
       chapterIndex: loaded.chapter.index,
       scrollPosition,
       positionMs: rawPosMs,
+      durationMs,
       chapterTitle: loaded.chapter.title,
       episodeId: loaded.episodeId,
       completed: isCompleted,
     }
+    setEpisodeHistory(prev => ({
+      ...prev,
+      [loaded.episodeId]: {
+        episodeId: loaded.episodeId,
+        chapterIndex: loaded.chapter.index,
+        chapterTitle: loaded.chapter.title,
+        chapterUrl: loaded.chapter.url,
+        positionMs: rawPosMs,
+        durationMs,
+        completed: isCompleted,
+        revision: prev[loaded.episodeId]?.revision ?? 0,
+        resetRevision: prev[loaded.episodeId]?.resetRevision ?? 0,
+        updatedAt: Date.now(),
+      },
+    }))
     if (mode === 'tick') {
       void saver.reportTick(input)
     } else {
@@ -350,6 +380,8 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
     switch (info.kind) {
       case 'offline':
         return { code: 'offline', message: t('video.errOffline', '当前网络已断开，恢复连接后点击重试'), retryable: true }
+      case 'expired':
+        return { code: 'media_expired', message: t('video.errExpired', '播放地址已过期或失效，请重试刷新地址或换源'), retryable: true, needsSwitchSource: true }
       case 'decode':
         return { code: 'decode_error', message: t('video.errDecode', '视频解码失败，可能是编码格式不兼容或分片损坏，请重试或换源'), retryable: true, needsSwitchSource: true }
       case 'unsupported':
@@ -359,10 +391,25 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
     }
   }, [t])
 
-  // 加载并解析单集（严格并发隔离：仅最新 seq 允许挂载播放与更新状态）
+  const clearPendingRetryTimer = useCallback(() => {
+    if (retryTimerRef.current !== null) {
+      clearTimeout(retryTimerRef.current)
+      retryTimerRef.current = null
+    }
+    setRetryStatusText(null)
+  }, [])
+
+  // 加载并解析单集（严格并发隔离：仅最新 seq 允许挂载播放与更新状态；支持过期单次自动续签与 1s/3s 退避重试）
   const loadEpisode = useCallback(async (
     targetIndex: number,
-    options?: { forceRefresh?: boolean; seekSec?: number; autoPlay?: boolean; preserveResumePrompt?: boolean },
+    options?: {
+      forceRefresh?: boolean
+      seekSec?: number
+      autoPlay?: boolean
+      preserveResumePrompt?: boolean
+      isExpiryRefresh?: boolean
+      retryAttempt?: number
+    },
   ) => {
     const curBook = bookRef.current
     const chapter = curBook.chapters[targetIndex]
@@ -376,12 +423,19 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
       return
     }
 
+    const retryAttempt = options?.retryAttempt ?? 0
+    const episodeKey = `${curBook.details.sourceId}\u0000${curBook.bookUrl}\u0000${extractEpisodeId(chapter.url)}`
+    if (!options?.isExpiryRefresh && retryAttempt === 0) {
+      expiryRefreshedEpisodeRef.current = null
+    }
+
     // 切集前先同步当前已成功播放集的最新位置（仅当目标集不同时）
     if (loadedEpisodeRef.current && loadedEpisodeRef.current.chapter.url !== chapter.url) {
       flushLoadedProgress('flush')
     }
 
-    // 取消上一个未完成请求并销毁当前播放器实例
+    // 取消上一个未完成请求、挂起重试定时器并销毁当前播放器实例
+    clearPendingRetryTimer()
     resolveAbortRef.current?.abort()
     const abortCtrl = new AbortController()
     resolveAbortRef.current = abortCtrl
@@ -522,16 +576,58 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
         },
         onError: (mediaErr) => {
           if (mySeq !== requestSeqRef.current) return
+          const nearOrPastExpiry = typeof result.expiresAt === 'number' && result.expiresAt > 0 && Date.now() >= result.expiresAt - 15_000
+          const looksExpired = mediaErr.kind === 'expired' || (mediaErr.kind === 'network' && nearOrPastExpiry)
+          // 第 2 阶段：明确过期时按原集仅自动重解析一次，并恢复原播放秒数
+          if (looksExpired && expiryRefreshedEpisodeRef.current !== episodeKey) {
+            expiryRefreshedEpisodeRef.current = episodeKey
+            const resumeSec = Math.max(0, Math.floor(loadedEpisodeRef.current?.currentSec ?? initialSeekSec))
+            toast.info(t('video.refreshingExpiredUrl', '播放地址已过期，正在自动刷新并恢复原进度…'))
+            void loadEpisode(targetIndex, {
+              forceRefresh: true,
+              seekSec: resumeSec,
+              autoPlay: true,
+              isExpiryRefresh: true,
+            })
+            return
+          }
           setErrorView(formatMediaError(mediaErr))
           setPlayerState('error')
         },
       })
     } catch (err) {
       if (abortCtrl.signal.aborted || mySeq !== requestSeqRef.current) return
+      // 第 2 阶段：普通超时/临时上游故障最多自动重试 2 次（1s / 3s 退避）；权限/登录/用户取消绝不循环重试
+      const nextAttempt = retryAttempt + 1
+      const retryDelay = isRetryableVideoResolveError(err) ? computeVideoRetryDelayMs(nextAttempt) : null
+      if (retryDelay !== null) {
+        setRetryStatusText(
+          t('video.autoRetrying', {
+            attempt: nextAttempt,
+            max: 2,
+            seconds: Math.round(retryDelay / 1000),
+            defaultValue: `请求暂时异常，${Math.round(retryDelay / 1000)} 秒后自动重试（第 ${nextAttempt}/2 次）…`,
+          }),
+        )
+        retryTimerRef.current = setTimeout(() => {
+          if (mySeq !== requestSeqRef.current) return
+          retryTimerRef.current = null
+          setRetryStatusText(null)
+          void loadEpisode(targetIndex, {
+            forceRefresh: Boolean(options?.forceRefresh),
+            seekSec: initialSeekSec,
+            autoPlay: options?.autoPlay,
+            preserveResumePrompt: options?.preserveResumePrompt,
+            isExpiryRefresh: options?.isExpiryRefresh,
+            retryAttempt: nextAttempt,
+          })
+        }, retryDelay)
+        return
+      }
       setErrorView(formatApiError(err))
       setPlayerState('error')
     }
-  }, [flushLoadedProgress, formatApiError, formatMediaError, t])
+  }, [clearPendingRetryTimer, flushLoadedProgress, formatApiError, formatMediaError, t])
 
   // 初次进入先向服务端拉取最新进度（防 F5 刷新 #reader 时 sessionStorage 快照过期），再解析首播剧集
   useEffect(() => {
@@ -545,8 +641,22 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
       pendingSeekSecRef.current = 0
 
       try {
-        const fresh = await api.progress(openBook.details.sourceId, openBook.bookUrl, initAbort.signal)
+        const historyResp = await api.videoHistory(openBook.details.sourceId, openBook.bookUrl, initAbort.signal).catch(() => null)
         if (!active || initAbort.signal.aborted) return
+        if (historyResp) {
+          saverRef.current?.syncServerMeta(historyResp.currentRevision, historyResp.resetRevision)
+          const map: Record<string, VideoEpisodeHistoryItem> = {}
+          for (const ep of historyResp.episodes) {
+            map[ep.episodeId] = ep
+          }
+          setEpisodeHistory(map)
+        }
+        const fresh = historyResp?.latestProgress
+          ?? (await api.progress(openBook.details.sourceId, openBook.bookUrl, initAbort.signal))
+        if (!active || initAbort.signal.aborted) return
+        if (fresh) {
+          saverRef.current?.syncServerMeta(fresh.revision, fresh.resetRevision)
+        }
         if (fresh && (!openBook.progress || fresh.updatedAt > openBook.progress.updatedAt)) {
           const freshMatch = matchProgressEpisode(openBook.chapters, fresh)
           if (freshMatch.kind === 'matched') {
@@ -593,6 +703,7 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
     return () => {
       active = false
       initAbort.abort()
+      clearPendingRetryTimer()
       resolveAbortRef.current?.abort()
       requestSeqRef.current++
       flushLoadedProgress('flush', { keepalive: true })
@@ -726,6 +837,8 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
       saverRef.current?.markCleared()
       await api.deleteProgress(book.details.sourceId, book.bookUrl)
       removeOfflineProgress(book.details.sourceId, book.bookUrl)
+      setEpisodeHistory({})
+      setProgressConflict(null)
       setResumePrompt(null)
       setTocNotice(null)
       if (loadedEpisodeRef.current) {
@@ -858,6 +971,8 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
         return t('video.syncOfflinePending', '离线待同步')
       case 'error':
         return t('video.syncFailed', '同步失败，将重试')
+      case 'conflict':
+        return t('video.syncConflict', '进度冲突待确认')
       default:
         return ''
     }
@@ -1015,6 +1130,67 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
         </div>
       )}
 
+      {/* 第 2 阶段：跨设备进度冲突提示条（绝不强行按最大集数或最大秒数静默覆盖） */}
+      {progressConflict && (
+        <div className="video-banner" role="alert">
+          <span>
+            {progressConflict.conflict.serverProgress
+              ? t('video.conflictPrompt', {
+                  title: progressConflict.conflict.serverProgress.chapterTitle || `#${progressConflict.conflict.serverProgress.chapterIndex + 1}`,
+                  time: formatVideoTime(progressConflict.conflict.serverProgress.positionMs),
+                  defaultValue: `另一台设备已更新进度至「${progressConflict.conflict.serverProgress.chapterTitle || `#${progressConflict.conflict.serverProgress.chapterIndex + 1}`}」${formatVideoTime(progressConflict.conflict.serverProgress.positionMs)}`,
+                })
+              : t('video.conflictPromptGeneric', '另一台设备已更新或清空了这部短剧的观看进度，请选择处理方式')}
+          </span>
+          <div className="video-banner-actions">
+            <button
+              type="button"
+              className="primary-button"
+              onClick={() => {
+                const { conflict } = progressConflict
+                saverRef.current?.adoptServerProgress(conflict.serverRevision, conflict.resetRevision)
+                setProgressConflict(null)
+                if (conflict.serverProgress) {
+                  const matched = matchProgressEpisode(book.chapters, conflict.serverProgress)
+                  if (matched.kind === 'matched') {
+                    const seekSec = matched.completed ? 0 : Math.floor(matched.resumePositionMs / 1000)
+                    void loadEpisode(matched.index, { seekSec, autoPlay: true })
+                  }
+                }
+              }}
+            >
+              {t('video.adoptRemoteProgress', '采用最新进度')}
+            </button>
+            <button
+              type="button"
+              className="subtle-button"
+              onClick={() => {
+                const { conflict, localPayload } = progressConflict
+                setProgressConflict(null)
+                void saverRef.current?.forceOverwriteNow(
+                  {
+                    sourceId: localPayload.sourceId,
+                    bookUrl: localPayload.bookUrl,
+                    chapterUrl: localPayload.chapterUrl,
+                    chapterIndex: localPayload.chapterIndex,
+                    scrollPosition: localPayload.scrollPosition,
+                    positionMs: localPayload.positionMs,
+                    durationMs: localPayload.durationMs,
+                    chapterTitle: localPayload.chapterTitle,
+                    episodeId: localPayload.episodeId,
+                    completed: localPayload.completed,
+                  },
+                  conflict.serverRevision,
+                  conflict.resetRevision,
+                )
+              }}
+            >
+              {t('video.keepLocalProgress', '保留本机进度')}
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* 主体：左播放区 + 右/底选集栏 */}
       <div className="video-body">
         <div className="video-stage-column">
@@ -1028,7 +1204,7 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
             {playerState === 'resolving' && (
               <div className="video-overlay-card" role="status">
                 <h3>{t('video.resolvingTitle', '正在解析剧集地址...')}</h3>
-                <p>{currentChapter?.title ?? ''}</p>
+                <p>{retryStatusText || currentChapter?.title || ''}</p>
               </div>
             )}
 
@@ -1236,7 +1412,7 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
                 {formatVideoTime(currentSec * 1000)} / {formatVideoTime(durationSec * 1000)}
               </span>
               {syncLabel && (
-                <span className={`video-sync-badge ${syncState === 'offline_pending' || syncState === 'error' ? 'warn' : ''}`}>
+                <span className={`video-sync-badge ${syncState === 'offline_pending' || syncState === 'error' || syncState === 'conflict' ? 'warn' : ''}`}>
                   {syncLabel}
                 </span>
               )}
@@ -1354,6 +1530,15 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
                     )
                   }
                   const active = idx === selectedIndex
+                  const epId = extractEpisodeId(chapter.url)
+                  const watched = episodeHistory[epId]
+                  const watchedTag = watched
+                    ? (watched.completed
+                        ? t('video.episodeWatchedDone', '已看完')
+                        : watched.positionMs >= 3000
+                          ? t('video.episodeWatchedAt', { time: formatVideoTime(watched.positionMs), defaultValue: `看到 ${formatVideoTime(watched.positionMs)}` })
+                          : '')
+                    : ''
                   return (
                     <button
                       type="button"
@@ -1370,13 +1555,15 @@ export function VideoPlayerScreen({ openBook, startIndex, onClose, theme }: Vide
                       }}
                     >
                       <span className="video-episode-item-title">{chapter.title}</span>
-                      {active && (
+                      {active ? (
                         <span className="video-episode-item-tag">
                           {playerState === 'playing'
                             ? t('video.playingNow', '播放中')
                             : t('video.currentEpisode', '当前')}
                         </span>
-                      )}
+                      ) : watchedTag ? (
+                        <span className="video-episode-item-tag">{watchedTag}</span>
+                      ) : null}
                     </button>
                   )
                 })}

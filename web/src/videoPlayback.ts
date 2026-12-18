@@ -3,11 +3,12 @@ import type Hls from 'hls.js'
 
 export type VideoFormat = 'mp4' | 'hls'
 export type VideoPlaybackStrategy = 'native-mp4' | 'hls-js' | 'native-hls' | 'unsupported'
-export type VideoMediaErrorKind = 'offline' | 'network' | 'decode' | 'unsupported' | 'aborted'
+export type VideoMediaErrorKind = 'offline' | 'network' | 'decode' | 'unsupported' | 'aborted' | 'expired'
 
 export interface VideoMediaErrorInfo {
   kind: VideoMediaErrorKind
   retryable: boolean
+  httpStatus?: number
   detail?: string
 }
 
@@ -51,15 +52,19 @@ export function classifyVideoMediaError(
   mediaErrorCode?: number | null,
   hlsErrorType?: string | null,
   offline = false,
+  httpStatus?: number | null,
 ): VideoMediaErrorInfo {
   if (offline) {
     return { kind: 'offline', retryable: true, detail: 'offline' }
   }
+  if (httpStatus === 410 || httpStatus === 403) {
+    return { kind: 'expired', retryable: true, httpStatus, detail: `HTTP_${httpStatus}` }
+  }
   if (hlsErrorType === 'networkError') {
-    return { kind: 'network', retryable: true, detail: hlsErrorType }
+    return { kind: 'network', retryable: true, httpStatus: httpStatus ?? undefined, detail: hlsErrorType }
   }
   if (hlsErrorType === 'mediaError') {
-    return { kind: 'decode', retryable: true, detail: hlsErrorType }
+    return { kind: 'decode', retryable: true, httpStatus: httpStatus ?? undefined, detail: hlsErrorType }
   }
   switch (mediaErrorCode) {
     case 1:
@@ -71,7 +76,7 @@ export function classifyVideoMediaError(
     case 4:
       return { kind: 'unsupported', retryable: true, detail: 'MEDIA_ERR_SRC_NOT_SUPPORTED' }
     default:
-      return { kind: 'network', retryable: true, detail: hlsErrorType ?? undefined }
+      return { kind: 'network', retryable: true, httpStatus: httpStatus ?? undefined, detail: hlsErrorType ?? undefined }
   }
 }
 
@@ -244,7 +249,8 @@ export class VideoPlaybackController {
               return
             }
             const offline = typeof navigator !== 'undefined' && navigator.onLine === false
-            options.onError?.(classifyVideoMediaError(null, String(data.type ?? ''), offline))
+            const httpStatus = (data as { response?: { code?: number } }).response?.code ?? null
+            options.onError?.(classifyVideoMediaError(null, String(data.type ?? ''), offline, httpStatus))
           })
         },
       },

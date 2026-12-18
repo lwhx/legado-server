@@ -688,6 +688,10 @@ export interface OfflineProgressItem {
   bookKind?: string
   episodeId?: string | null
   completed?: boolean | null
+  durationMs?: number | null
+  baseRevision?: number | null
+  resetRevision?: number | null
+  forceOverwrite?: boolean
 }
 
 export function enqueueOfflineProgress(progress: OfflineProgressItem): void {

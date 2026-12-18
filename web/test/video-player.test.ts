@@ -7,20 +7,23 @@ import { fileURLToPath } from 'node:url'
 import { renderToStaticMarkup } from 'react-dom/server'
 import '../src/i18n'
 import { changeAppLanguage } from '../src/i18n'
-import type { Chapter, ReadingProgress } from '../src/api'
+import { ApiHttpError, type Chapter, type ReadingProgress } from '../src/api'
 import {
   VideoProgressSaver,
   buildEpisodeSegments,
   computeScrollRatio,
+  computeVideoRetryDelayMs,
   extractEpisodeId,
   findFirstPlayableIndex,
   findNextPlayableIndex,
   formatVideoTime,
+  isRetryableVideoResolveError,
   isVolumeChapter,
   locateEpisodeSegment,
   matchProgressEpisode,
   shouldOfferResumePrompt,
 } from '../src/videoProgress'
+import { WebDavSettingsPage } from '../src/WebDavSettingsPage'
 import {
   classifyVideoMediaError,
   isAutoplayBlockedError,
@@ -289,4 +292,123 @@ test('静态约束 - video-player.css 零写死颜色、无 createPortal、SW �
   const readerReturnIdx = mainSrc.indexOf('<ReaderScreen', videoBranchIdx)
   assert.ok(videoBranchIdx > 0 && readerReturnIdx > videoBranchIdx, '视频分支必须在 ReaderScreen 之前分派')
   assert.ok(mainSrc.includes("if (item.bookKind !== 'video')"), '视频作品必须跳过小说进度文件 mergeProgress')
+})
+
+test('第 2 阶段 - 退避重试判定、过期错误识别、跨设备 409 冲突仲裁与设置页无头渲染', async () => {
+  // 1. 退避时间：1s, 3s，超过 2 次返回 null
+  assert.equal(computeVideoRetryDelayMs(1), 1000)
+  assert.equal(computeVideoRetryDelayMs(2), 3000)
+  assert.equal(computeVideoRetryDelayMs(3), null)
+  assert.equal(computeVideoRetryDelayMs(0), null)
+
+  // 2. 禁止对 401/403/422/video_disabled/AbortError 自动循环重试；允许 502/504/临时异常重试
+  assert.equal(isRetryableVideoResolveError(new ApiHttpError('timeout', 504, 'source_timeout', true)), true)
+  assert.equal(isRetryableVideoResolveError(new ApiHttpError('bad gw', 502, 'source_failed', true)), true)
+  assert.equal(isRetryableVideoResolveError(new ApiHttpError('expired', 401, 'session_expired', false)), false)
+  assert.equal(isRetryableVideoResolveError(new ApiHttpError('auth', 403, 'source_auth_required', false)), false)
+  assert.equal(isRetryableVideoResolveError(new ApiHttpError('disabled', 503, 'video_disabled', false)), false)
+  assert.equal(isRetryableVideoResolveError(new ApiHttpError('unsupported', 422, 'unsupported_format', false)), false)
+  const abortErr = new Error('aborted')
+  abortErr.name = 'AbortError'
+  assert.equal(isRetryableVideoResolveError(abortErr), false)
+
+  // 3. HTTP 410/403 媒体错误准确归类为 expired（用于触发单次自动续签）
+  assert.equal(classifyVideoMediaError(null, 'networkError', false, 410).kind, 'expired')
+  assert.equal(classifyVideoMediaError(null, 'networkError', false, 403).kind, 'expired')
+
+  // 4. VideoProgressSaver 跨设备冲突检测与显式抉择
+  let now = 50_000
+  let conflictSeen = false
+  let forceWrites = 0
+  const saver = new VideoProgressSaver({
+    now: () => now,
+    send: async (payload) => {
+      if (payload.forceOverwrite) {
+        forceWrites++
+        return {
+          ...payload,
+          revision: 5,
+          resetRevision: 0,
+        }
+      }
+      throw new ApiHttpError('conflict', 409, 'progress_conflict', false, 'req-c1', {
+        serverRevision: 4,
+        resetRevision: 0,
+        serverProgress: {
+          sourceId: payload.sourceId,
+          bookUrl: payload.bookUrl,
+          chapterUrl: makeEpisodeUrl('103'),
+          chapterIndex: 2,
+          chapterTitle: '第 3 集',
+          scrollPosition: 0.5,
+          positionMs: 15_000,
+          updatedAt: 49_000,
+          bookKind: 'video',
+          episodeId: '103',
+          completed: false,
+          revision: 4,
+          resetRevision: 0,
+        },
+      })
+    },
+    onConflict: (c) => {
+      conflictSeen = c.serverRevision === 4 && c.serverProgress?.episodeId === '103'
+    },
+  })
+  saver.syncServerMeta(2, 0)
+  await saver.flushNow({
+    sourceId: 's',
+    bookUrl: 'b',
+    chapterUrl: makeEpisodeUrl('102'),
+    chapterIndex: 1,
+    scrollPosition: 0.7,
+    positionMs: 84_000,
+    durationMs: 120_000,
+    chapterTitle: '第 2 集',
+    episodeId: '102',
+    completed: false,
+  })
+  assert.equal(conflictSeen, true, '409 progress_conflict 必须触发 onConflict 回调而非静默吞掉')
+  assert.equal(saver.getState().state, 'conflict', '冲突挂起时状态应为 conflict')
+
+  // 冲突挂起期间周期 tick 不得擅自覆写
+  now += 15_000
+  await saver.reportTick({
+    sourceId: 's',
+    bookUrl: 'b',
+    chapterUrl: makeEpisodeUrl('102'),
+    chapterIndex: 1,
+    scrollPosition: 0.75,
+    positionMs: 90_000,
+    durationMs: 120_000,
+    chapterTitle: '第 2 集',
+    episodeId: '102',
+    completed: false,
+  })
+  assert.equal(forceWrites, 0)
+
+  // 用户明确选择「保留本机进度」-> 发送 forceOverwrite=true 并推进 revision
+  await saver.forceOverwriteNow(
+    {
+      sourceId: 's',
+      bookUrl: 'b',
+      chapterUrl: makeEpisodeUrl('102'),
+      chapterIndex: 1,
+      scrollPosition: 0.75,
+      positionMs: 90_000,
+      durationMs: 120_000,
+      chapterTitle: '第 2 集',
+      episodeId: '102',
+      completed: false,
+    },
+    4,
+    0,
+  )
+  assert.equal(forceWrites, 1)
+  assert.equal(saver.getState().state, 'synced')
+  assert.equal(saver.getState().serverRevision, 5)
+
+  // 5. WebDavSettingsPage 无头渲染包含受控转发设置区
+  const settingsHtml = renderToStaticMarkup(React.createElement(WebDavSettingsPage))
+  assert.ok(settingsHtml.includes('视频与短剧受控转发'), '后台设置页必须包含视频受控转发配置区')
 })

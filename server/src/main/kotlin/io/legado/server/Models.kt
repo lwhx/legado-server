@@ -552,6 +552,16 @@ data class SourceLoginStateRecord(
     val episodeId: String? = null,
     /** 视频单集自然播完标记（可空；自然结束写 true，重播首帧成功重置为 false）。 */
     val completed: Boolean? = null,
+    /** 第 2 阶段：视频单集总时长（毫秒，可空）。 */
+    val durationMs: Long? = null,
+    /** 第 2 阶段：服务端当前进度版本号（单调递增，用于跨设备冲突检测）。 */
+    val revision: Long? = null,
+    /** 第 2 阶段：客户端提交时基于的服务端版本号（省略时不触发冲突，兼容旧客户端）。 */
+    val baseRevision: Long? = null,
+    /** 第 2 阶段：清空记录重置代数，拦截旧设备清空前的离线补传。 */
+    val resetRevision: Long? = null,
+    /** 第 2 阶段：用户明确选择「保留本机进度覆盖」时置 true。 */
+    val forceOverwrite: Boolean = false,
 )
 
 // ---------------------------------------------------------------------------
@@ -583,6 +593,73 @@ data class SourceLoginStateRecord(
     val title: String,
     val pageUrl: String,
     val requestId: String,
+)
+
+// ---------------------------------------------------------------------------
+// 视频与短剧播放（第 2 阶段：逐集历史、冲突仲裁、受控转发配置与脱敏诊断）
+// ---------------------------------------------------------------------------
+@Serializable data class VideoEpisodeHistoryItem(
+    val episodeId: String,
+    val chapterIndex: Int,
+    val chapterTitle: String? = null,
+    val chapterUrl: String = "",
+    val positionMs: Long = 0L,
+    val durationMs: Long? = null,
+    val completed: Boolean = false,
+    val revision: Long = 0L,
+    val resetRevision: Long = 0L,
+    val updatedAt: Long = 0L,
+)
+
+@Serializable data class VideoWatchHistoryResponse(
+    val sourceId: String,
+    val bookUrl: String,
+    val currentRevision: Long = 0L,
+    val resetRevision: Long = 0L,
+    val latestProgress: ReadingProgress? = null,
+    val episodes: List<VideoEpisodeHistoryItem> = emptyList(),
+)
+
+@Serializable data class VideoProgressConflictResponse(
+    val code: String = "progress_conflict",
+    val message: String,
+    val retryable: Boolean = false,
+    val serverRevision: Long,
+    val resetRevision: Long,
+    val serverProgress: ReadingProgress? = null,
+)
+
+@Serializable data class VideoProxySourcePolicy(
+    val sourceId: String,
+    val enabled: Boolean = false,
+    val allowedDomains: List<String> = emptyList(),
+    val allowedPorts: List<Int> = listOf(80, 443),
+    val allowedSchemes: List<String> = listOf("https", "http"),
+    val allowReferer: Boolean = true,
+    val customReferer: String? = null,
+    val customUserAgent: String? = null,
+    val allowUpstreamCookies: Boolean = false,
+)
+
+@Serializable data class VideoProxySettings(
+    val enabled: Boolean = false,
+    val envOverrideEnabled: Boolean? = null,
+    val effectiveEnabled: Boolean = false,
+    val maxActiveStreamsPerSession: Int = 1,
+    val maxHlsSegmentConcurrency: Int = 4,
+    val sourcePolicies: List<VideoProxySourcePolicy> = emptyList(),
+)
+
+@Serializable data class VideoDiagnosticsResponse(
+    val proxyEnabled: Boolean,
+    val activeStreams: Int,
+    val activeHandles: Int,
+    val totalRequests: Long,
+    val forwardedBytes: Long,
+    val cacheHits: Long,
+    val cacheMisses: Long,
+    val averageFirstByteMs: Long,
+    val failuresByCategory: Map<String, Long> = emptyMap(),
 )
 
 // ---------------------------------------------------------------------------

@@ -108,8 +108,11 @@ fun Route.apiRoutes(
     localLibraryService: LocalLibraryService? = null,
     /** 视频/短剧解析服务（可为 null 时惰性构建以兼容旧测试）。 */
     videoResolver: VideoResolverService? = null,
+    /** 视频/短剧受控媒体转发服务（第 2 阶段，默认关闭）。 */
+    videoProxy: VideoMediaProxyService? = null,
 ) {
-    val activeVideoResolver = videoResolver ?: VideoResolverService(database = database, runner = runner)
+    val activeVideoProxy = videoProxy ?: videoResolver?.mediaProxy ?: VideoMediaProxyService(database = database)
+    val activeVideoResolver = videoResolver ?: VideoResolverService(database = database, runner = runner, mediaProxy = activeVideoProxy)
     fun currentMaxLocalBookBytes(): Long {
         val mb = localLibraryService?.getSettings()?.maxFileSizeMb
         return if (mb != null && mb > 0) mb.toLong() * 1024L * 1024L else MAX_LOCAL_BOOK_BYTES
@@ -1786,6 +1789,65 @@ fun Route.apiRoutes(
                 }
             }
         }
+        /**
+         * 第 2 阶段受控媒体转发（§07）：
+         * - 仅允许通过服务端签发的短期会话绑定 handle 访问，严禁开放任意 URL 代理；
+         * - 校验登录会话 cookie（过期或登出立刻返回 `401 session_expired`）；
+         * - 支持 MP4 HEAD/单段 Range 流式透传与标准 HLS 清单重写。
+         */
+        get("/video/media/{handle}") {
+            val session = call.sessions.get<UserSession>()
+            val csrf = session?.let(auth::csrf)
+            if (session == null || csrf == null) {
+                call.sessions.clear<UserSession>()
+                call.response.headers.append(HttpHeaders.CacheControl, "private, no-store")
+                call.respond(HttpStatusCode.Unauthorized, ApiError("session_expired", "登录会话已失效，请重新登录", retryable = false))
+                return@get
+            }
+            val token = call.parameters["handle"].orEmpty().trim()
+            activeVideoProxy.serve(call, session.id, token, headOnly = false)
+        }
+        head("/video/media/{handle}") {
+            val session = call.sessions.get<UserSession>()
+            val csrf = session?.let(auth::csrf)
+            if (session == null || csrf == null) {
+                call.sessions.clear<UserSession>()
+                call.response.headers.append(HttpHeaders.CacheControl, "private, no-store")
+                call.respond(HttpStatusCode.Unauthorized, ApiError("session_expired", "登录会话已失效，请重新登录", retryable = false))
+                return@head
+            }
+            val token = call.parameters["handle"].orEmpty().trim()
+            activeVideoProxy.serve(call, session.id, token, headOnly = true)
+        }
+        get("/video/history") {
+            if (auth.requireSession(call) == null) return@get
+            val sourceId = call.request.queryParameters["sourceId"]
+            val bookUrl = call.request.queryParameters["bookUrl"]
+            if (sourceId.isNullOrBlank() || bookUrl.isNullOrBlank()) {
+                call.respond(HttpStatusCode.BadRequest, ApiError("invalid_progress", "缺少 sourceId 或 bookUrl"))
+                return@get
+            }
+            call.respond(database.getVideoWatchHistory(sourceId, bookUrl))
+        }
+        get("/video/proxy-settings") {
+            if (auth.requireSession(call) == null) return@get
+            call.respond(activeVideoProxy.currentSettings())
+        }
+        put("/video/proxy-settings") {
+            if (auth.requireSession(call, true) == null) return@put
+            val req = runCatching { call.receive<VideoProxySettings>() }.getOrNull()
+                ?: run {
+                    call.respond(HttpStatusCode.BadRequest, ApiError("invalid_request", "转发配置格式无效"))
+                    return@put
+                }
+            val saved = activeVideoProxy.updateSettings(req)
+            activeVideoResolver.invalidateAll()
+            call.respond(saved)
+        }
+        get("/video/diagnostics") {
+            if (auth.requireSession(call) == null) return@get
+            call.respond(activeVideoProxy.diagnostics())
+        }
 
         /**
          * 解析一章的音频清单。
@@ -2879,12 +2941,45 @@ fun Route.apiRoutes(
                 )
                 return@put
             }
-            val effectiveProgress = if (BookKind.from(progress.bookKind) == BookKind.VIDEO && progress.episodeId.isNullOrBlank()) {
-                progress.copy(episodeId = VideoEpisodeIdentity.extractEpisodeId(progress.chapterUrl))
-            } else {
-                progress
+            if (BookKind.from(progress.bookKind) == BookKind.VIDEO) {
+                val effectiveVideo = if (progress.episodeId.isNullOrBlank()) {
+                    progress.copy(episodeId = VideoEpisodeIdentity.extractEpisodeId(progress.chapterUrl))
+                } else {
+                    progress
+                }
+                when (val result = database.saveVideoProgressVersioned(effectiveVideo, minUpdatedAt = if (resetAt > 0L) resetAt + 1L else 0L)) {
+                    is Database.VideoProgressSaveResult.Saved -> {
+                        call.respond(result.progress)
+                    }
+                    is Database.VideoProgressSaveResult.RejectedReset -> {
+                        call.respond(
+                            result.serverProgress ?: effectiveVideo.copy(
+                                chapterIndex = 0,
+                                scrollPosition = 0.0,
+                                positionMs = 0L,
+                                completed = false,
+                                revision = result.currentRevision,
+                                resetRevision = result.resetRevision,
+                                updatedAt = resetAt,
+                            ),
+                        )
+                    }
+                    is Database.VideoProgressSaveResult.Conflict -> {
+                        call.respond(
+                            HttpStatusCode.Conflict,
+                            VideoProgressConflictResponse(
+                                code = "progress_conflict",
+                                message = "另一台设备已更新这部短剧的观看进度，请选择采用最新进度或保留本机进度",
+                                serverRevision = result.serverRevision,
+                                resetRevision = result.resetRevision,
+                                serverProgress = result.serverProgress,
+                            ),
+                        )
+                    }
+                }
+                return@put
             }
-            val saved = database.saveProgress(effectiveProgress, minUpdatedAt = if (resetAt > 0L) resetAt + 1L else 0L)
+            val saved = database.saveProgress(progress, minUpdatedAt = if (resetAt > 0L) resetAt + 1L else 0L)
             if (libBookId != null && localLibraryService != null) {
                 runCatching {
                     val title = progress.chapterTitle?.takeIf { it.isNotBlank() }

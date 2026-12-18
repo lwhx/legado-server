@@ -90,6 +90,13 @@ data class ServerConfig(
      */
     val videoEnabled: Boolean = true,
     /**
+     * 第 2 阶段：受控视频媒体转发开关（默认关闭，遵守说明书 §07/§09）。
+     * `LEGADO_VIDEO_PROXY_ENABLED=true`（或 `config.yaml` 中 `video.proxy_enabled: true`）开启；
+     * 为 null 时可由网页后台配置覆盖（同样默认关闭），显式 false 时强制关闭。
+     */
+    val videoProxyEnabled: Boolean = false,
+    val videoProxyEnvOverride: Boolean? = null,
+    /**
      * 数据库类型：`sqlite`（默认）/ `postgres`。
      *
      * 两种都**真实可用**：postgres 会在启动时自动建库（若不存在）+ 自动建表，
@@ -251,6 +258,7 @@ data class ServerConfig(
             put("cache.audio.gc", config.audioGcEnabled.toString())
             put("cover.self_heal", config.coverSelfHealEnabled.toString())
             put("video.enabled", config.videoEnabled.toString())
+            put("video.proxy_enabled", config.videoProxyEnabled.toString())
         }
 
         private fun formatGb(bytes: Long): String {
@@ -350,6 +358,8 @@ data class ServerConfig(
                 audioGcEnabled = pickBoolean("LEGADO_AUDIO_GC", "cache.audio.gc", true),
                 coverSelfHealEnabled = pickBoolean("LEGADO_COVER_SELFHEAL", "cover.self_heal", true),
                 videoEnabled = pickBoolean("LEGADO_VIDEO_ENABLED", "video.enabled", true),
+                videoProxyEnabled = pickBoolean("LEGADO_VIDEO_PROXY_ENABLED", "video.proxy_enabled", false),
+                videoProxyEnvOverride = env["LEGADO_VIDEO_PROXY_ENABLED"]?.takeIf { it.isNotBlank() }?.toBooleanStrictOrNull(),
                 defaultHeaders = HeaderMerger.merge(HeaderMerger.DEFAULT_HEADERS, configuredHeaders),
                 databaseType = databaseType,
                 databaseJdbcUrl = externalJdbcUrl(databaseType, fileValues, env),

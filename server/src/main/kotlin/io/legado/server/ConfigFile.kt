@@ -127,6 +127,9 @@ object ConfigFile {
           # 视频与短剧播放入口总开关（等价 LEGADO_VIDEO_ENABLED）
           # 关闭后既有书目与观看进度保留，且视频不会误入正文阅读器
           enabled: ${v("video.enabled", "true")}
+          # 第 2 阶段受控视频媒体转发开关（等价 LEGADO_VIDEO_PROXY_ENABLED，默认关闭）
+          # 仅对后台显式配置域名白名单的书源生效，绝不开放任意 URL 代理
+          proxy_enabled: ${v("video.proxy_enabled", "false")}
         """.trimIndent() + "\n"
     }
 

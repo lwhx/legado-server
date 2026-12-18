@@ -54,11 +54,83 @@ export type ChapterContentResponse = {
   staleVersion?: boolean
   versionSeq?: number
 }
-export type ReadingProgress = { sourceId: string; bookUrl: string; chapterUrl: string; chapterIndex: number; scrollPosition: number; updatedAt: number; chapterTitle?: string; positionMs?: number | null; bookKind?: string; episodeId?: string | null; completed?: boolean | null }
+export type ReadingProgress = {
+  sourceId: string
+  bookUrl: string
+  chapterUrl: string
+  chapterIndex: number
+  scrollPosition: number
+  updatedAt: number
+  chapterTitle?: string
+  positionMs?: number | null
+  bookKind?: string
+  episodeId?: string | null
+  completed?: boolean | null
+  durationMs?: number | null
+  revision?: number | null
+  baseRevision?: number | null
+  resetRevision?: number | null
+  forceOverwrite?: boolean
+}
 export type VideoResolveRequest = { sourceId: string; bookUrl: string; chapterUrl: string; chapterIndex: number; forceRefresh?: boolean }
-export type VideoMediaResponse = { kind: 'media'; episodeId: string; chapterIndex: number; title: string; format: 'mp4' | 'hls'; transport: 'direct'; playUrl: string; expiresAt?: number | null; requestId: string }
+export type VideoMediaResponse = { kind: 'media'; episodeId: string; chapterIndex: number; title: string; format: 'mp4' | 'hls'; transport: 'direct' | 'proxy'; playUrl: string; expiresAt?: number | null; requestId: string }
 export type VideoWebpageResponse = { kind: 'webpage'; scope: 'episode' | 'series'; title: string; pageUrl: string; requestId: string }
 export type VideoResolveResponse = VideoMediaResponse | VideoWebpageResponse
+export type VideoEpisodeHistoryItem = {
+  episodeId: string
+  chapterIndex: number
+  chapterTitle?: string | null
+  chapterUrl: string
+  positionMs: number
+  durationMs?: number | null
+  completed: boolean
+  revision: number
+  resetRevision: number
+  updatedAt: number
+}
+export type VideoWatchHistoryResponse = {
+  sourceId: string
+  bookUrl: string
+  currentRevision: number
+  resetRevision: number
+  latestProgress?: ReadingProgress | null
+  episodes: VideoEpisodeHistoryItem[]
+}
+export type VideoProgressConflictInfo = {
+  serverRevision: number
+  resetRevision: number
+  serverProgress?: ReadingProgress | null
+}
+export type VideoProxySourcePolicy = {
+  sourceId: string
+  enabled: boolean
+  allowedDomains: string[]
+  allowedPorts: number[]
+  allowedSchemes: string[]
+  allowReferer: boolean
+  customReferer?: string | null
+  customUserAgent?: string | null
+  allowUpstreamCookies: boolean
+}
+export type VideoProxySettings = {
+  enabled: boolean
+  envOverrideEnabled?: boolean | null
+  effectiveEnabled: boolean
+  maxActiveStreamsPerSession: number
+  maxHlsSegmentConcurrency: number
+  sourcePolicies: VideoProxySourcePolicy[]
+}
+export type VideoDiagnosticsResponse = {
+  proxyEnabled: boolean
+  activeStreams: number
+  activeHandles: number
+  totalRequests: number
+  forwardedBytes: number
+  cacheHits: number
+  cacheMisses: number
+  averageFirstByteMs: number
+  failuresByCategory: Record<string, number>
+}
 /**
  * 一条书签（与备份包 `bookmark.json` 同构）。
  *
@@ -614,13 +686,22 @@ export class ApiHttpError extends Error {
   code?: string
   retryable?: boolean
   requestId?: string
-  constructor(message: string, status: number, code?: string, retryable?: boolean, requestId?: string) {
+  conflict?: VideoProgressConflictInfo
+  constructor(
+    message: string,
+    status: number,
+    code?: string,
+    retryable?: boolean,
+    requestId?: string,
+    conflict?: VideoProgressConflictInfo,
+  ) {
     super(message)
     this.name = 'ApiHttpError'
     this.status = status
     this.code = code
     this.retryable = retryable
     this.requestId = requestId
+    this.conflict = conflict
   }
 }
 
@@ -642,8 +723,31 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   headers.set('Accept-Language', getCurrentLocale())
   const response = await fetch(path, { ...init, headers, credentials: 'same-origin' })
   if (!response.ok) {
-    const body = await response.json().catch(() => ({ message: response.statusText })) as { code?: string; message?: string; retryable?: boolean; requestId?: string }
-    throw new ApiHttpError(body.message ?? i18n.t('toast.requestFailed', '请求失败'), response.status, body.code, body.retryable, body.requestId)
+    const body = await response.json().catch(() => ({ message: response.statusText })) as {
+      code?: string
+      message?: string
+      retryable?: boolean
+      requestId?: string
+      serverRevision?: number
+      resetRevision?: number
+      serverProgress?: ReadingProgress | null
+    }
+    const conflict: VideoProgressConflictInfo | undefined =
+      response.status === 409 && body.code === 'progress_conflict' && typeof body.serverRevision === 'number'
+        ? {
+            serverRevision: body.serverRevision,
+            resetRevision: typeof body.resetRevision === 'number' ? body.resetRevision : 0,
+            serverProgress: body.serverProgress ?? null,
+          }
+        : undefined
+    throw new ApiHttpError(
+      body.message ?? i18n.t('toast.requestFailed', '请求失败'),
+      response.status,
+      body.code,
+      body.retryable,
+      body.requestId,
+      conflict,
+    )
   }
   return response.status === 204 ? undefined as T : response.json() as Promise<T>
 }
@@ -1078,6 +1182,15 @@ export const api = {
   },
   resolveVideo: (payload: VideoResolveRequest, signal?: AbortSignal) =>
     request<VideoResolveResponse>('/api/books/video', { method: 'POST', body: JSON.stringify(payload), signal }),
+  videoHistory: (sourceId: string, bookUrl: string, signal?: AbortSignal) =>
+    request<VideoWatchHistoryResponse>(
+      `/api/video/history?sourceId=${encodeURIComponent(sourceId)}&bookUrl=${encodeURIComponent(bookUrl)}`,
+      { signal },
+    ),
+  videoProxySettings: () => request<VideoProxySettings>('/api/video/proxy-settings'),
+  saveVideoProxySettings: (settings: VideoProxySettings) =>
+    request<VideoProxySettings>('/api/video/proxy-settings', { method: 'PUT', body: JSON.stringify(settings) }),
+  videoDiagnostics: () => request<VideoDiagnosticsResponse>('/api/video/diagnostics'),
   deleteProgress: (sourceId: string, bookUrl: string) =>
     request<void>(`/api/reading-progress?sourceId=${encodeURIComponent(sourceId)}&bookUrl=${encodeURIComponent(bookUrl)}`, { method: 'DELETE' }),
   saveVideoProgress: async (
@@ -1088,10 +1201,14 @@ export const api = {
       chapterIndex: number
       scrollPosition: number
       positionMs: number
+      durationMs?: number | null
       chapterTitle?: string
       bookKind?: string
       episodeId?: string
       completed?: boolean
+      baseRevision?: number | null
+      resetRevision?: number | null
+      forceOverwrite?: boolean
       updatedAt: number
     },
     options?: { keepalive?: boolean },
@@ -1103,10 +1220,14 @@ export const api = {
       chapterIndex: payload.chapterIndex,
       scrollPosition: payload.scrollPosition,
       positionMs: payload.positionMs,
+      durationMs: payload.durationMs,
       chapterTitle: payload.chapterTitle,
       bookKind: payload.bookKind ?? 'video',
       episodeId: payload.episodeId,
       completed: payload.completed,
+      baseRevision: payload.baseRevision,
+      resetRevision: payload.resetRevision,
+      forceOverwrite: payload.forceOverwrite,
       updatedAt: payload.updatedAt,
     }
     enqueueOfflineProgress(offlineItem)

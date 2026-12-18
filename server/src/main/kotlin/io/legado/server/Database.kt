@@ -726,8 +726,252 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
             }
         }
 
+    sealed interface VideoProgressSaveResult {
+        data class Saved(
+            val progress: ReadingProgress,
+            val revision: Long,
+            val resetRevision: Long,
+        ) : VideoProgressSaveResult
+
+        data class RejectedReset(
+            val currentRevision: Long,
+            val resetRevision: Long,
+            val serverProgress: ReadingProgress?,
+        ) : VideoProgressSaveResult
+
+        data class Conflict(
+            val serverRevision: Long,
+            val resetRevision: Long,
+            val serverProgress: ReadingProgress?,
+        ) : VideoProgressSaveResult
+    }
+
+    private fun readVideoSeriesRevision(
+        db: Connection,
+        sourceId: String,
+        bookUrl: String,
+        userScope: String = DEFAULT_USER_SCOPE,
+    ): Pair<Long, Long> = db.prepareStatement(
+        "select revision, reset_revision from video_series_revision where user_scope=? and source_id=? and book_url=?",
+    ).use { st ->
+        st.setString(1, userScope); st.setString(2, sourceId); st.setString(3, bookUrl)
+        st.executeQuery().use { rs ->
+            if (rs.next()) rs.getLong(1) to rs.getLong(2) else 0L to 0L
+        }
+    }
+
+    private fun readProgressRowWithMeta(
+        db: Connection,
+        sourceId: String,
+        bookUrl: String,
+        userScope: String = DEFAULT_USER_SCOPE,
+    ): ReadingProgress? {
+        val base = readProgressRow(db, sourceId, bookUrl) ?: return null
+        if (BookKind.from(base.bookKind) != BookKind.VIDEO) return base
+        val (rev, resetRev) = readVideoSeriesRevision(db, sourceId, bookUrl, userScope)
+        val dur = base.episodeId?.takeIf { it.isNotBlank() }?.let { epId ->
+            db.prepareStatement(
+                "select duration_ms from video_episode_history where user_scope=? and source_id=? and book_url=? and episode_id=?",
+            ).use { st ->
+                st.setString(1, userScope); st.setString(2, sourceId); st.setString(3, bookUrl); st.setString(4, epId)
+                st.executeQuery().use { rs -> if (rs.next()) (rs.getObject(1) as? Number)?.toLong() else null }
+            }
+        }
+        return base.copy(
+            durationMs = dur,
+            revision = rev,
+            resetRevision = resetRev,
+        )
+    }
+
+    /**
+     * 第 2 阶段：带版本冲突检测与清空代数防护的视频进度持久化。
+     * - 若提交携带的 `resetRevision` 早于当前服务端 `reset_revision`，拒绝旧设备离线回传复活；
+     * - 若提交携带 `baseRevision < currentRevision` 且未显式 `forceOverwrite`，返回 Conflict 由客户端提示用户抉择，
+     *   绝不按最大集数或最大秒数强行合并；
+     * - 写入成功时在单事务内原子更新 `video_series_revision`、`reading_progress` 与 `video_episode_history`。
+     */
+    fun saveVideoProgressVersioned(
+        progress: ReadingProgress,
+        minUpdatedAt: Long = 0L,
+        userScope: String = DEFAULT_USER_SCOPE,
+    ): VideoProgressSaveResult = write { db ->
+        val (currentRev, currentResetRev) = readVideoSeriesRevision(db, progress.sourceId, progress.bookUrl, userScope)
+        if (progress.resetRevision != null && progress.resetRevision < currentResetRev) {
+            return@write VideoProgressSaveResult.RejectedReset(
+                currentRevision = currentRev,
+                resetRevision = currentResetRev,
+                serverProgress = readProgressRowWithMeta(db, progress.sourceId, progress.bookUrl, userScope),
+            )
+        }
+        if (!progress.forceOverwrite &&
+            progress.baseRevision != null &&
+            currentRev > 0L &&
+            progress.baseRevision < currentRev
+        ) {
+            return@write VideoProgressSaveResult.Conflict(
+                serverRevision = currentRev,
+                resetRevision = currentResetRev,
+                serverProgress = readProgressRowWithMeta(db, progress.sourceId, progress.bookUrl, userScope),
+            )
+        }
+
+        val now = maxOf(System.currentTimeMillis(), minUpdatedAt)
+        val rawClientTs = if (progress.updatedAt > 0L) progress.updatedAt else null
+        val existingClientTs = db.prepareStatement(
+            "select video_client_ts from reading_progress where source_id=? and book_url=?",
+        ).use { st ->
+            st.setString(1, progress.sourceId); st.setString(2, progress.bookUrl)
+            st.executeQuery().use { rs -> if (rs.next()) (rs.getObject(1) as? Number)?.toLong() else null }
+        }
+        if (!progress.forceOverwrite && rawClientTs != null && existingClientTs != null && rawClientTs < existingClientTs) {
+            val current = readProgressRowWithMeta(db, progress.sourceId, progress.bookUrl, userScope) ?: progress
+            return@write VideoProgressSaveResult.Saved(current, currentRev, currentResetRev)
+        }
+        val effectiveClientTs = if (progress.forceOverwrite) {
+            maxOf(rawClientTs ?: now, (existingClientTs ?: 0L) + 1L)
+        } else {
+            rawClientTs
+        }
+
+        val nextRev = currentRev + 1L
+        val episodeId = progress.episodeId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: VideoEpisodeIdentity.extractEpisodeId(progress.chapterUrl)
+
+        db.prepareStatement(
+            """insert into video_series_revision(user_scope,source_id,book_url,revision,reset_revision,updated_at)
+               values(?,?,?,?,?,?)
+               on conflict(user_scope,source_id,book_url) do update set
+                 revision=excluded.revision,
+                 reset_revision=excluded.reset_revision,
+                 updated_at=excluded.updated_at""",
+        ).use {
+            it.setString(1, userScope)
+            it.setString(2, progress.sourceId)
+            it.setString(3, progress.bookUrl)
+            it.setLong(4, nextRev)
+            it.setLong(5, currentResetRev)
+            it.setLong(6, now)
+            it.executeUpdate()
+        }
+
+        db.prepareStatement(
+            """insert into reading_progress(source_id,book_url,chapter_url,chapter_index,scroll_position,position_ms,updated_at,chapter_title,book_kind,episode_id,completed,video_client_ts) values(?,?,?,?,?,?,?,?,?,?,?,?)
+            on conflict(source_id,book_url) do update set
+              chapter_url=excluded.chapter_url,
+              chapter_index=excluded.chapter_index,
+              scroll_position=excluded.scroll_position,
+              position_ms=coalesce(excluded.position_ms,reading_progress.position_ms),
+              updated_at=excluded.updated_at,
+              chapter_title=coalesce(excluded.chapter_title,reading_progress.chapter_title),
+              book_kind=coalesce(excluded.book_kind,reading_progress.book_kind),
+              episode_id=excluded.episode_id,
+              completed=excluded.completed,
+              video_client_ts=case when excluded.video_client_ts is not null and excluded.video_client_ts > coalesce(reading_progress.video_client_ts, 0) then excluded.video_client_ts else reading_progress.video_client_ts end""",
+        ).use {
+            it.setString(1, progress.sourceId)
+            it.setString(2, progress.bookUrl)
+            it.setString(3, progress.chapterUrl)
+            it.setInt(4, progress.chapterIndex)
+            it.setDouble(5, progress.scrollPosition)
+            progress.positionMs?.let { value -> it.setLong(6, value) } ?: it.setNull(6, java.sql.Types.INTEGER)
+            it.setLong(7, now)
+            progress.chapterTitle?.takeIf { title -> title.isNotBlank() }?.let { title -> it.setString(8, title) } ?: it.setNull(8, java.sql.Types.VARCHAR)
+            it.setString(9, BookKind.VIDEO.wire)
+            it.setString(10, episodeId)
+            progress.completed?.let { done -> it.setInt(11, if (done) 1 else 0) } ?: it.setNull(11, java.sql.Types.INTEGER)
+            effectiveClientTs?.let { ts -> it.setLong(12, ts) } ?: it.setNull(12, java.sql.Types.INTEGER)
+            it.executeUpdate()
+        }
+
+        db.prepareStatement(
+            """insert into video_episode_history(user_scope,source_id,book_url,episode_id,chapter_index,chapter_title,chapter_url,position_ms,duration_ms,completed,revision,reset_revision,updated_at)
+               values(?,?,?,?,?,?,?,?,?,?,?,?,?)
+               on conflict(user_scope,source_id,book_url,episode_id) do update set
+                 chapter_index=excluded.chapter_index,
+                 chapter_title=coalesce(excluded.chapter_title,video_episode_history.chapter_title),
+                 chapter_url=excluded.chapter_url,
+                 position_ms=excluded.position_ms,
+                 duration_ms=coalesce(excluded.duration_ms,video_episode_history.duration_ms),
+                 completed=excluded.completed,
+                 revision=excluded.revision,
+                 reset_revision=excluded.reset_revision,
+                 updated_at=excluded.updated_at""",
+        ).use {
+            it.setString(1, userScope)
+            it.setString(2, progress.sourceId)
+            it.setString(3, progress.bookUrl)
+            it.setString(4, episodeId)
+            it.setInt(5, progress.chapterIndex)
+            progress.chapterTitle?.takeIf { title -> title.isNotBlank() }?.let { title -> it.setString(6, title) } ?: it.setNull(6, java.sql.Types.VARCHAR)
+            it.setString(7, progress.chapterUrl)
+            it.setLong(8, progress.positionMs ?: 0L)
+            progress.durationMs?.takeIf { d -> d > 0L }?.let { d -> it.setLong(9, d) } ?: it.setNull(9, java.sql.Types.INTEGER)
+            it.setInt(10, if (progress.completed == true) 1 else 0)
+            it.setLong(11, nextRev)
+            it.setLong(12, currentResetRev)
+            it.setLong(13, now)
+            it.executeUpdate()
+        }
+
+        db.prepareStatement("update book_shelf set last_read_at=? where source_id=? and book_url=?").use {
+            it.setLong(1, now); it.setString(2, progress.sourceId); it.setString(3, progress.bookUrl); it.executeUpdate()
+        }
+
+        val saved = readProgressRowWithMeta(db, progress.sourceId, progress.bookUrl, userScope)
+            ?: progress.copy(
+                episodeId = episodeId,
+                updatedAt = now,
+                revision = nextRev,
+                resetRevision = currentResetRev,
+            )
+        VideoProgressSaveResult.Saved(saved, nextRev, currentResetRev)
+    }
+
+    fun getVideoWatchHistory(
+        sourceId: String,
+        bookUrl: String,
+        userScope: String = DEFAULT_USER_SCOPE,
+    ): VideoWatchHistoryResponse = connect { db ->
+        val (rev, resetRev) = readVideoSeriesRevision(db, sourceId, bookUrl, userScope)
+        val latest = readProgressRowWithMeta(db, sourceId, bookUrl, userScope)
+        val episodes = mutableListOf<VideoEpisodeHistoryItem>()
+        db.prepareStatement(
+            """select episode_id,chapter_index,chapter_title,chapter_url,position_ms,duration_ms,completed,revision,reset_revision,updated_at
+               from video_episode_history
+               where user_scope=? and source_id=? and book_url=?
+               order by updated_at desc""",
+        ).use { st ->
+            st.setString(1, userScope); st.setString(2, sourceId); st.setString(3, bookUrl)
+            st.executeQuery().use { rs ->
+                while (rs.next()) {
+                    episodes += VideoEpisodeHistoryItem(
+                        episodeId = rs.getString(1),
+                        chapterIndex = rs.getInt(2),
+                        chapterTitle = rs.getString(3),
+                        chapterUrl = rs.getString(4) ?: "",
+                        positionMs = rs.getLong(5),
+                        durationMs = (rs.getObject(6) as? Number)?.toLong(),
+                        completed = rs.getInt(7) != 0,
+                        revision = rs.getLong(8),
+                        resetRevision = rs.getLong(9),
+                        updatedAt = rs.getLong(10),
+                    )
+                }
+            }
+        }
+        VideoWatchHistoryResponse(
+            sourceId = sourceId,
+            bookUrl = bookUrl,
+            currentRevision = rev,
+            resetRevision = resetRev,
+            latestProgress = latest,
+            episodes = episodes,
+        )
+    }
+
     fun getProgress(sourceId: String, bookUrl: String): ReadingProgress? = connect { db ->
-        readProgressRow(db, sourceId, bookUrl)
+        readProgressRowWithMeta(db, sourceId, bookUrl)
     }
 
     private fun progressResetSettingKey(sourceId: String, bookUrl: String): String {
@@ -740,11 +984,33 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
     fun getProgressResetAt(sourceId: String, bookUrl: String): Long =
         getSetting(progressResetSettingKey(sourceId, bookUrl))?.toLongOrNull() ?: 0L
 
-    /** 清空单作品阅读/观看进度（不移出书架），并登记重置时间戳拦截清空前的离线旧写入。 */
-    fun deleteReadingProgress(sourceId: String, bookUrl: String): Long = write { db ->
+    /** 清空单作品阅读/观看进度（不移出书架），并清理逐集历史、推进重置代数拦截清空前的离线旧写入。 */
+    fun deleteReadingProgress(sourceId: String, bookUrl: String, userScope: String = DEFAULT_USER_SCOPE): Long = write { db ->
         val resetAt = System.currentTimeMillis()
         db.prepareStatement("delete from reading_progress where source_id=? and book_url=?").use {
             it.setString(1, sourceId); it.setString(2, bookUrl); it.executeUpdate()
+        }
+        db.prepareStatement("delete from video_episode_history where user_scope=? and source_id=? and book_url=?").use {
+            it.setString(1, userScope); it.setString(2, sourceId); it.setString(3, bookUrl); it.executeUpdate()
+        }
+        val (curRev, curResetRev) = readVideoSeriesRevision(db, sourceId, bookUrl, userScope)
+        val nextRev = curRev + 1L
+        val nextResetRev = curResetRev + 1L
+        db.prepareStatement(
+            """insert into video_series_revision(user_scope,source_id,book_url,revision,reset_revision,updated_at)
+               values(?,?,?,?,?,?)
+               on conflict(user_scope,source_id,book_url) do update set
+                 revision=excluded.revision,
+                 reset_revision=excluded.reset_revision,
+                 updated_at=excluded.updated_at""",
+        ).use {
+            it.setString(1, userScope)
+            it.setString(2, sourceId)
+            it.setString(3, bookUrl)
+            it.setLong(4, nextRev)
+            it.setLong(5, nextResetRev)
+            it.setLong(6, resetAt)
+            it.executeUpdate()
         }
         db.prepareStatement(
             """insert into app_setting(key,value,updated_at) values(?,?,?)
@@ -756,6 +1022,57 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
             it.executeUpdate()
         }
         resetAt
+    }
+
+    fun getVideoProxySettings(
+        defaultEnabled: Boolean = false,
+        envOverride: Boolean? = null,
+    ): VideoProxySettings {
+        val raw = getSetting(VIDEO_PROXY_SETTINGS_KEY)
+        val stored = raw?.let { runCatching { videoProxyJson.decodeFromString<VideoProxySettings>(it) }.getOrNull() }
+            ?: VideoProxySettings(enabled = defaultEnabled)
+        val effective = envOverride ?: stored.enabled
+        return stored.copy(
+            envOverrideEnabled = envOverride,
+            effectiveEnabled = effective,
+            maxActiveStreamsPerSession = stored.maxActiveStreamsPerSession.coerceIn(1, 4),
+            maxHlsSegmentConcurrency = stored.maxHlsSegmentConcurrency.coerceIn(1, 8),
+        )
+    }
+
+    fun saveVideoProxySettings(
+        settings: VideoProxySettings,
+        envOverride: Boolean? = null,
+    ): VideoProxySettings {
+        val sanitizedPolicies = settings.sourcePolicies
+            .filter { it.sourceId.isNotBlank() }
+            .distinctBy { it.sourceId.trim() }
+            .map { policy ->
+                val cleanDomains = policy.allowedDomains
+                    .map { it.trim().lowercase().removePrefix("http://").removePrefix("https://").substringBefore('/').substringBefore(':') }
+                    .filter { it.isNotEmpty() && it != "*" && !it.contains('*') && !it.contains(' ') }
+                    .distinct()
+                val cleanPorts = policy.allowedPorts.filter { it in 1..65535 }.distinct().ifEmpty { listOf(80, 443) }
+                val cleanSchemes = policy.allowedSchemes.map { it.trim().lowercase() }.filter { it == "http" || it == "https" }.distinct().ifEmpty { listOf("https", "http") }
+                policy.copy(
+                    sourceId = policy.sourceId.trim(),
+                    allowedDomains = cleanDomains,
+                    allowedPorts = cleanPorts,
+                    allowedSchemes = cleanSchemes,
+                    customReferer = policy.customReferer?.trim()?.takeIf { it.isNotEmpty() },
+                    customUserAgent = policy.customUserAgent?.trim()?.takeIf { it.isNotEmpty() },
+                )
+            }
+        val normalized = VideoProxySettings(
+            enabled = settings.enabled,
+            envOverrideEnabled = envOverride,
+            effectiveEnabled = envOverride ?: settings.enabled,
+            maxActiveStreamsPerSession = settings.maxActiveStreamsPerSession.coerceIn(1, 4),
+            maxHlsSegmentConcurrency = settings.maxHlsSegmentConcurrency.coerceIn(1, 8),
+            sourcePolicies = sanitizedPolicies,
+        )
+        setSetting(VIDEO_PROXY_SETTINGS_KEY, videoProxyJson.encodeToString(VideoProxySettings.serializer(), normalized))
+        return normalized
     }
 
     /** 读取服务端设置（前端设置存 localStorage，但**服务端自己用的**配置必须可持久化）。 */
@@ -5236,6 +5553,9 @@ class Database internal constructor(private val spec: DatabaseSpec) : Closeable,
         return try { SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded } finally { spec.clearPassword() }
     }
     companion object {
+        private const val DEFAULT_USER_SCOPE = "default"
+        private const val VIDEO_PROXY_SETTINGS_KEY = "video_proxy_settings_v1"
+        private val videoProxyJson = kotlinx.serialization.json.Json { ignoreUnknownKeys = true; encodeDefaults = true }
         /** 供性能回归测试观测全书架扫描次数的计数器。 */
         internal val listBookshelfCallCounter = java.util.concurrent.atomic.AtomicLong(0L)
 

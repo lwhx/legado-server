@@ -143,6 +143,7 @@ internal data class VideoMediaCandidate(
     val formatHint: String? = null,
     val expiresAt: Long? = null,
     val requiresPrivateHeaders: Boolean = false,
+    val headers: Map<String, String> = emptyMap(),
 )
 
 internal data class VideoWebpageCandidate(
@@ -190,7 +191,7 @@ internal object VideoCandidateExtractor {
             rawToken: String,
             formatHint: String? = null,
             expiresAt: Long? = null,
-            explicitHeaders: Boolean = false,
+            explicitHeaders: Map<String, String> = emptyMap(),
             asWebpage: Boolean = false,
             title: String = "",
         ) {
@@ -199,7 +200,11 @@ internal object VideoCandidateExtractor {
             val (bareUrl, options) = runner.splitUrlOptions(cleaned)
             val resolved = if (base.isNotEmpty()) runner.resolveAbsoluteUrl(bareUrl.trim(), base) else bareUrl.trim()
             if (!VideoEpisodeIdentity.isSafeHttpUrl(resolved)) return
-            val hasPrivateHeaders = explicitHeaders || (options?.headers?.isNotEmpty() == true)
+            val mergedHeaders = buildMap {
+                options?.headers?.forEach { (k, v) -> if (k.isNotBlank() && v.isNotBlank()) put(k.trim(), v.trim()) }
+                explicitHeaders.forEach { (k, v) -> if (k.isNotBlank() && v.isNotBlank()) put(k.trim(), v.trim()) }
+            }
+            val hasPrivateHeaders = mergedHeaders.isNotEmpty()
             if (VideoEpisodeIdentity.isLoginOrAuthUrl(resolved, title)) {
                 authRequired = true
                 if (authMessage == null) authMessage = "来源要求先完成登录后才能播放"
@@ -217,6 +222,7 @@ internal object VideoCandidateExtractor {
                     formatHint = formatHint?.trim()?.lowercase()?.takeIf { it == "mp4" || it == "hls" },
                     expiresAt = VideoEpisodeIdentity.parseExpiresAt(resolved, expiresAt),
                     requiresPrivateHeaders = hasPrivateHeaders,
+                    headers = mergedHeaders,
                 )
             }
         }
@@ -231,7 +237,10 @@ internal object VideoCandidateExtractor {
                 val parsed = runCatching { json.parseToJsonElement(text) }.getOrNull()
                 when (parsed) {
                     is JsonObject -> {
-                        val objHeaders = (parsed["headers"] as? JsonObject)?.isNotEmpty() == true
+                        val objHeaders = (parsed["headers"] as? JsonObject)?.entries
+                            ?.mapNotNull { (k, v) -> (v as? JsonPrimitive)?.contentOrNull?.let { k to it } }
+                            ?.toMap()
+                            .orEmpty()
                         val fmt = (parsed["format"] as? JsonPrimitive)?.contentOrNull
                             ?: (parsed["type"] as? JsonPrimitive)?.contentOrNull
                         val exp = (parsed["expiresAt"] as? JsonPrimitive)?.longOrNull
@@ -265,7 +274,10 @@ internal object VideoCandidateExtractor {
                                         ?: (elem["url"] as? JsonPrimitive)?.contentOrNull
                                     val fmt = (elem["format"] as? JsonPrimitive)?.contentOrNull
                                     val exp = (elem["expiresAt"] as? JsonPrimitive)?.longOrNull
-                                    val hdr = (elem["headers"] as? JsonObject)?.isNotEmpty() == true
+                                    val hdr = (elem["headers"] as? JsonObject)?.entries
+                                        ?.mapNotNull { (k, v) -> (v as? JsonPrimitive)?.contentOrNull?.let { k to it } }
+                                        ?.toMap()
+                                        .orEmpty()
                                     if (!u.isNullOrBlank()) addUrlCandidate(u, formatHint = fmt, expiresAt = exp, explicitHeaders = hdr)
                                 }
                                 else -> Unit
@@ -577,6 +589,8 @@ class VideoResolverService internal constructor(
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val ruleTimeoutMs: Long = DEFAULT_RULE_TIMEOUT_MS,
     private val allowLoopbackWebpageForTest: Boolean = false,
+    /** 第 2 阶段：可选受控媒体转发服务（默认关闭，仅在启用且命中来源白名单时签发句柄）。 */
+    val mediaProxy: VideoMediaProxyService? = null,
 ) {
     private data class CacheKey(
         val sessionId: String,
@@ -603,11 +617,13 @@ class VideoResolverService internal constructor(
         cache.keys.removeIf { it.sessionId == sessionId }
         inFlight.keys.removeIf { it.sessionId == sessionId }
         sessionWindow.remove(sessionId)
+        mediaProxy?.invalidateSession(sessionId)
     }
 
     fun invalidateSource(sourceId: String) {
         generation.incrementAndGet()
         cache.keys.removeIf { it.sourceId == sourceId }
+        mediaProxy?.invalidateSource(sourceId)
     }
 
     fun invalidateAll() {
@@ -615,6 +631,7 @@ class VideoResolverService internal constructor(
         cache.clear()
         inFlight.clear()
         sessionWindow.clear()
+        mediaProxy?.invalidateAll()
     }
 
     internal fun cacheSize(): Int = cache.size
@@ -683,11 +700,13 @@ class VideoResolverService internal constructor(
             val hit = cache[key]
             if (hit != null) {
                 if (hit.expiresAtMs > now) {
+                    mediaProxy?.recordResolverCacheHit()
                     return withFreshRequestId(hit.outcome, requestId)
                 }
                 cache.remove(key, hit)
             }
         }
+        mediaProxy?.recordResolverCacheMiss()
 
         // 2. 会话级防滥用限流
         if (!acquireRateSlot(sessionId, now, request.forceRefresh)) {
@@ -719,6 +738,7 @@ class VideoResolverService internal constructor(
         val startGen = generation.get()
         try {
             val outcome = executeResolve(
+                sessionId = sessionId,
                 sourceId = sourceId,
                 sourceJson = source.json,
                 bookUrl = bookUrl,
@@ -726,6 +746,9 @@ class VideoResolverService internal constructor(
                 episodeId = episodeId,
                 requestId = requestId,
             )
+            if (outcome is VideoResolveOutcome.Failure) {
+                mediaProxy?.recordFailureCategory(outcome.error.code)
+            }
             // 仅在未被失效且属于可缓存成功结果时写回内存缓存
             if (generation.get() == startGen && outcome is VideoResolveOutcome.Media) {
                 val expiry = computeCacheExpiry(clock(), outcome.response.expiresAt)
@@ -891,6 +914,7 @@ class VideoResolverService internal constructor(
     }
 
     private suspend fun executeResolve(
+        sessionId: String,
         sourceId: String,
         sourceJson: String,
         bookUrl: String,
@@ -912,11 +936,113 @@ class VideoResolverService internal constructor(
         }
 
         val approvedWebpage = extracted.webpageCandidates.firstOrNull { isApprovedWebpageUrl(it.url) }
+        val proxy = mediaProxy
+        val activeProxyPolicy = proxy?.policyForSource(sourceId)
+        val sourceCookieHeader = if (activeProxyPolicy?.allowUpstreamCookies == true) {
+            database.getSourceLoginState(sourceId)?.cookieJar
+                ?.entries
+                ?.filter { it.key.isNotBlank() && it.value.isNotBlank() }
+                ?.joinToString("; ") { "${it.key}=${it.value}" }
+                ?.takeIf { it.isNotEmpty() }
+        } else null
 
         // 优先验证单集媒体直链（直链与网页同在时，直链优先；直链失败可保留获准网页入口）
         var lastProbeFailure: VideoResolveOutcome.Failure? = null
         var sawPrivateHeaderCandidate = false
         for (candidate in extracted.mediaCandidates) {
+            // 若该源显式开启受控转发且目标在许可白名单内，优先通过受控转发探测并签发会话绑定句柄
+            if (activeProxyPolicy != null && proxy != null) {
+                val candUri = runCatching { URI(candidate.url) }.getOrNull()
+                val allowedByPolicy = candUri != null && runCatching {
+                    proxy.validateAgainstPolicy(candUri, activeProxyPolicy)
+                }.isSuccess
+                if (allowedByPolicy) {
+                    val proxyProbe = withContext(Dispatchers.IO) {
+                        proxy.probeWithPolicy(
+                            sourceId = sourceId,
+                            url = candidate.url,
+                            formatHint = candidate.formatHint,
+                            candidateHeaders = candidate.headers,
+                            sourceBaseUrl = rawDefault.sourceBaseUrl,
+                            sourceCookieHeader = sourceCookieHeader,
+                        )
+                    }
+                    when (proxyProbe) {
+                        is VideoProbeResult.Playable -> {
+                            val kind = if (proxyProbe.format == "hls") {
+                                VideoMediaProxyService.ResourceKind.HLS_PLAYLIST
+                            } else {
+                                VideoMediaProxyService.ResourceKind.MP4
+                            }
+                            val expAt = candidate.expiresAt ?: VideoEpisodeIdentity.parseExpiresAt(proxyProbe.finalUrl)
+                            val token = proxy.mintHandle(
+                                sessionId = sessionId,
+                                sourceId = sourceId,
+                                bookUrl = bookUrl,
+                                episodeId = episodeId,
+                                kind = kind,
+                                targetUrl = proxyProbe.finalUrl,
+                                candidateHeaders = candidate.headers,
+                                sourceBaseUrl = rawDefault.sourceBaseUrl,
+                                sourceCookieHeader = sourceCookieHeader,
+                                mediaExpiresAtMs = expAt,
+                            )
+                            if (token != null) {
+                                return VideoResolveOutcome.Media(
+                                    VideoMediaResponse(
+                                        kind = "media",
+                                        episodeId = episodeId,
+                                        chapterIndex = episode.index,
+                                        title = episode.title,
+                                        format = proxyProbe.format,
+                                        transport = "proxy",
+                                        playUrl = "/api/video/media/$token",
+                                        expiresAt = expAt,
+                                        requestId = requestId,
+                                    ),
+                                )
+                            }
+                        }
+                        is VideoProbeResult.AuthRequired -> {
+                            return VideoResolveOutcome.Failure(
+                                HttpStatusCode.Forbidden,
+                                ApiError("source_auth_required", proxyProbe.reason, retryable = false, requestId = requestId),
+                            )
+                        }
+                        is VideoProbeResult.Timeout -> {
+                            lastProbeFailure = VideoResolveOutcome.Failure(
+                                HttpStatusCode.GatewayTimeout,
+                                ApiError("source_timeout", proxyProbe.reason, retryable = true, requestId = requestId),
+                            )
+                            continue
+                        }
+                        is VideoProbeResult.UpstreamError -> {
+                            lastProbeFailure = VideoResolveOutcome.Failure(
+                                HttpStatusCode.BadGateway,
+                                ApiError("source_failed", proxyProbe.reason, retryable = true, requestId = requestId),
+                            )
+                            continue
+                        }
+                        is VideoProbeResult.HtmlPage -> {
+                            if (proxyProbe.isLoginPage) {
+                                return VideoResolveOutcome.Failure(
+                                    HttpStatusCode.Forbidden,
+                                    ApiError("source_auth_required", "来源要求先登录或授权后才能观看", retryable = false, requestId = requestId),
+                                )
+                            }
+                        }
+                        is VideoProbeResult.Unsupported -> {
+                            lastProbeFailure = VideoResolveOutcome.Failure(
+                                HttpStatusCode.UnprocessableEntity,
+                                ApiError("unsupported_format", proxyProbe.reason, retryable = false, requestId = requestId),
+                            )
+                            continue
+                        }
+                        null -> Unit
+                    }
+                }
+            }
+
             if (candidate.requiresPrivateHeaders) {
                 sawPrivateHeaderCandidate = true
                 continue

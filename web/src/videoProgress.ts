@@ -1,4 +1,4 @@
-import type { Chapter, ReadingProgress } from './api'
+import { ApiHttpError, type Chapter, type ReadingProgress, type VideoProgressConflictInfo } from './api'
 
 /** 播放中周期落库间隔（10 秒，与开发说明书 §05 保持一致）。 */
 export const VIDEO_PROGRESS_SAVE_INTERVAL_MS = 10_000
@@ -359,6 +359,41 @@ export function locateEpisodeSegment(
   return Math.floor(Math.min(chapterIndex, totalCount - 1) / segmentSize)
 }
 
+/** 第 2 阶段：普通超时与临时服务异常最多自动重试两次，按 1 秒、3 秒退避（§07）。 */
+export const VIDEO_RETRY_BACKOFF_MS = [1000, 3000] as const
+
+export function computeVideoRetryDelayMs(attempt: number): number | null {
+  if (!Number.isInteger(attempt) || attempt < 1 || attempt > VIDEO_RETRY_BACKOFF_MS.length) {
+    return null
+  }
+  return VIDEO_RETRY_BACKOFF_MS[attempt - 1]
+}
+
+/**
+ * 判断解析错误是否允许自动退避重试（§07）：
+ * - 权限拒绝（401/403）、参数/格式错误（400/404/409/422）、功能关闭（video_disabled）与用户取消（AbortError）绝不自动重试；
+ * - 仅超时（408/504）、临时上游异常（502/503）与瞬时网络中断允许最多 2 次退避重试。
+ */
+export function isRetryableVideoResolveError(err: unknown): boolean {
+  if (!err) return false
+  if (typeof err === 'object' && (err as { name?: string }).name === 'AbortError') {
+    return false
+  }
+  if (err instanceof ApiHttpError) {
+    if (err.code === 'video_disabled' || err.code === 'session_expired' || err.code === 'source_auth_required' || err.code === 'source_disabled') {
+      return false
+    }
+    if (err.status === 400 || err.status === 401 || err.status === 403 || err.status === 404 || err.status === 409 || err.status === 422 || err.status === 429) {
+      return false
+    }
+    return err.status === 408 || err.status === 502 || err.status === 503 || err.status === 504 || Boolean(err.retryable)
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return false
+  }
+  return true
+}
+
 export interface VideoProgressPayload {
   sourceId: string
   bookUrl: string
@@ -366,26 +401,32 @@ export interface VideoProgressPayload {
   chapterIndex: number
   scrollPosition: number
   positionMs: number
+  durationMs?: number | null
   chapterTitle: string
   bookKind: 'video'
   episodeId: string
   completed: boolean
+  baseRevision?: number | null
+  resetRevision?: number | null
+  forceOverwrite?: boolean
   updatedAt: number
 }
 
-export type VideoSyncState = 'idle' | 'saving' | 'synced' | 'offline_pending' | 'error'
+export type VideoSyncState = 'idle' | 'saving' | 'synced' | 'offline_pending' | 'error' | 'conflict'
 
 export interface VideoProgressSaverOptions {
   saveIntervalMs?: number
   now?: () => number
-  send: (payload: VideoProgressPayload, options: { keepalive: boolean }) => Promise<void>
+  send: (payload: VideoProgressPayload, options: { keepalive: boolean }) => Promise<ReadingProgress | void>
   onStateChange?: (state: VideoSyncState, lastSyncedAt: number | null) => void
+  onConflict?: (conflict: VideoProgressConflictInfo, localPayload: VideoProgressPayload) => void
 }
 
 /**
- * 视频进度串行落库器（覆盖 A05 / A06 / A09）：
+ * 视频进度串行落库器（覆盖 A05 / A06 / A09 及第 2 阶段跨设备冲突与重置代数）：
  * - 播放中按 10s 合并节流；暂停 / 拖动 / 切集 / 播完 / 切后台 / 退出立即提交；
  * - 严格单调递增 `updatedAt`，避免同毫秒或网络乱序导致旧集覆盖新集；
+ * - 携带服务端 `baseRevision` 与 `resetRevision`，发生跨设备 409 冲突时暂停自动覆盖并通知用户选择；
  * - 清空记录或切到更新集后，丢弃更早的待发/重试任务；
  * - 离线或请求失败时不虚报已同步，保留待重试状态并在恢复在线后重放最新一条。
  */
@@ -394,11 +435,15 @@ export class VideoProgressSaver {
   private readonly now: () => number
   private readonly send: VideoProgressSaverOptions['send']
   private readonly onStateChange?: VideoProgressSaverOptions['onStateChange']
+  private readonly onConflict?: VideoProgressSaverOptions['onConflict']
 
   private lastSentAt = 0
   private lastClientTs = 0
   private clearedAt = 0
   private latestSeq = 0
+  private serverRevision: number | null = null
+  private resetRevision: number | null = null
+  private conflictPaused = false
   private pending: { seq: number; payload: VideoProgressPayload; keepalive: boolean } | null = null
   private failedPayload: { seq: number; payload: VideoProgressPayload } | null = null
   private inFlight: Promise<void> | null = null
@@ -410,6 +455,40 @@ export class VideoProgressSaver {
     this.now = options.now ?? (() => Date.now())
     this.send = options.send
     this.onStateChange = options.onStateChange
+    this.onConflict = options.onConflict
+  }
+
+  /** 同步服务端已知的 revision / resetRevision（首屏拉取历史或采用服务端最新进度后调用）。 */
+  syncServerMeta(revision?: number | null, resetRevision?: number | null): void {
+    if (typeof revision === 'number' && Number.isFinite(revision) && revision >= 0) {
+      this.serverRevision = revision
+    }
+    if (typeof resetRevision === 'number' && Number.isFinite(resetRevision) && resetRevision >= 0) {
+      this.resetRevision = resetRevision
+    }
+  }
+
+  /** 用户明确选择「采用另一台设备的最新进度」：推进版本基线并解除冲突挂起。 */
+  adoptServerProgress(serverRevision: number, resetRevision: number): void {
+    this.serverRevision = serverRevision
+    this.resetRevision = resetRevision
+    this.conflictPaused = false
+    this.pending = null
+    this.failedPayload = null
+    this.latestSeq++
+    this.setState('synced', this.now())
+  }
+
+  /** 用户明确选择「保留本机进度覆盖服务端」：发送 forceOverwrite=true。 */
+  forceOverwriteNow(
+    input: Omit<VideoProgressPayload, 'updatedAt' | 'bookKind' | 'baseRevision' | 'resetRevision' | 'forceOverwrite'>,
+    serverRevision: number,
+    resetRevision: number,
+  ): Promise<void> {
+    this.serverRevision = serverRevision
+    this.resetRevision = resetRevision
+    this.conflictPaused = false
+    return this.enqueue(input, { keepalive: false, forceOverwrite: true })
   }
 
   private nextTs(): number {
@@ -424,18 +503,27 @@ export class VideoProgressSaver {
     this.onStateChange?.(next, syncedAt)
   }
 
-  getState(): { state: VideoSyncState; lastSyncedAt: number | null; hasPendingRetry: boolean } {
+  getState(): {
+    state: VideoSyncState
+    lastSyncedAt: number | null
+    hasPendingRetry: boolean
+    serverRevision: number | null
+    resetRevision: number | null
+  } {
     return {
       state: this.syncState,
       lastSyncedAt: this.lastSyncedAt,
       hasPendingRetry: Boolean(this.failedPayload || this.pending),
+      serverRevision: this.serverRevision,
+      resetRevision: this.resetRevision,
     }
   }
 
   /**
-   * 播放中的周期上报：未满节流间隔不发送网络请求。
+   * 播放中的周期上报：未满节流间隔不发送网络请求；存在未决跨设备冲突时暂停自动覆写。
    */
   reportTick(input: Omit<VideoProgressPayload, 'updatedAt' | 'bookKind'>): Promise<void> {
+    if (this.conflictPaused) return Promise.resolve()
     const currentNow = this.now()
     if (this.lastSentAt > 0 && currentNow - this.lastSentAt < this.saveIntervalMs) {
       return Promise.resolve()
@@ -450,24 +538,37 @@ export class VideoProgressSaver {
     input: Omit<VideoProgressPayload, 'updatedAt' | 'bookKind'>,
     keepalive = false,
   ): Promise<void> {
+    if (this.conflictPaused && !input.forceOverwrite) {
+      return Promise.resolve()
+    }
+    return this.enqueue(input, { keepalive, forceOverwrite: Boolean(input.forceOverwrite) })
+  }
+
+  private enqueue(
+    input: Omit<VideoProgressPayload, 'updatedAt' | 'bookKind'>,
+    opts: { keepalive: boolean; forceOverwrite: boolean },
+  ): Promise<void> {
     const ts = this.nextTs()
     this.lastSentAt = ts
     const seq = ++this.latestSeq
     const payload: VideoProgressPayload = {
       ...input,
       bookKind: 'video',
+      baseRevision: input.baseRevision !== undefined ? input.baseRevision : this.serverRevision,
+      resetRevision: input.resetRevision !== undefined ? input.resetRevision : this.resetRevision,
+      forceOverwrite: opts.forceOverwrite,
       updatedAt: ts,
     }
-    this.pending = { seq, payload, keepalive }
+    this.pending = { seq, payload, keepalive: opts.keepalive }
     this.failedPayload = null
     return this.drain()
   }
 
   /**
-   * 网络恢复时重试最近一次失败的进度（前提：未被更新的提交或清空操作覆盖）。
+   * 网络恢复时重试最近一次失败的进度（前提：未被更新的提交或清空操作覆盖，且未处于冲突挂起）。
    */
   retryPendingIfNeeded(): Promise<void> {
-    if (!this.failedPayload) return Promise.resolve()
+    if (!this.failedPayload || this.conflictPaused) return Promise.resolve()
     if (this.failedPayload.seq < this.latestSeq || this.failedPayload.payload.updatedAt <= this.clearedAt) {
       this.failedPayload = null
       return Promise.resolve()
@@ -478,14 +579,21 @@ export class VideoProgressSaver {
   }
 
   /**
-   * 清空观看记录：丢弃一切待发/失败队列，并推进清理水位阻止更早请求覆盖。
+   * 清空观看记录：丢弃一切待发/失败队列，推进清理水位与重置代数阻止更早请求覆盖。
    */
   markCleared(): void {
     this.clearedAt = this.nextTs()
     this.latestSeq++
+    this.conflictPaused = false
     this.pending = null
     this.failedPayload = null
     this.lastSentAt = 0
+    if (this.resetRevision !== null) {
+      this.resetRevision += 1
+    }
+    if (this.serverRevision !== null) {
+      this.serverRevision += 1
+    }
     this.setState('idle', null)
   }
 
@@ -500,12 +608,23 @@ export class VideoProgressSaver {
         }
         this.setState('saving')
         try {
-          await this.send(job.payload, { keepalive: job.keepalive })
+          const saved = await this.send(job.payload, { keepalive: job.keepalive })
+          if (saved && typeof saved === 'object') {
+            this.syncServerMeta(saved.revision, saved.resetRevision)
+          }
           if (job.seq === this.latestSeq && job.payload.updatedAt > this.clearedAt) {
+            this.conflictPaused = false
             this.setState('synced', this.now())
           }
-        } catch {
+        } catch (err) {
           if (job.seq === this.latestSeq && job.payload.updatedAt > this.clearedAt) {
+            if (err instanceof ApiHttpError && err.status === 409 && err.code === 'progress_conflict' && err.conflict) {
+              this.conflictPaused = true
+              this.failedPayload = null
+              this.setState('conflict', this.lastSyncedAt)
+              this.onConflict?.(err.conflict, job.payload)
+              return
+            }
             this.failedPayload = { seq: job.seq, payload: job.payload }
             const offline = typeof navigator !== 'undefined' && navigator.onLine === false
             this.setState(offline ? 'offline_pending' : 'error', this.lastSyncedAt)
@@ -515,7 +634,7 @@ export class VideoProgressSaver {
     }
     this.inFlight = run().finally(() => {
       this.inFlight = null
-      if (this.pending) {
+      if (this.pending && !this.conflictPaused) {
         void this.drain()
       }
     })

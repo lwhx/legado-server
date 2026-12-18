@@ -66,6 +66,8 @@ fun Application.legadoApplication(
     injectedVideoResolver: VideoResolverService? = null,
     /** 测试注入接缝：使用当前应用实例的 Database 与 RuleRunner 构造视频解析服务。 */
     injectedVideoResolverFactory: ((Database, RuleRunner) -> VideoResolverService)? = null,
+    /** 测试注入接缝：自定义视频媒体转发服务。 */
+    injectedVideoProxyFactory: ((Database) -> VideoMediaProxyService)? = null,
     /** 测试注入接缝：替换书源执行器（默认 null ⇒ 真实网络抓取）。 */
     injectedRunner: RuleRunner? = null,
 ) {
@@ -89,12 +91,19 @@ fun Application.legadoApplication(
     val subscriptions = SubscriptionService(database) { message -> log.info(message) }
     val runner = injectedRunner?.also { it.database = database }
         ?: RuleRunner(database = database, defaultHeaders = config.defaultHeaders)
+    val videoProxy = injectedVideoProxyFactory?.invoke(database)
+        ?: VideoMediaProxyService(
+            database = database,
+            defaultProxyEnabled = config.videoProxyEnabled,
+            envOverrideEnabled = config.videoProxyEnvOverride,
+        )
     val videoResolver = injectedVideoResolver
         ?: injectedVideoResolverFactory?.invoke(database, runner)
         ?: VideoResolverService(
             database = database,
             runner = runner,
             enabled = { config.videoEnabled },
+            mediaProxy = videoProxy,
         )
     // 图片抓取的**唯一收口**（漫画与小说正文插图共用）：书源 header + 章节页 Referer + Cookie、
     // 全局限流、gzip 魔数解压、单图体积上限、SSRF 防护都在这里（见 MangaImageFetcher 的说明）。
@@ -220,7 +229,10 @@ fun Application.legadoApplication(
         authRoutes(
             auth = auth,
             videoEnabled = config.videoEnabled,
-            onLogout = { sessionId -> videoResolver.invalidateSession(sessionId) },
+            onLogout = { sessionId ->
+                videoResolver.invalidateSession(sessionId)
+                videoProxy.invalidateSession(sessionId)
+            },
         )
         // 自动缓存（小说 / 漫画 / 有声，三组各自独立）。
         // 「忽略内存大小限制」→ `pin = true`（既有 pinned 免 GC 机制，不新造配额旁路）。
@@ -283,6 +295,7 @@ fun Application.legadoApplication(
             autoCacheScheduler,
             localLibraryService,
             videoResolver,
+            videoResolver.mediaProxy ?: videoProxy,
         )
         localLibraryRoutes(auth, localLibraryService, coverCache)
         webDavRoutes(auth, webDavStorage, database, coverCache, runner)
