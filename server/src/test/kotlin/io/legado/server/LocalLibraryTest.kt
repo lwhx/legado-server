@@ -483,4 +483,56 @@ class LocalLibraryTest {
         assertEquals(HttpStatusCode.OK, contentResp.status)
         assertTrue(contentResp.bodyAsText().contains("故事开始了"))
     }
+
+    @Test
+    fun `queryBooks clamps out-of-range page to totalPages and returns last page items`() = runBlocking {
+        val (_, dataDir, booksDir) = newEnv("page-clamp")
+        val db = Database(dataDir.resolve("legado.sqlite").toString())
+        db.initialize("admin123456789")
+        val coverCache = CoverCache(dataDir.resolve("covers"), database = db)
+        val service = LocalLibraryService(db, coverCache, booksDir, dataDir)
+        try {
+            // 空书库请求第 5 页：夹取为 page=1, totalPages=1
+            val emptyRes = service.store.queryBooks(page = 5, pageSize = 24)
+            assertEquals(0L, emptyRes.total)
+            assertEquals(1, emptyRes.page)
+            assertEquals(1, emptyRes.totalPages)
+            assertTrue(emptyRes.items.isEmpty())
+
+            // 写入 50 本书，每页 24 本 -> totalPages = 3（末页 2 本）
+            val now = System.currentTimeMillis()
+            db.withWrite { conn ->
+                conn.prepareStatement(
+                    "insert into library_books(id, book_url, source_type, title, author, category, format, file_size, chapter_count, word_count, parse_status, added_at, updated_at) " +
+                        "values(?, ?, 'scanned', ?, '作者', '玄幻', 'txt', 1024, 10, 5000, 'parsed', ?, ?)"
+                ).use { st ->
+                    for (i in 1..50) {
+                        val id = "clamp-book-${"%03d".format(i)}"
+                        st.setString(1, id)
+                        st.setString(2, "local://lib/$id")
+                        st.setString(3, "分页书_${"%03d".format(i)}")
+                        st.setLong(4, now - i * 1000L)
+                        st.setLong(5, now)
+                        st.addBatch()
+                    }
+                    st.executeBatch()
+                }
+            }
+
+            // 请求超页 page=9 -> 自动夹取为 page=3，并返回第 3 页真实数据（2 本）
+            val clamped = service.store.queryBooks(page = 9, pageSize = 24, sort = "added_desc")
+            assertEquals(50L, clamped.total)
+            assertEquals(3, clamped.totalPages)
+            assertEquals(3, clamped.page)
+            assertEquals(2, clamped.items.size)
+
+            // 请求 page=0 / 负数 -> 夹取为 page=1
+            val lowClamped = service.store.queryBooks(page = -3, pageSize = 24, sort = "added_desc")
+            assertEquals(1, lowClamped.page)
+            assertEquals(24, lowClamped.items.size)
+        } finally {
+            service.stop()
+            db.close()
+        }
+    }
 }

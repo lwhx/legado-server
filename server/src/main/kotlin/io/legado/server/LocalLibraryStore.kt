@@ -1536,7 +1536,9 @@ class LocalLibraryStore(private val database: Database) {
             else -> "b.added_at desc, b.id desc"
         }
 
-        val offset = (safePage - 1) * safePageSize
+        val totalPages = if (total == 0L) 1 else ((total + safePageSize - 1) / safePageSize).toInt()
+        val effectivePage = safePage.coerceAtMost(totalPages)
+        val offset = (effectivePage - 1) * safePageSize
         val listSql = """
             select b.id, b.book_url, b.source_type, b.title, b.author, b.intro, b.category, b.version_tag,
                    b.format, b.cover_key, b.file_size, b.chapter_count, b.word_count, b.encoding,
@@ -1569,11 +1571,10 @@ class LocalLibraryStore(private val database: Database) {
             }
         }
 
-        val totalPages = if (total == 0L) 1 else ((total + safePageSize - 1) / safePageSize).toInt()
         LocalLibraryBookListResponse(
             items = items,
             total = total,
-            page = safePage,
+            page = effectivePage,
             pageSize = safePageSize,
             totalPages = totalPages,
             randomSeed = effectiveSeed,

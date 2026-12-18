@@ -28,6 +28,7 @@ import { WebDavSettingsPage } from './WebDavSettingsPage'
 import { ExplorePage } from './ExplorePage'
 import { LocalLibraryPage } from './LocalLibraryPage'
 import { localLibraryApi, type LocalLibraryBookItem } from './localLibraryApi'
+import { parseLocalLibraryReaderHash } from './localLibraryPagination'
 import './local-library.css'
 import { OfflineCacheModal } from './OfflineCacheModal'
 import { SourceHealthModal } from './SourceHealthModal'
@@ -81,7 +82,11 @@ function resolveShelfCover(item: { coverKey?: string; coverUrl?: string }): stri
 type Page = 'sources' | 'subscriptions' | 'library' | 'local-library' | 'shelf' | 'reader' | 'rules' | 'webdav' | 'explore' | 'bookmarks'
 /** 从「书签」页跳进阅读器时要落到的位置（章序号 + 章内字符偏移；章名用于换源后重新定位）。 */
 type BookmarkJumpTarget = { chapterIndex: number; chapterPos: number; chapterName?: string | null }
-const pageFromHash = (): Page => location.hash === '#sources' ? 'sources' : location.hash === '#subscriptions' ? 'subscriptions' : location.hash === '#rules' ? 'rules' : location.hash === '#webdav' ? 'webdav' : location.hash === '#shelf' ? 'shelf' : location.hash === '#reader' ? 'reader' : location.hash === '#explore' ? 'explore' : location.hash === '#bookmarks' ? 'bookmarks' : location.hash === '#local-library' ? 'local-library' : 'library'
+const pageFromHash = (): Page => {
+  if (typeof location === 'undefined') return 'library'
+  if (parseLocalLibraryReaderHash(location.hash)) return 'local-library'
+  return location.hash === '#sources' ? 'sources' : location.hash === '#subscriptions' ? 'subscriptions' : location.hash === '#rules' ? 'rules' : location.hash === '#webdav' ? 'webdav' : location.hash === '#shelf' ? 'shelf' : location.hash === '#reader' ? 'reader' : location.hash === '#explore' ? 'explore' : location.hash === '#bookmarks' ? 'bookmarks' : location.hash === '#local-library' ? 'local-library' : 'library'
+}
 
 function SourceChoiceList({
   choices,
@@ -3693,6 +3698,9 @@ function App() {
   const [sources, setSources] = useState<SourceSummary[]>([])
   const [selected, setSelected] = useState<SourceSummary | null>(null)
   const [reader, setReader] = useState(restoredReader)
+  const [pendingLocalBookId, setPendingLocalBookId] = useState<string | null>(() =>
+    typeof location === 'undefined' ? null : parseLocalLibraryReaderHash(location.hash),
+  )
   const [showReplaceRules, setShowReplaceRules] = useState(false)
   const [showOfflineCache, setShowOfflineCache] = useState(false)
   const search = useSearchStore()
@@ -3763,7 +3771,11 @@ function App() {
   }, [])
 
   useEffect(() => {
-    const sync = () => setPage(pageFromHash())
+    const sync = () => {
+      setPage(pageFromHash())
+      const localId = parseLocalLibraryReaderHash(location.hash)
+      if (localId) setPendingLocalBookId(localId)
+    }
     addEventListener('hashchange', sync)
     return () => removeEventListener('hashchange', sync)
   }, [])
@@ -4008,6 +4020,55 @@ function App() {
     }
   }
 
+  // 支持通过 `#reader-local/<bookId>` 在新标签页直接打开本地书库书籍，无需离开原列表筛选页
+  useEffect(() => {
+    if (!ready || !authenticated || !pendingLocalBookId) return
+    let cancelled = false
+    const bookId = pendingLocalBookId
+    const bookUrl = `local://lib/${bookId}`
+    void (async () => {
+      try {
+        const [details, chapters, progress] = await Promise.all([
+          api.details('loc_book', bookUrl),
+          api.chapters('loc_book', bookUrl),
+          api.progress('loc_book', bookUrl).catch(() => null),
+        ])
+        if (cancelled) return
+        if (!chapters || chapters.length === 0) {
+          toast.error('该书籍暂无可读章节，请尝试重新解析')
+          setPendingLocalBookId(null)
+          history.replaceState(null, '', '#local-library')
+          setPage('local-library')
+          return
+        }
+        const resumeIndex = progress
+          ? Math.min(Math.max(progress.chapterIndex, 0), chapters.length - 1)
+          : 0
+        setPendingLocalBookId(null)
+        openReader(
+          {
+            bookUrl,
+            details,
+            chapters,
+            progress: progress ?? undefined,
+            bookKind: 'local',
+          },
+          resumeIndex,
+          'local-library',
+        )
+      } catch (err) {
+        if (cancelled) return
+        toast.error(err instanceof Error ? err.message : '打开本地书籍失败')
+        setPendingLocalBookId(null)
+        history.replaceState(null, '', '#local-library')
+        setPage('local-library')
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [ready, authenticated, pendingLocalBookId])
+
   const logout = async () => {
     try {
       await api.logout()
@@ -4039,6 +4100,15 @@ function App() {
           }).catch(() => undefined)
         }} />
       </div>
+    )
+  }
+
+  if (pendingLocalBookId && !(page === 'reader' && reader)) {
+    return (
+      <main className={`app-loading theme-${settings.theme}`}>
+        <ToastContainer />
+        <span>正在打开本地书籍...</span>
+      </main>
     )
   }
 

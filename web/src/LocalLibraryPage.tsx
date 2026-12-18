@@ -24,13 +24,28 @@ import {
   isActiveLibraryProgress,
   isWaitingStableProgress,
 } from './localLibraryProgress'
+import {
+  LOCAL_LIBRARY_PAGE_SIZES,
+  buildLocalLibraryReaderHash,
+  buildPageNumbers,
+  clampPage,
+  loadLocalLibraryBrowseState,
+  loadOpenInNewTabPref,
+  parseJumpPage,
+  saveLocalLibraryBrowseState,
+  saveOpenInNewTabPref,
+  type LocalLibraryFavoriteFilter,
+  type LocalLibrarySearchField,
+  type LocalLibrarySubTab,
+  type LocalLibraryViewMode,
+} from './localLibraryPagination'
 
 export type LocalLibraryPageProps = {
   onReadBook: (book: LocalLibraryBookItem) => Promise<void> | void
 }
 
-type SubTab = 'books' | 'tasks' | 'duplicates' | 'settings'
-type ViewMode = 'grid' | 'list'
+type SubTab = LocalLibrarySubTab
+type ViewMode = LocalLibraryViewMode
 
 const SORT_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
   { value: 'added_desc', label: '最近添加' },
@@ -43,7 +58,7 @@ const SORT_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
   { value: 'random', label: '随机排序' },
 ]
 
-const PAGE_SIZES = [24, 48, 96, 192] as const
+const PAGE_SIZES = LOCAL_LIBRARY_PAGE_SIZES
 
 const ENCODING_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
   { value: '', label: '自动识别' },
@@ -113,24 +128,28 @@ function formatTime(ts: number): string {
 }
 
 export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
-  const [subTab, setSubTab] = useState<SubTab>('books')
-  const [viewMode, setViewMode] = useState<ViewMode>('grid')
-  const [showFolderTree, setShowFolderTree] = useState(true)
+  const initialBrowse = useMemo(() => loadLocalLibraryBrowseState(), [])
+  const [subTab, setSubTab] = useState<SubTab>(initialBrowse.subTab)
+  const [viewMode, setViewMode] = useState<ViewMode>(initialBrowse.viewMode)
+  const [showFolderTree, setShowFolderTree] = useState(initialBrowse.showFolderTree)
+  const [openInNewTab, setOpenInNewTab] = useState<boolean>(() => loadOpenInNewTabPref())
 
-  // 查询条件与分页状态
-  const [keyword, setKeyword] = useState('')
-  const [searchInput, setSearchInput] = useState('')
-  const [searchField, setSearchField] = useState<'all' | 'title' | 'author'>('all')
-  const [category, setCategory] = useState('')
-  const [selectedFolder, setSelectedFolder] = useState('')
-  const [format, setFormat] = useState('all')
-  const [parseStatus, setParseStatus] = useState('all')
-  const [readStatus, setReadStatus] = useState('all')
-  const [favoriteFilter, setFavoriteFilter] = useState<'all' | 'true' | 'false'>('all')
-  const [sort, setSort] = useState('added_desc')
-  const [randomSeed, setRandomSeed] = useState<number | null>(null)
-  const [page, setPage] = useState(1)
-  const [pageSize, setPageSize] = useState<number>(48)
+  // 查询条件与分页状态（持久化至 sessionStorage，从阅读器返回或刷新后保留）
+  const [keyword, setKeyword] = useState(initialBrowse.keyword)
+  const [searchInput, setSearchInput] = useState(initialBrowse.keyword)
+  const [searchField, setSearchField] = useState<LocalLibrarySearchField>(initialBrowse.searchField)
+  const [category, setCategory] = useState(initialBrowse.category)
+  const [selectedFolder, setSelectedFolder] = useState(initialBrowse.selectedFolder)
+  const [format, setFormat] = useState(initialBrowse.format)
+  const [parseStatus, setParseStatus] = useState(initialBrowse.parseStatus)
+  const [readStatus, setReadStatus] = useState(initialBrowse.readStatus)
+  const [favoriteFilter, setFavoriteFilter] = useState<LocalLibraryFavoriteFilter>(initialBrowse.favoriteFilter)
+  const [sort, setSort] = useState(initialBrowse.sort)
+  const [randomSeed, setRandomSeed] = useState<number | null>(initialBrowse.randomSeed)
+  const [page, setPage] = useState(initialBrowse.page)
+  const [pageSize, setPageSize] = useState<number>(initialBrowse.pageSize)
+  const [hasCustomPageSize, setHasCustomPageSize] = useState<boolean>(initialBrowse.hasCustomPageSize)
+  const [jumpInput, setJumpInput] = useState('')
 
   // 数据状态
   const [books, setBooks] = useState<LocalLibraryBookItem[]>([])
@@ -140,6 +159,9 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
   const [categories, setCategories] = useState<LocalLibraryCategoryNode[]>([])
   const [folders, setFolders] = useState<LocalLibraryCategoryNode[]>([])
   const [subdirs, setSubdirs] = useState<LocalLibrarySubdirsResponse | null>(null)
+  const booksTopRef = useRef<HTMLDivElement | null>(null)
+  const skipNextFetchForClampedPageRef = useRef<number | null>(null)
+  const hasAppliedDefaultPageSizeRef = useRef<boolean>(initialBrowse.hasCustomPageSize)
 
   // 批量选择
   const [selectMode, setSelectMode] = useState(false)
@@ -178,6 +200,62 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
   const [checkingIntegrity, setCheckingIntegrity] = useState(false)
   const coverInputRef = useRef<HTMLInputElement | null>(null)
 
+  // 持久化当前标签、筛选条件、排序与页码，确保从阅读器返回或刷新后原地恢复
+  useEffect(() => {
+    saveLocalLibraryBrowseState({
+      subTab,
+      viewMode,
+      showFolderTree,
+      keyword,
+      searchField,
+      category,
+      selectedFolder,
+      format,
+      parseStatus,
+      readStatus,
+      favoriteFilter,
+      sort,
+      randomSeed,
+      page,
+      pageSize,
+      hasCustomPageSize,
+    })
+  }, [
+    subTab,
+    viewMode,
+    showFolderTree,
+    keyword,
+    searchField,
+    category,
+    selectedFolder,
+    format,
+    parseStatus,
+    readStatus,
+    favoriteFilter,
+    sort,
+    randomSeed,
+    page,
+    pageSize,
+    hasCustomPageSize,
+  ])
+
+  const scrollBooksToTop = useCallback(() => {
+    if (typeof window === 'undefined') return
+    if (booksTopRef.current && typeof booksTopRef.current.scrollIntoView === 'function') {
+      booksTopRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    } else if (typeof window.scrollTo === 'function') {
+      window.scrollTo({ top: 0, behavior: 'smooth' })
+    }
+  }, [])
+
+  const goToPage = useCallback((targetPage: number, opts?: { scroll?: boolean }) => {
+    const next = clampPage(targetPage, totalPages)
+    setPage(next)
+    if (opts?.scroll !== false) {
+      scrollBooksToTop()
+    }
+  }, [totalPages, scrollBooksToTop])
+
   const loadBooks = useCallback(async (opts?: { silent?: boolean }) => {
     const silent = Boolean(opts?.silent)
     if (!silent) setLoadingBooks(true)
@@ -196,9 +274,16 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
         page,
         pageSize,
       })
+      const safeTotalPages = Math.max(1, res.totalPages || 1)
+      const clampedPage = clampPage(res.page, safeTotalPages)
       setBooks(res.items)
       setTotal(res.total)
-      setTotalPages(res.totalPages)
+      setTotalPages(safeTotalPages)
+      if (clampedPage !== page) {
+        // 服务端已直接返回夹取后末页的数据，同步本地页码并跳过紧随其后的重复请求
+        skipNextFetchForClampedPageRef.current = clampedPage
+        setPage(clampedPage)
+      }
       if (sort === 'random' && res.randomSeed && randomSeed === null) {
         setRandomSeed(res.randomSeed)
       }
@@ -267,7 +352,12 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
     try {
       const s = await localLibraryApi.getSettings()
       setSettings(s)
-      setPageSize(s.defaultPageSize || 48)
+      // 仅在用户尚未手动切换本会话每页数量时应用服务端默认配置，避免切到设置页时覆盖工具栏选择
+      if (!hasAppliedDefaultPageSizeRef.current) {
+        hasAppliedDefaultPageSizeRef.current = true
+        const defSize = s.defaultPageSize || 48
+        setPageSize(prev => (prev === defSize ? prev : defSize))
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '加载书库配置失败')
     }
@@ -312,9 +402,13 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
   // 书库列表刷新
   useEffect(() => {
     if (subTab === 'books') {
+      if (skipNextFetchForClampedPageRef.current === page) {
+        skipNextFetchForClampedPageRef.current = null
+        return
+      }
       void loadBooks()
     }
-  }, [subTab, loadBooks])
+  }, [subTab, loadBooks, page])
 
   useEffect(() => {
     if (subTab === 'tasks') {
@@ -353,6 +447,16 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
   const handleShuffleRandom = () => {
     setRandomSeed(nextRandomSeed())
     setPage(1)
+  }
+
+  const handleJumpPage = () => {
+    const target = parseJumpPage(jumpInput, totalPages)
+    if (target === null) {
+      toast.info(`请输入 1 到 ${totalPages} 之间的页码`)
+      return
+    }
+    setJumpInput('')
+    goToPage(target)
   }
 
   const handleQuickScan = async (mode: 'incremental' | 'full' | 'subdir' | 'rebuild') => {
@@ -399,6 +503,20 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
     } finally {
       setOpeningId(null)
     }
+  }
+
+  const handleBookLinkClick = (e: React.MouseEvent<HTMLAnchorElement>, book: LocalLibraryBookItem) => {
+    if (book.parseStatus === 'missing') {
+      e.preventDefault()
+      toast.error('原始文件已缺失，无法阅读')
+      return
+    }
+    // 开启「新标签阅读」或按下修饰键/中键时，直接交给浏览器原生地在新标签页打开 #reader-local/<id>
+    if (openInNewTab || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+      return
+    }
+    e.preventDefault()
+    void handleOpenBook(book)
   }
 
   const handleToggleShelf = async (book: LocalLibraryBookItem) => {
@@ -573,7 +691,12 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
     try {
       const saved = await localLibraryApi.saveSettings(settings)
       setSettings(saved)
-      setPageSize(saved.defaultPageSize)
+      hasAppliedDefaultPageSizeRef.current = true
+      setHasCustomPageSize(false)
+      if (saved.defaultPageSize !== pageSize) {
+        setPageSize(saved.defaultPageSize)
+        setPage(1)
+      }
       toast.success('本地书库设置已保存并实时生效')
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '保存设置失败')
@@ -741,7 +864,17 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
                 </button>
               )}
 
-              <select aria-label="每页数量" value={pageSize} onChange={e => { setPageSize(Number(e.target.value)); setPage(1) }}>
+              <select
+                aria-label="每页数量"
+                value={pageSize}
+                onChange={e => {
+                  const nextSize = Number(e.target.value)
+                  hasAppliedDefaultPageSizeRef.current = true
+                  setHasCustomPageSize(true)
+                  setPageSize(nextSize)
+                  setPage(1)
+                }}
+              >
                 {PAGE_SIZES.map(sz => (
                   <option key={sz} value={sz}>每页 {sz} 本</option>
                 ))}
@@ -757,6 +890,20 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
                 </button>
                 <button type="button" className={viewMode === 'grid' ? 'active' : ''} onClick={() => setViewMode('grid')}>网格</button>
                 <button type="button" className={viewMode === 'list' ? 'active' : ''} onClick={() => setViewMode('list')}>列表</button>
+                <button
+                  type="button"
+                  className={openInNewTab ? 'active' : ''}
+                  title="开启后点击书籍封面、书名或阅读按钮将直接在新标签页打开，保留当前列表与筛选条件"
+                  onClick={() => {
+                    setOpenInNewTab(prev => {
+                      const next = !prev
+                      saveOpenInNewTabPref(next)
+                      return next
+                    })
+                  }}
+                >
+                  新标签阅读
+                </button>
                 <button
                   type="button"
                   className={selectMode ? 'active' : ''}
@@ -813,7 +960,7 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
               />
             )}
 
-            <div className="local-lib-books-main">
+            <div className="local-lib-books-main" ref={booksTopRef}>
               {selectedFolder && (
                 <div className="local-lib-active-folder-bar">
                   <span>当前目录：<strong>{selectedFolder}</strong></span>
@@ -842,67 +989,101 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
                 </div>
               ) : viewMode === 'grid' ? (
                 <div className="local-lib-grid">
-                  {books.map(book => (
-                    <article key={book.id} className={`local-lib-card ${selectedIds.has(book.id) ? 'selected' : ''}`}>
-                      {selectMode && (
-                        <label className="local-lib-checkbox">
-                          <input
-                            type="checkbox"
-                            checked={selectedIds.has(book.id)}
-                            onChange={() => toggleSelectId(book.id)}
-                          />
-                        </label>
-                      )}
-                      <div className="local-lib-cover" onClick={() => void handleOpenBook(book)}>
-                        {book.coverUrl ? (
-                          <img src={book.coverUrl} alt={book.title} loading="lazy" />
-                        ) : (
-                          <div className="local-lib-cover-placeholder">{book.title.slice(0, 6)}</div>
+                  {books.map(book => {
+                    const readerHref = buildLocalLibraryReaderHash(book.id)
+                    const isMissing = book.parseStatus === 'missing'
+                    return (
+                      <article key={book.id} className={`local-lib-card ${selectedIds.has(book.id) ? 'selected' : ''}`}>
+                        {selectMode && (
+                          <label className="local-lib-checkbox">
+                            <input
+                              type="checkbox"
+                              checked={selectedIds.has(book.id)}
+                              onChange={() => toggleSelectId(book.id)}
+                            />
+                          </label>
                         )}
-                        <span className={`local-lib-badge fmt-${book.format}`}>{book.format.toUpperCase()}</span>
-                        <span className={`local-lib-status status-${book.parseStatus}`}>
-                          {PARSE_STATUS_LABELS[book.parseStatus] || book.parseStatus}
-                        </span>
-                      </div>
-                      <div className="local-lib-card-body">
-                        <h3 className="local-lib-title" title={book.title} onClick={() => void handleOpenBook(book)}>
-                          {book.title}
-                        </h3>
-                        <div className="local-lib-meta-line">
-                          <span>{book.author || '未知作者'}</span>
-                          {book.category && <span className="local-lib-cat-tag">{book.category}</span>}
+                        <a
+                          className="local-lib-cover-link"
+                          href={isMissing ? undefined : readerHref}
+                          target={openInNewTab && !isMissing ? '_blank' : undefined}
+                          rel={openInNewTab && !isMissing ? 'noopener noreferrer' : undefined}
+                          onClick={e => handleBookLinkClick(e, book)}
+                        >
+                          <div className="local-lib-cover">
+                            {book.coverUrl ? (
+                              <img src={book.coverUrl} alt={book.title} loading="lazy" />
+                            ) : (
+                              <div className="local-lib-cover-placeholder">{book.title.slice(0, 6)}</div>
+                            )}
+                            <span className={`local-lib-badge fmt-${book.format}`}>{book.format.toUpperCase()}</span>
+                            <span className={`local-lib-status status-${book.parseStatus}`}>
+                              {PARSE_STATUS_LABELS[book.parseStatus] || book.parseStatus}
+                            </span>
+                          </div>
+                        </a>
+                        <div className="local-lib-card-body">
+                          <h3 className="local-lib-title" title={book.title}>
+                            <a
+                              className="local-lib-title-link"
+                              href={isMissing ? undefined : readerHref}
+                              target={openInNewTab && !isMissing ? '_blank' : undefined}
+                              rel={openInNewTab && !isMissing ? 'noopener noreferrer' : undefined}
+                              onClick={e => handleBookLinkClick(e, book)}
+                            >
+                              {book.title}
+                            </a>
+                          </h3>
+                          <div className="local-lib-meta-line">
+                            <span>{book.author || '未知作者'}</span>
+                            {book.category && <span className="local-lib-cat-tag">{book.category}</span>}
+                          </div>
+                          <div className="local-lib-stats-line">
+                            <span>{formatBytes(book.fileSize)}</span>
+                            <span>{book.chapterCount > 0 ? `${book.chapterCount}章` : '未分章'}</span>
+                            <span>{book.wordCount > 0 ? formatWords(book.wordCount) : '-'}</span>
+                          </div>
+                          <div className="local-lib-progress-line">
+                            <span>{READ_STATUS_LABELS[book.readStatus] || book.readStatus}</span>
+                            <span>{Math.round(book.readProgress * 100)}%</span>
+                          </div>
+                          <div className="local-lib-card-actions">
+                            <a
+                              href={isMissing ? undefined : readerHref}
+                              target={openInNewTab && !isMissing ? '_blank' : undefined}
+                              rel={openInNewTab && !isMissing ? 'noopener noreferrer' : undefined}
+                              className={`btn-primary-xs${openingId === book.id || isMissing ? ' disabled' : ''}`}
+                              aria-disabled={openingId === book.id || isMissing}
+                              onClick={e => handleBookLinkClick(e, book)}
+                            >
+                              {openingId === book.id ? '打开中...' : book.readStatus === 'reading' ? '继续阅读' : '阅读'}
+                            </a>
+                            {!isMissing && (
+                              <a
+                                href={readerHref}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="btn-ghost-xs local-lib-newtab-link"
+                                title="在新标签页中阅读"
+                                aria-label={`在新标签页中阅读 ${book.title}`}
+                              >
+                                新标签↗
+                              </a>
+                            )}
+                            <button type="button" className="btn-ghost-xs" onClick={() => void handleToggleShelf(book)}>
+                              {book.inBookshelf ? '移出书架' : '加书架'}
+                            </button>
+                            <button type="button" className="btn-ghost-xs" onClick={() => void handleToggleFavorite(book)}>
+                              {book.isFavorite ? '★' : '☆'}
+                            </button>
+                            <button type="button" className="btn-ghost-xs" onClick={() => void openDetailModal(book)}>
+                              详情
+                            </button>
+                          </div>
                         </div>
-                        <div className="local-lib-stats-line">
-                          <span>{formatBytes(book.fileSize)}</span>
-                          <span>{book.chapterCount > 0 ? `${book.chapterCount}章` : '未分章'}</span>
-                          <span>{book.wordCount > 0 ? formatWords(book.wordCount) : '-'}</span>
-                        </div>
-                        <div className="local-lib-progress-line">
-                          <span>{READ_STATUS_LABELS[book.readStatus] || book.readStatus}</span>
-                          <span>{Math.round(book.readProgress * 100)}%</span>
-                        </div>
-                        <div className="local-lib-card-actions">
-                          <button
-                            type="button"
-                            className="btn-primary-xs"
-                            disabled={openingId === book.id || book.parseStatus === 'missing'}
-                            onClick={() => void handleOpenBook(book)}
-                          >
-                            {openingId === book.id ? '打开中...' : book.readStatus === 'reading' ? '继续阅读' : '阅读'}
-                          </button>
-                          <button type="button" className="btn-ghost-xs" onClick={() => void handleToggleShelf(book)}>
-                            {book.inBookshelf ? '移出书架' : '加书架'}
-                          </button>
-                          <button type="button" className="btn-ghost-xs" onClick={() => void handleToggleFavorite(book)}>
-                            {book.isFavorite ? '★' : '☆'}
-                          </button>
-                          <button type="button" className="btn-ghost-xs" onClick={() => void openDetailModal(book)}>
-                            详情
-                          </button>
-                        </div>
-                      </div>
-                    </article>
-                  ))}
+                      </article>
+                    )
+                  })}
                 </div>
               ) : (
                 <div className="local-lib-list-table-wrap">
@@ -921,55 +1102,119 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
                       </tr>
                     </thead>
                     <tbody>
-                      {books.map(book => (
-                        <tr key={book.id}>
-                          {selectMode && (
+                      {books.map(book => {
+                        const readerHref = buildLocalLibraryReaderHash(book.id)
+                        const isMissing = book.parseStatus === 'missing'
+                        return (
+                          <tr key={book.id}>
+                            {selectMode && (
+                              <td>
+                                <input type="checkbox" checked={selectedIds.has(book.id)} onChange={() => toggleSelectId(book.id)} />
+                              </td>
+                            )}
                             <td>
-                              <input type="checkbox" checked={selectedIds.has(book.id)} onChange={() => toggleSelectId(book.id)} />
+                              <a
+                                className="link-btn local-lib-title-link"
+                                href={isMissing ? undefined : readerHref}
+                                target={openInNewTab && !isMissing ? '_blank' : undefined}
+                                rel={openInNewTab && !isMissing ? 'noopener noreferrer' : undefined}
+                                onClick={e => handleBookLinkClick(e, book)}
+                              >
+                                {book.title}
+                              </a>
+                              {book.category && <span className="local-lib-cat-tag">{book.category}</span>}
                             </td>
-                          )}
-                          <td>
-                            <button type="button" className="link-btn" onClick={() => void handleOpenBook(book)}>
-                              {book.title}
-                            </button>
-                            {book.category && <span className="local-lib-cat-tag">{book.category}</span>}
-                          </td>
-                          <td>{book.author || '未知作者'}</td>
-                          <td>{book.format.toUpperCase()}</td>
-                          <td>{formatBytes(book.fileSize)}</td>
-                          <td>{book.chapterCount}章 / {formatWords(book.wordCount)}</td>
-                          <td>{READ_STATUS_LABELS[book.readStatus]} ({Math.round(book.readProgress * 100)}%)</td>
-                          <td>
-                            <span className={`local-lib-status-pill status-${book.parseStatus}`}>
-                              {PARSE_STATUS_LABELS[book.parseStatus] || book.parseStatus}
-                            </span>
-                          </td>
-                          <td className="local-lib-row-actions">
-                            <button type="button" className="btn-primary-xs" disabled={openingId === book.id} onClick={() => void handleOpenBook(book)}>
-                              阅读
-                            </button>
-                            <button type="button" className="btn-ghost-xs" onClick={() => void handleToggleShelf(book)}>
-                              {book.inBookshelf ? '移出书架' : '加书架'}
-                            </button>
-                            <button type="button" className="btn-ghost-xs" onClick={() => void openDetailModal(book)}>
-                              编辑
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
+                            <td>{book.author || '未知作者'}</td>
+                            <td>{book.format.toUpperCase()}</td>
+                            <td>{formatBytes(book.fileSize)}</td>
+                            <td>{book.chapterCount}章 / {formatWords(book.wordCount)}</td>
+                            <td>{READ_STATUS_LABELS[book.readStatus]} ({Math.round(book.readProgress * 100)}%)</td>
+                            <td>
+                              <span className={`local-lib-status-pill status-${book.parseStatus}`}>
+                                {PARSE_STATUS_LABELS[book.parseStatus] || book.parseStatus}
+                              </span>
+                            </td>
+                            <td className="local-lib-row-actions">
+                              <a
+                                href={isMissing ? undefined : readerHref}
+                                target={openInNewTab && !isMissing ? '_blank' : undefined}
+                                rel={openInNewTab && !isMissing ? 'noopener noreferrer' : undefined}
+                                className={`btn-primary-xs${openingId === book.id || isMissing ? ' disabled' : ''}`}
+                                aria-disabled={openingId === book.id || isMissing}
+                                onClick={e => handleBookLinkClick(e, book)}
+                              >
+                                {openingId === book.id ? '打开中...' : '阅读'}
+                              </a>
+                              {!isMissing && (
+                                <a
+                                  href={readerHref}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="btn-ghost-xs local-lib-newtab-link"
+                                  title="在新标签页中阅读"
+                                  aria-label={`在新标签页中阅读 ${book.title}`}
+                                >
+                                  新标签↗
+                                </a>
+                              )}
+                              <button type="button" className="btn-ghost-xs" onClick={() => void handleToggleShelf(book)}>
+                                {book.inBookshelf ? '移出书架' : '加书架'}
+                              </button>
+                              <button type="button" className="btn-ghost-xs" onClick={() => void openDetailModal(book)}>
+                                编辑
+                              </button>
+                            </td>
+                          </tr>
+                        )
+                      })}
                     </tbody>
                   </table>
                 </div>
               )}
 
-              {/* 服务端分页控件 */}
+              {/* 服务端分页控件（含数字页码条、省略折叠、输入跳页与翻页回顶） */}
               <div className="local-lib-pagination">
                 <span>共 {total} 本 · 第 {page} / {totalPages} 页</span>
                 <div className="pagination-buttons">
-                  <button type="button" disabled={page <= 1} onClick={() => setPage(1)}>首页</button>
-                  <button type="button" disabled={page <= 1} onClick={() => setPage(p => Math.max(1, p - 1))}>上一页</button>
-                  <button type="button" disabled={page >= totalPages} onClick={() => setPage(p => Math.min(totalPages, p + 1))}>下一页</button>
-                  <button type="button" disabled={page >= totalPages} onClick={() => setPage(totalPages)}>末页</button>
+                  <button type="button" disabled={page <= 1} onClick={() => goToPage(1)}>首页</button>
+                  <button type="button" disabled={page <= 1} onClick={() => goToPage(page - 1)}>上一页</button>
+                  {buildPageNumbers(page, totalPages).map((token, idx) =>
+                    token === 'ellipsis' ? (
+                      <span key={`e-${idx}`} className="page-ellipsis" aria-hidden="true">…</span>
+                    ) : (
+                      <button
+                        key={token}
+                        type="button"
+                        className={`page-num${token === page ? ' active' : ''}`}
+                        aria-current={token === page ? 'page' : undefined}
+                        disabled={token === page}
+                        onClick={() => goToPage(token)}
+                      >
+                        {token}
+                      </button>
+                    ),
+                  )}
+                  <button type="button" disabled={page >= totalPages} onClick={() => goToPage(page + 1)}>下一页</button>
+                  <button type="button" disabled={page >= totalPages} onClick={() => goToPage(totalPages)}>末页</button>
+                  <div className="pagination-jump">
+                    <input
+                      type="number"
+                      min={1}
+                      max={totalPages}
+                      inputMode="numeric"
+                      aria-label="跳转到指定页码"
+                      placeholder="页码"
+                      value={jumpInput}
+                      onChange={e => setJumpInput(e.target.value)}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault()
+                          handleJumpPage()
+                        }
+                      }}
+                    />
+                    <button type="button" disabled={totalPages <= 1} onClick={handleJumpPage}>跳转</button>
+                  </div>
                 </div>
               </div>
             </div>
@@ -1492,7 +1737,25 @@ export function LocalLibraryPage({ onReadBook }: LocalLibraryPageProps) {
                 {checkingIntegrity ? '检测中...' : '完整性检测'}
               </button>
               <button type="button" className="btn-ghost-sm" onClick={() => void handleClearProgressFromModal()}>清空阅读记录</button>
-              <button type="button" className="btn-ghost-sm" onClick={() => void handleOpenBook(detailModal.book)}>立即阅读</button>
+              {detailModal.book.parseStatus !== 'missing' && (
+                <a
+                  href={buildLocalLibraryReaderHash(detailModal.book.id)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="btn-ghost-sm"
+                >
+                  新标签页阅读↗
+                </a>
+              )}
+              <a
+                href={detailModal.book.parseStatus === 'missing' ? undefined : buildLocalLibraryReaderHash(detailModal.book.id)}
+                target={openInNewTab && detailModal.book.parseStatus !== 'missing' ? '_blank' : undefined}
+                rel={openInNewTab && detailModal.book.parseStatus !== 'missing' ? 'noopener noreferrer' : undefined}
+                className={`btn-ghost-sm${detailModal.book.parseStatus === 'missing' ? ' disabled' : ''}`}
+                onClick={e => handleBookLinkClick(e, detailModal.book)}
+              >
+                立即阅读
+              </a>
             </div>
           </div>
         </div>
