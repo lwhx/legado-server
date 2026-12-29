@@ -269,8 +269,20 @@ object LocalLibraryIntegrityChecker {
                 val cached = epubCacheDir?.resolve("chapters")?.resolve("${ch.chapterIndex}.txt")
                 if (cached != null && Files.isRegularFile(cached)) {
                     SampleReadResult.Ok(Files.readString(cached, StandardCharsets.UTF_8).take(2000))
+                } else if (sourceFile != null && Files.isRegularFile(sourceFile) && !ch.epubHref.isNullOrBlank()) {
+                    // 缓存可能被 LRU 清理，完整性检查必须回退到原 EPUB 的只读按需提取。
+                    val text = LocalLibraryParser.readEpubChapterOnDemand(
+                        bookId = book.id,
+                        file = sourceFile,
+                        chapterIndex = ch.chapterIndex,
+                        epubHref = ch.epubHref,
+                        epubCacheDir = epubCacheDir ?: sourceFile.parent.resolve(".epub-cache-${book.id}"),
+                        expectedVersion = ch.fileVersion,
+                        allowCacheWrite = false,
+                    )
+                    SampleReadResult.Ok(text.take(2000))
                 } else {
-                    SampleReadResult.Unreadable("EPUB 章节缓存不存在或已被清理")
+                    SampleReadResult.Unreadable("EPUB 原始文件或章节路径不存在")
                 }
             } else {
                 if (sourceFile == null || !Files.isRegularFile(sourceFile)) {

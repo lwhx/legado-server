@@ -17,8 +17,10 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardOpenOption
+import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
+import java.util.UUID
 import java.util.zip.ZipFile
 
 /**
@@ -39,6 +41,10 @@ object LocalLibraryParser {
     private const val MAX_LINE_BUFFER_BYTES: Int = 256 * 1024
     private const val READ_CHUNK_BYTES: Int = 1024 * 1024
     private const val FALLBACK_SPLIT_CHARS: Int = 4000
+
+    private class SafeEpubReadBudget {
+        var totalReadBytes: Long = 0L
+    }
 
     /** 默认中文小说章节标题识别正则，覆盖需求所有示例格式。 */
     val DEFAULT_CHAPTER_REGEX = Regex(
@@ -108,7 +114,14 @@ object LocalLibraryParser {
         val bomBytes = detectBomLength(probe, len)
 
         if (!forcedEncoding.isNullOrBlank()) {
-            val cs = resolveCharset(forcedEncoding)
+            val forcedName = forcedEncoding.trim().uppercase()
+            // UTF-16 是带端序的扫描格式。根据 BOM 归一化为 LE/BE，避免普通 UTF-8 分支按 0x0A 误切双字节字符。
+            val cs = if (forcedName == "UTF16" || forcedName == "UTF-16") {
+                when {
+                    len >= 2 && probe[0] == 0xFE.toByte() && probe[1] == 0xFF.toByte() -> StandardCharsets.UTF_16BE
+                    else -> StandardCharsets.UTF_16LE
+                }
+            } else resolveCharset(forcedEncoding)
             val skipBom = if (cs == StandardCharsets.UTF_8 && bomBytes == 3) 3
             else if ((cs == StandardCharsets.UTF_16LE || cs == StandardCharsets.UTF_16BE) && bomBytes == 2) 2
             else 0
@@ -182,6 +195,23 @@ object LocalLibraryParser {
         if (len >= 2 && sample[0] == 0xFE.toByte() && sample[1] == 0xFF.toByte()) return 2
         if (len >= 2 && sample[0] == 0xFF.toByte() && sample[1] == 0xFE.toByte()) return 2
         return 0
+    }
+
+    /** 校验自定义分章正则，限制长度并拦截常见嵌套量词，避免大文件扫描出现灾难性回溯。 */
+    internal fun validateTocRegex(raw: String): String? {
+        val value = raw.trim()
+        if (value.length > 512) return "自定义分章正则不能超过 512 个字符"
+        if (value.contains("(?R)") || value.contains("(?0)")) return "不支持递归正则"
+        val nestedQuantifier = Regex("\\([^\\)]{0,180}[+*][^\\)]*\\)[+*{]").containsMatchIn(value)
+        val repeatedWildcard = Regex("(?:\\.\\*|\\.\\+|\\[[^\\]]+\\][+*])\\s*[+*]").containsMatchIn(value)
+        if (nestedQuantifier || repeatedWildcard) return "检测到可能造成高 CPU 回溯的嵌套量词"
+        return runCatching { Regex(value, RegexOption.IGNORE_CASE) }
+            .exceptionOrNull()?.message?.let { "自定义分章正则语法错误：$it" }
+    }
+
+    private fun compileSafeTocRegex(raw: String): Regex? {
+        if (validateTocRegex(raw) != null) return null
+        return runCatching { Regex(raw.trim(), RegexOption.IGNORE_CASE) }.getOrNull()
     }
 
     private fun resolveCharset(name: String): Charset {
@@ -286,7 +316,7 @@ object LocalLibraryParser {
         val detected = detectEncoding(file, forcedEncoding)
         cancelCheck()
         val chapterRegex = customTocRegex?.takeIf { it.isNotBlank() }?.let {
-            runCatching { Regex(it, RegexOption.IGNORE_CASE) }.getOrNull()
+            compileSafeTocRegex(it)
         } ?: DEFAULT_CHAPTER_REGEX
 
         val effectiveMaxBytes = maxChapterBytes.coerceAtLeast(64L * 1024L)
@@ -732,23 +762,17 @@ object LocalLibraryParser {
         val hits = mutableListOf<BookContentSearchMatch>()
         var openZip: ZipFile? = null
         var entryMap: Map<String, java.util.zip.ZipEntry>? = null
+        val budget = SafeEpubReadBudget()
 
         fun readZipChapterPlainText(href: String): String {
             val zip = openZip ?: ZipFile(file.toFile(), StandardCharsets.UTF_8).also { opened ->
                 openZip = opened
-                val map = LinkedHashMap<String, java.util.zip.ZipEntry>()
-                val en = opened.entries()
-                while (en.hasMoreElements()) {
-                    val e = en.nextElement()
-                    if (!e.isDirectory) map[normalizeZipPath(e.name)] = e
-                }
-                entryMap = map
+                entryMap = buildSafeEpubEntryMap(opened)
             }
             val map = entryMap ?: return ""
             val norm = normalizeZipPath(href)
             val entry = map[norm] ?: map.entries.firstOrNull { it.key.equals(norm, ignoreCase = true) }?.value ?: return ""
-            if (entry.size > MAX_EPUB_SINGLE_ENTRY_BYTES) return ""
-            val bytes = zip.getInputStream(entry).use { it.readAllBytes() }
+            val bytes = readSafeEpubEntry(zip, entry, budget) ?: return ""
             return Jsoup.parse(String(bytes, StandardCharsets.UTF_8)).text()
         }
 
@@ -887,7 +911,7 @@ object LocalLibraryParser {
             for (item in opfDoc.select("manifest > item")) {
                 val id = item.attr("id")
                 val rawHref = item.attr("href")
-                val href = runCatching { URLDecoder.decode(rawHref, "UTF-8") }.getOrDefault(rawHref)
+                val href = runCatching { decodeEpubHref(rawHref) }.getOrDefault(rawHref)
                 val fullHref = normalizeZipPath(opfBaseDir + href)
                 manifest[id] = ManifestItem(id, fullHref, item.attr("media-type"), item.attr("properties"))
             }
@@ -922,7 +946,7 @@ object LocalLibraryParser {
                     for (np in ncxDoc.select("navPoint")) {
                         val label = np.selectFirst("navLabel > text")?.text()?.trim().orEmpty().ifBlank { "章节" }
                         val rawSrc = np.selectFirst("content")?.attr("src").orEmpty().substringBefore('#')
-                        val decodedSrc = runCatching { URLDecoder.decode(rawSrc, "UTF-8") }.getOrDefault(rawSrc)
+                        val decodedSrc = runCatching { decodeEpubHref(rawSrc) }.getOrDefault(rawSrc)
                         if (decodedSrc.isNotBlank()) {
                             tocEntries.add(label to normalizeZipPath(ncxBase + decodedSrc))
                         }
@@ -938,7 +962,7 @@ object LocalLibraryParser {
                         for (a in navDoc.select("nav[epub|type=toc] a, nav a")) {
                             val label = a.text().trim().ifBlank { "章节" }
                             val rawHref = a.attr("href").substringBefore('#')
-                            val decoded = runCatching { URLDecoder.decode(rawHref, "UTF-8") }.getOrDefault(rawHref)
+                            val decoded = runCatching { decodeEpubHref(rawHref) }.getOrDefault(rawHref)
                             if (decoded.isNotBlank()) {
                                 tocEntries.add(label to normalizeZipPath(navBase + decoded))
                             }
@@ -1056,19 +1080,12 @@ object LocalLibraryParser {
         val extractedAssets = mutableMapOf<String, String>()
         var writtenBytes = 0L
         ZipFile(file.toFile(), StandardCharsets.UTF_8).use { zip ->
-            val entryMap = LinkedHashMap<String, java.util.zip.ZipEntry>()
-            val entriesEnum = zip.entries()
-            while (entriesEnum.hasMoreElements()) {
-                val e = entriesEnum.nextElement()
-                if (!e.isDirectory) {
-                    entryMap[normalizeZipPath(e.name)] = e
-                }
-            }
+            val entryMap = buildSafeEpubEntryMap(zip)
+            val budget = SafeEpubReadBudget()
             fun readEntry(path: String): ByteArray? {
                 val norm = normalizeZipPath(path)
                 val e = entryMap[norm] ?: entryMap.entries.firstOrNull { it.key.equals(norm, ignoreCase = true) }?.value ?: return null
-                if (e.size > MAX_EPUB_SINGLE_ENTRY_BYTES) return null
-                return zip.getInputStream(e).use { it.readAllBytes() }
+                return readSafeEpubEntry(zip, e, budget)
             }
             val htmlBytes = readEntry(epubHref) ?: return ""
             val baseDir = if (epubHref.contains('/')) epubHref.substringBeforeLast('/') + "/" else ""
@@ -1086,9 +1103,9 @@ object LocalLibraryParser {
             if (allowCacheWrite) {
                 Files.createDirectories(cacheFile.parent)
                 val contentBytes = content.toByteArray(StandardCharsets.UTF_8)
-                Files.write(cacheFile, contentBytes)
+                writeAtomic(cacheFile, contentBytes)
                 writtenBytes += contentBytes.size.toLong()
-                Files.writeString(epubCacheDir.resolve(EPUB_VERSION_FILE), expectedVersion.toString(), StandardCharsets.UTF_8)
+                writeAtomic(epubCacheDir.resolve(EPUB_VERSION_FILE), expectedVersion.toString().toByteArray(StandardCharsets.UTF_8))
                 touchEpubCacheAccess(epubCacheDir)
                 if (writtenBytes > 0L) onBytesWritten(writtenBytes)
             }
@@ -1122,7 +1139,7 @@ object LocalLibraryParser {
                 if (rawSrc.isBlank() || rawSrc.startsWith("http://", true) || rawSrc.startsWith("https://", true) || rawSrc.startsWith("data:", true)) {
                     continue
                 }
-                val decoded = runCatching { URLDecoder.decode(rawSrc.substringBefore('#').substringBefore('?'), "UTF-8") }
+                val decoded = runCatching { decodeEpubHref(rawSrc.substringBefore('#').substringBefore('?')) }
                     .getOrDefault(rawSrc)
                 val fullZipPath = normalizeZipPath(chapterBaseDir + decoded)
                 val assetName = extractedAssets.getOrPut(fullZipPath) {
@@ -1164,6 +1181,72 @@ object LocalLibraryParser {
         return title to text
     }
 
+    private fun writeAtomic(target: Path, bytes: ByteArray) {
+        val temp = target.resolveSibling(".${target.fileName}.tmp-${UUID.randomUUID()}")
+        try {
+            Files.write(temp, bytes, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
+            try {
+                Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING)
+            }
+        } finally {
+            runCatching { Files.deleteIfExists(temp) }
+        }
+    }
+
+    private fun buildSafeEpubEntryMap(zip: ZipFile): LinkedHashMap<String, java.util.zip.ZipEntry> {
+        val result = LinkedHashMap<String, java.util.zip.ZipEntry>()
+        var count = 0
+        var declaredTotal = 0L
+        val entries = zip.entries()
+        while (entries.hasMoreElements()) {
+            count++
+            if (count > MAX_EPUB_ENTRIES) {
+                throw IllegalArgumentException("EPUB 条目数超过安全上限（$MAX_EPUB_ENTRIES）")
+            }
+            val entry = entries.nextElement()
+            if (entry.isDirectory) continue
+            val declared = entry.size
+            if (declared > MAX_EPUB_SINGLE_ENTRY_BYTES) {
+                throw IllegalArgumentException("EPUB 单文件超过安全上限（32MB）：${entry.name}")
+            }
+            if (declared > 0L) {
+                declaredTotal += declared
+                if (declaredTotal > MAX_EPUB_UNCOMPRESSED_BYTES) {
+                    throw IllegalArgumentException("EPUB 声明解压总容量超过安全上限（256MB）")
+                }
+            }
+            val normalized = normalizeZipPath(entry.name)
+            if (normalized.isNotEmpty()) result[normalized] = entry
+        }
+        return result
+    }
+
+    private fun readSafeEpubEntry(
+        zip: ZipFile,
+        entry: java.util.zip.ZipEntry,
+        budget: SafeEpubReadBudget,
+    ): ByteArray? {
+        if (entry.size > MAX_EPUB_SINGLE_ENTRY_BYTES) return null
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(16 * 1024)
+        var entryBytes = 0L
+        zip.getInputStream(entry).use { input ->
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                entryBytes += read
+                budget.totalReadBytes += read
+                if (entryBytes > MAX_EPUB_SINGLE_ENTRY_BYTES || budget.totalReadBytes > MAX_EPUB_UNCOMPRESSED_BYTES) {
+                    throw IllegalArgumentException("EPUB 实际解压数据超过安全上限")
+                }
+                out.write(buffer, 0, read)
+            }
+        }
+        return out.toByteArray()
+    }
+
     private fun readEntryBytesSafe(reader: (String) -> ByteArray?, path: String): ByteArray? =
         runCatching { reader(path) }.getOrNull()
 
@@ -1174,6 +1257,10 @@ object LocalLibraryParser {
         }
         return count
     }
+
+    /** URL 解码 EPUB href 时保留合法文件名中的字面量加号。 */
+    private fun decodeEpubHref(raw: String): String =
+        runCatching { URLDecoder.decode(raw.replace("+", "%2B"), StandardCharsets.UTF_8) }.getOrDefault(raw)
 
     private fun normalizeZipPath(path: String): String {
         val parts = path.replace('\\', '/').split('/')

@@ -184,6 +184,9 @@ export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPa
   const [total, setTotal] = useState(0)
   const [totalPages, setTotalPages] = useState(1)
   const [loadingBooks, setLoadingBooks] = useState(false)
+  const booksAbortRef = useRef<AbortController | null>(null)
+  const booksRequestIdRef = useRef(0)
+  const pendingMutationIdsRef = useRef<Set<string>>(new Set())
   const [categories, setCategories] = useState<LocalLibraryCategoryNode[]>([])
   const [folders, setFolders] = useState<LocalLibraryCategoryNode[]>([])
   const [subdirs, setSubdirs] = useState<LocalLibrarySubdirsResponse | null>(null)
@@ -296,6 +299,15 @@ export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPa
     hasCustomPageSize,
   ])
 
+  // 选择范围只绑定当前查询页，切换筛选或分页时清理不可见选择，避免批量操作误命中旧页面。
+  useEffect(() => {
+    setSelectedIds(new Set())
+  }, [keyword, searchField, category, selectedFolder, format, parseStatus, readStatus, favoriteFilter, inShelfFilter, wordRange, sort, page, pageSize])
+
+  useEffect(() => () => {
+    booksAbortRef.current?.abort()
+  }, [])
+
   const scrollBooksToTop = useCallback(() => {
     if (typeof window === 'undefined') return
     if (booksTopRef.current && typeof booksTopRef.current.scrollIntoView === 'function') {
@@ -315,6 +327,10 @@ export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPa
 
   const loadBooks = useCallback(async (opts?: { silent?: boolean }) => {
     const silent = Boolean(opts?.silent)
+    const requestId = ++booksRequestIdRef.current
+    booksAbortRef.current?.abort()
+    const controller = new AbortController()
+    booksAbortRef.current = controller
     if (!silent) setLoadingBooks(true)
     try {
       const wordBounds = wordRangeToBounds(wordRange)
@@ -334,14 +350,14 @@ export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPa
         randomSeed: sort === 'random' ? (randomSeed ?? undefined) : undefined,
         page,
         pageSize,
-      })
+      }, { signal: controller.signal })
+      if (requestId !== booksRequestIdRef.current || controller.signal.aborted) return
       const safeTotalPages = Math.max(1, res.totalPages || 1)
       const clampedPage = clampPage(res.page, safeTotalPages)
       setBooks(res.items)
       setTotal(res.total)
       setTotalPages(safeTotalPages)
       if (clampedPage !== page) {
-        // 服务端已直接返回夹取后末页的数据，同步本地页码并跳过紧随其后的重复请求
         skipNextFetchForClampedPageRef.current = clampedPage
         setPage(clampedPage)
       }
@@ -349,11 +365,12 @@ export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPa
         setRandomSeed(res.randomSeed)
       }
     } catch (err) {
+      if (controller.signal.aborted || requestId !== booksRequestIdRef.current) return
       if (!silent) {
         toast.error(err instanceof Error ? err.message : '加载本地书库失败')
       }
     } finally {
-      if (!silent) setLoadingBooks(false)
+      if (requestId === booksRequestIdRef.current && !silent) setLoadingBooks(false)
     }
   }, [keyword, searchField, category, selectedFolder, format, parseStatus, readStatus, favoriteFilter, inShelfFilter, wordRange, sort, randomSeed, page, pageSize])
 
@@ -446,11 +463,11 @@ export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPa
   }, [loadSettings, loadCategoriesAndSubdirs])
 
   // 保存最新刷新闭包：SSE 节流/结束刷新时严格保持当前筛选条件、目录选中与页码不变
-  const sseRefreshRef = useRef<() => void>(() => undefined)
+  const sseRefreshRef = useRef<(reason?: 'throttled' | 'final') => void>(() => undefined)
   useEffect(() => {
-    sseRefreshRef.current = () => {
+    sseRefreshRef.current = (reason = 'throttled') => {
       void loadBooks({ silent: true })
-      void loadCategoriesAndSubdirs()
+      if (reason === 'final') void loadCategoriesAndSubdirs()
       if (subTab === 'tasks' || subTab === 'settings') {
         void loadStatsAndTasks({ silent: true })
       }
@@ -464,13 +481,22 @@ export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPa
   useEffect(() => {
     const coordinator = createProgressRefreshCoordinator({
       throttleMs: 2000,
-      onRefresh: () => {
-        sseRefreshRef.current()
+      onRefresh: reason => {
+        sseRefreshRef.current(reason)
       },
     })
     const unsub = localLibraryApi.subscribeProgress(p => {
       setProgress(p)
       coordinator.handleProgress(p)
+    }, {
+      onReconnect: () => {
+        // 断线期间可能错过 idle 事件，恢复连接后直接拉取当前进度并补一次列表刷新。
+        void localLibraryApi.getProgress().then(p => {
+          setProgress(p)
+          coordinator.handleProgress(p)
+          sseRefreshRef.current('final')
+        }).catch(() => undefined)
+      },
     })
     return () => {
       unsub()
@@ -594,7 +620,7 @@ export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPa
     const shelfHint = removeMissingFromShelf ? '（同时移除书架上指向该失效书的孤立条目）' : '（保留书架条目不变）'
     if (
       !confirm(
-        `确定清理${targetDesc}吗？${shelfHint}\n\n安全说明：此操作仅清理数据库中的失效索引记录与可重建缓存，绝不删除或修改 /books 磁盘上的任何原始文件；若磁盘文件已重新出现会自动跳过。`,
+        `确定清理${targetDesc}吗？${shelfHint}\n\n安全说明：此操作仅清理数据库中的失效索引记录与可重建缓存，绝不删除或修改当前扫描目录中的任何原始文件；若磁盘文件已重新出现会自动跳过。`,
       )
     ) {
       return
@@ -652,6 +678,8 @@ export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPa
   }
 
   const handleToggleShelf = async (book: LocalLibraryBookItem) => {
+    if (pendingMutationIdsRef.current.has(`shelf:${book.id}`)) return
+    pendingMutationIdsRef.current.add(`shelf:${book.id}`)
     try {
       if (book.inBookshelf) {
         await localLibraryApi.removeFromShelf(book.id)
@@ -660,18 +688,24 @@ export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPa
         await localLibraryApi.addToShelf(book.id)
         toast.success('已加入书架')
       }
-      setBooks(prev => prev.map(b => (b.id === book.id ? { ...b, inBookshelf: !b.inBookshelf } : b)))
+      await loadBooks({ silent: true })
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '操作失败')
+    } finally {
+      pendingMutationIdsRef.current.delete(`shelf:${book.id}`)
     }
   }
 
   const handleToggleFavorite = async (book: LocalLibraryBookItem) => {
+    if (pendingMutationIdsRef.current.has(`favorite:${book.id}`)) return
+    pendingMutationIdsRef.current.add(`favorite:${book.id}`)
     try {
       await localLibraryApi.setFavorite(book.id, !book.isFavorite)
-      setBooks(prev => prev.map(b => (b.id === book.id ? { ...b, isFavorite: !b.isFavorite } : b)))
+      await loadBooks({ silent: true })
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '收藏操作失败')
+    } finally {
+      pendingMutationIdsRef.current.delete(`favorite:${book.id}`)
     }
   }
 
@@ -768,7 +802,7 @@ export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPa
         customTocRegex: editRegex,
       })
       setDetailModal({ ...detailModal, book: updated })
-      setBooks(prev => prev.map(b => (b.id === updated.id ? updated : b)))
+      await loadBooks({ silent: true })
       void loadCategoriesAndSubdirs()
       toast.success('书籍信息已保存（后续扫描不会覆盖手动修改）')
     } catch (err) {
@@ -789,7 +823,9 @@ export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPa
       })
       toast.success(res.message || '已提交重新解析')
       if (forceRedetect) setEditEncoding('')
-      void loadBooks()
+      await loadBooks({ silent: true })
+      const refreshed = await localLibraryApi.getBookDetail(detailModal.book.id).catch(() => null)
+      if (refreshed) setDetailModal(refreshed)
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '提交重解析失败')
     }
@@ -1164,7 +1200,7 @@ export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPa
                     </button>
                   ) : (
                     <p className="muted-tip">
-                      请将 TXT / EPUB 小说文件挂载到容器 <code>/books</code> 目录后点击右上角「增量扫描」。
+                      请将 TXT / EPUB 小说文件放入当前扫描目录 <code>{settings?.scanRootDir || '/books'}</code> 后点击右上角「增量扫描」。
                     </p>
                   )}
                 </div>
@@ -1635,7 +1671,7 @@ export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPa
                   </thead>
                   <tbody>
                     {anomalies.items.map(item => (
-                      <tr key={item.bookId}>
+                      <tr key={`${item.bookId}:${item.anomalyType}`}>
                         <td>
                           {item.title}
                           <span className="local-lib-cat-tag">{item.format.toUpperCase()}</span>

@@ -28,9 +28,9 @@ function createMemoryStorage() {
 
 test('local-library enhancements - wordRangeToBounds maps all scale buckets accurately', () => {
   assert.deepEqual(wordRangeToBounds('all'), {})
-  assert.deepEqual(wordRangeToBounds('short'), { maxWords: 200_000 })
-  assert.deepEqual(wordRangeToBounds('medium'), { minWords: 200_000, maxWords: 1_000_000 })
-  assert.deepEqual(wordRangeToBounds('long'), { minWords: 1_000_000, maxWords: 3_000_000 })
+  assert.deepEqual(wordRangeToBounds('short'), { maxWords: 199_999 })
+  assert.deepEqual(wordRangeToBounds('medium'), { minWords: 200_000, maxWords: 999_999 })
+  assert.deepEqual(wordRangeToBounds('long'), { minWords: 1_000_000, maxWords: 2_999_999 })
   assert.deepEqual(wordRangeToBounds('epic'), { minWords: 3_000_000 })
   assert.equal(WORD_RANGE_OPTIONS.length, 5)
 })
@@ -121,4 +121,18 @@ test('local-library enhancements - source contracts for in-book search, TOC prev
   assert.ok(buttonTags.length > 0)
   const missingType = buttonTags.filter(tag => !/\btype=/.test(tag))
   assert.deepEqual(missingType, [], `Buttons missing explicit type attribute: ${missingType.join(', ')}`)
+})
+
+test('local-library enhancements - request and progress race guards stay wired', () => {
+  const pageSrc = readFileSync(new URL('../src/LocalLibraryPage.tsx', import.meta.url), 'utf8')
+  const apiSrc = readFileSync(new URL('../src/localLibraryApi.ts', import.meta.url), 'utf8')
+
+  assert.match(apiSrc, /new AbortController\(\)/)
+  assert.match(apiSrc, /timeoutMs \?\? 30_000/)
+  assert.match(apiSrc, /onReconnect\?\./)
+  assert.match(apiSrc, /retryCount/)
+  assert.match(pageSrc, /booksRequestIdRef/)
+  assert.match(pageSrc, /booksAbortRef\.current\?\.abort\(\)/)
+  assert.match(pageSrc, /pendingMutationIdsRef/)
+  assert.match(pageSrc, /sseRefreshRef\.current\('final'\)/)
 })

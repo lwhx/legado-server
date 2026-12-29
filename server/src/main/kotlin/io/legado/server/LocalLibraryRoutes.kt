@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.io.ByteArrayOutputStream
 import java.nio.file.Files
 
 @Serializable
@@ -21,6 +22,20 @@ private data class ReadStatusUpdateRequest(val status: String)
  * 独立本地书库 HTTP / SSE 路由模块。
  * 所有接口严格复用现有 [AuthService] 会话鉴权与 CSRF 防护。
  */
+private fun readBoundedMultipartBytes(input: java.io.InputStream, maxBytes: Int): ByteArray? {
+    val output = ByteArrayOutputStream(minOf(maxBytes, 64 * 1024))
+    val buffer = ByteArray(16 * 1024)
+    var total = 0
+    while (true) {
+        val read = input.read(buffer)
+        if (read <= 0) break
+        total += read
+        if (total > maxBytes) return null
+        output.write(buffer, 0, read)
+    }
+    return output.toByteArray()
+}
+
 fun Route.localLibraryRoutes(
     auth: AuthService,
     service: LocalLibraryService,
@@ -98,8 +113,8 @@ fun Route.localLibraryRoutes(
             var uploadedType = "image/jpeg"
             multipart.forEachPart { part ->
                 if (part is PartData.FileItem && uploadedBytes == null) {
-                    val bytes = part.streamProvider().readBytes()
-                    if (bytes.isNotEmpty() && bytes.size <= 10 * 1024 * 1024) {
+                    val bytes = readBoundedMultipartBytes(part.streamProvider(), 10 * 1024 * 1024)
+                    if (bytes != null && bytes.isNotEmpty()) {
                         uploadedBytes = bytes
                         uploadedType = part.contentType?.toString() ?: "image/jpeg"
                     }

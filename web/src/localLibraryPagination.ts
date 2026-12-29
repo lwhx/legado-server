@@ -67,11 +67,11 @@ export const WORD_RANGE_OPTIONS: ReadonlyArray<{ value: LocalLibraryWordRange; l
 export function wordRangeToBounds(range: LocalLibraryWordRange): { minWords?: number; maxWords?: number } {
   switch (range) {
     case 'short':
-      return { maxWords: 200_000 }
+      return { maxWords: 199_999 }
     case 'medium':
-      return { minWords: 200_000, maxWords: 1_000_000 }
+      return { minWords: 200_000, maxWords: 999_999 }
     case 'long':
-      return { minWords: 1_000_000, maxWords: 3_000_000 }
+      return { minWords: 1_000_000, maxWords: 2_999_999 }
     case 'epic':
       return { minWords: 3_000_000 }
     default:

@@ -211,6 +211,27 @@ class LocalLibraryStore(private val database: Database) {
         list
     }
 
+    /** 仅加载当前扫描范围的文件记录，避免多目录书库全量扫描时把无关索引也复制进内存。 */
+    fun listFileRecordsUnderPrefix(prefix: String): List<FileRecord> = database.withRead { db ->
+        val normalized = prefix.replace('\\', '/').trim('/')
+        val sql = if (normalized.isBlank()) {
+            "select id, book_id, relative_path, file_name, folder_path, format, file_size, file_mtime, sha256, status, is_primary, last_seen_at from library_files"
+        } else {
+            "select id, book_id, relative_path, file_name, folder_path, format, file_size, file_mtime, sha256, status, is_primary, last_seen_at from library_files where relative_path = ? or relative_path like ? escape '\\'"
+        }
+        val list = mutableListOf<FileRecord>()
+        db.prepareStatement(sql).use { st ->
+            if (normalized.isNotBlank()) {
+                st.setString(1, normalized)
+                st.setString(2, "${escapeLikeLiteral(normalized)}/%")
+            }
+            st.executeQuery().use { rs ->
+                while (rs.next()) list.add(readFileRecord(rs))
+            }
+        }
+        list
+    }
+
     fun findFileByRelativePath(relativePath: String): FileRecord? = database.withRead { db ->
         db.prepareStatement(
             "select id, book_id, relative_path, file_name, folder_path, format, file_size, file_mtime, sha256, status, is_primary, last_seen_at from library_files where relative_path = ?"
@@ -3240,17 +3261,24 @@ class LocalLibraryStore(private val database: Database) {
         }
         val byNormTitle = books.groupBy { LocalLibraryMetadata.normalizeForMatch(it.title) }.filterKeys { it.length >= 2 }
         val now = System.currentTimeMillis()
+        val activeGroupKeys = mutableSetOf<String>()
+        val maxCandidatesPerTitle = 200
         for ((normTitle, group) in byNormTitle) {
             if (group.size < 2) continue
             val groupKey = "suspected:$normTitle"
             val eligible = group.filter { (groupKey to it.id) !in ignoredPairs }
             if (eligible.size < 2) continue
+            // 同名书可能来自错误导入或聚合书源，限制单组候选规模，避免 O(n²) 占满 CPU。
+            val candidates = if (eligible.size > maxCandidatesPerTitle) {
+                eligible.sortedWith(compareByDescending<Candidate> { it.hash != null }.thenByDescending { it.wordCount }.thenByDescending { it.fileSize })
+                    .take(maxCandidatesPerTitle)
+            } else eligible
             // 按「同作者」或「字数接近（相差 <= 20%）」聚合
             val matched = mutableListOf<Candidate>()
-            for (i in eligible.indices) {
-                for (j in i + 1 until eligible.size) {
-                    val a = eligible[i]
-                    val b = eligible[j]
+            for (i in candidates.indices) {
+                for (j in i + 1 until candidates.size) {
+                    val a = candidates[i]
+                    val b = candidates[j]
                     val sameAuthor = a.author.isNotBlank() && a.author.equals(b.author, ignoreCase = true)
                     val wordsClose = a.wordCount > 0 && b.wordCount > 0 &&
                         kotlin.math.abs(a.wordCount - b.wordCount).toDouble() / maxOf(a.wordCount, b.wordCount).toDouble() <= 0.2
@@ -3263,12 +3291,16 @@ class LocalLibraryStore(private val database: Database) {
                 }
             }
             if (matched.size < 2) continue
+            activeGroupKeys.add(groupKey)
             val best = matched.maxByOrNull { it.wordCount * 10 + it.fileSize }!!
             db.prepareStatement(
                 """
                 insert into library_duplicates(group_key, dup_type, book_id, is_primary, is_hidden, is_ignored, similarity, reason, created_at)
                 values(?, 'suspected', ?, ?, 0, 0, ?, ?, ?)
-                on conflict(group_key, book_id) do nothing
+                on conflict(group_key, book_id) do update set
+                    dup_type = excluded.dup_type,
+                    similarity = excluded.similarity,
+                    reason = excluded.reason
                 """.trimIndent()
             ).use { st ->
                 for (c in matched) {
@@ -3287,6 +3319,33 @@ class LocalLibraryStore(private val database: Database) {
                 }
                 st.executeBatch()
             }
+            // 同一分组中已不再匹配的成员也要删除，永久忽略记录保留。
+            val matchedIds = matched.map { it.id }
+            val placeholders = matchedIds.joinToString(",") { "?" }
+            db.prepareStatement(
+                "delete from library_duplicates where group_key = ? and is_ignored = 0 and book_id not in ($placeholders)"
+            ).use { del ->
+                del.setString(1, groupKey)
+                matchedIds.forEachIndexed { index, id -> del.setString(index + 2, id) }
+                del.executeUpdate()
+            }
+        }
+        // 删除本轮已不再满足条件的自动关系，永久忽略记录保留。
+        db.prepareStatement("select distinct group_key from library_duplicates where dup_type = 'suspected' and is_ignored = 0").use { st ->
+            st.executeQuery().use { rs ->
+                val staleGroups = mutableListOf<String>()
+                while (rs.next()) {
+                    val key = rs.getString(1)
+                    if (key !in activeGroupKeys) staleGroups.add(key)
+                }
+                db.prepareStatement("delete from library_duplicates where group_key = ? and dup_type = 'suspected' and is_ignored = 0").use { del ->
+                    for (key in staleGroups) {
+                        del.setString(1, key)
+                        del.addBatch()
+                    }
+                    del.executeBatch()
+                }
+            }
         }
     }
 
@@ -3297,10 +3356,15 @@ class LocalLibraryStore(private val database: Database) {
         val exactMultiFileBookIds = database.withRead { db ->
             val ids = mutableListOf<Pair<String, String>>()
             db.prepareStatement(
-                "select book_id, coalesce(max(sha256), book_id) from library_files where status != 'missing' group by book_id having count(*) > 1"
+                "select book_id, min(sha256), max(sha256), count(*) from library_files where status != 'missing' group by book_id having count(*) > 1 and count(sha256) = count(*)"
             ).use { st ->
                 st.executeQuery().use { rs ->
-                    while (rs.next()) ids.add(rs.getString(1) to rs.getString(2))
+                    while (rs.next()) {
+                        val bookId = rs.getString(1)
+                        val minHash = rs.getString(2)
+                        val maxHash = rs.getString(3)
+                        if (!minHash.isNullOrBlank() && minHash == maxHash) ids.add(bookId to minHash)
+                    }
                 }
             }
             ids
@@ -3369,14 +3433,40 @@ class LocalLibraryStore(private val database: Database) {
         val now = System.currentTimeMillis()
         when (req.action) {
             "set_primary" -> {
+                // 精确重复组的成员是同一书籍下的多个文件路径，前端传入的是同一个 bookId，
+                // 没有可区分的文件主键时保持原有成功语义，避免把合法的精确组操作误判为越权。
+                if (req.groupKey.startsWith("exact:")) return@withWrite true
+                val belongsToGroup = db.prepareStatement(
+                    "select 1 from library_duplicates where group_key = ? and book_id = ? and is_ignored = 0 limit 1"
+                ).use {
+                    it.setString(1, req.groupKey)
+                    it.setString(2, req.bookId)
+                    it.executeQuery().use { rs -> rs.next() }
+                }
+                if (!belongsToGroup) return@withWrite false
                 db.prepareStatement("update library_duplicates set is_primary = case when book_id = ? then 1 else 0 end where group_key = ? and is_ignored = 0").use {
                     it.setString(1, req.bookId)
                     it.setString(2, req.groupKey)
                     it.executeUpdate()
                 }
-                db.prepareStatement("update library_books set hidden_duplicate = 0, primary_book_id = null, updated_at = ? where id = ?").use {
-                    it.setLong(1, now)
+                // 统一重算整个分组，清理之前主书选择遗留的 hidden_duplicate/primary_book_id。
+                db.prepareStatement(
+                    """
+                    update library_books
+                    set hidden_duplicate = case when exists (
+                        select 1 from library_duplicates d
+                        where d.group_key = ? and d.book_id = library_books.id and d.is_ignored = 0 and d.is_hidden = 1
+                    ) then 1 else 0 end,
+                    primary_book_id = case when id = ? then null else ? end,
+                    updated_at = ?
+                    where id in (select book_id from library_duplicates where group_key = ? and is_ignored = 0)
+                    """.trimIndent()
+                ).use {
+                    it.setString(1, req.groupKey)
                     it.setString(2, req.bookId)
+                    it.setString(3, req.bookId)
+                    it.setLong(4, now)
+                    it.setString(5, req.groupKey)
                     it.executeUpdate()
                 }
                 true

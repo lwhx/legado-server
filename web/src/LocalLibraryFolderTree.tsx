@@ -102,7 +102,7 @@ export function LocalLibraryFolderTree({
   }
 
   const renderNode = (node: FolderTreeNode, depth: number): React.ReactNode => {
-    const hasChildren = node.children.length > 0
+    const hasChildren = node.children.length > 0 && depth < 128
     const isExpanded = expanded.has(node.path)
     const isSelected = selectedFolder === node.path
 
@@ -153,9 +153,10 @@ export function LocalLibraryFolderTree({
             <button
               type="button"
               className="btn-ghost-xs"
-              onClick={() => setExpanded(new Set(allExpandablePaths))}
+              title={allExpandablePaths.length > 1000 ? '为避免大目录卡顿，最多展开 1000 个目录节点' : undefined}
+              onClick={() => setExpanded(new Set(allExpandablePaths.slice(0, 1000)))}
             >
-              展开
+              {allExpandablePaths.length > 1000 ? '展开前 1000 个' : '展开'}
             </button>
             <button
               type="button"

@@ -335,7 +335,21 @@ export type LocalLibraryBookQuery = {
   pageSize?: number
 }
 
-async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
+export class LocalLibraryApiError extends Error {
+  readonly status: number
+  readonly code?: string
+
+  constructor(message: string, status: number, code?: string) {
+    super(message)
+    this.name = 'LocalLibraryApiError'
+    this.status = status
+    this.code = code
+  }
+}
+
+type LocalLibraryRequestInit = RequestInit & { timeoutMs?: number }
+
+async function req<T>(path: string, init: LocalLibraryRequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers)
   if (!(init.body instanceof FormData) && init.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json')
@@ -345,23 +359,38 @@ async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
     const token = getCsrfToken()
     if (token) headers.set('X-CSRF-Token', token)
   }
-  const res = await fetch(path, { ...init, headers, credentials: 'same-origin' })
-  if (!res.ok) {
-    let msg = `请求失败 (${res.status})`
-    try {
-      const err = await res.json()
-      if (err && typeof err.message === 'string') msg = err.message
-    } catch {
-      // ignore
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), init.timeoutMs ?? 30_000)
+  const externalSignal = init.signal
+  const forwardAbort = () => controller.abort()
+  externalSignal?.addEventListener('abort', forwardAbort, { once: true })
+  try {
+    const res = await fetch(path, { ...init, signal: controller.signal, headers, credentials: 'same-origin' })
+    if (!res.ok) {
+      let msg = `请求失败 (${res.status})`
+      let code: string | undefined
+      try {
+        const err = await res.json()
+        if (err && typeof err.message === 'string') msg = err.message
+        if (err && typeof err.code === 'string') code = err.code
+      } catch {
+        // ignore non-JSON error responses
+      }
+      if ((res.status === 401 || res.status === 403) && typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('legado-auth-required', { detail: { status: res.status, code } }))
+      }
+      throw new LocalLibraryApiError(msg, res.status, code)
     }
-    throw new Error(msg)
+    if (res.status === 204) return undefined as T
+    return res.json() as Promise<T>
+  } finally {
+    clearTimeout(timeout)
+    externalSignal?.removeEventListener('abort', forwardAbort)
   }
-  if (res.status === 204) return undefined as T
-  return res.json() as Promise<T>
 }
 
 export const localLibraryApi = {
-  listBooks(query: LocalLibraryBookQuery = {}): Promise<LocalLibraryBookListResponse> {
+  listBooks(query: LocalLibraryBookQuery = {}, options: { signal?: AbortSignal } = {}): Promise<LocalLibraryBookListResponse> {
     const params = new URLSearchParams()
     if (query.q) params.set('q', query.q)
     if (query.field && query.field !== 'all') params.set('field', query.field)
@@ -384,7 +413,7 @@ export const localLibraryApi = {
     if (query.page) params.set('page', String(query.page))
     if (query.pageSize) params.set('pageSize', String(query.pageSize))
     const qs = params.toString()
-    return req<LocalLibraryBookListResponse>(`/api/local-library/books${qs ? `?${qs}` : ''}`)
+    return req<LocalLibraryBookListResponse>(`/api/local-library/books${qs ? `?${qs}` : ''}`, { signal: options.signal })
   },
 
   getBookDetail(id: string): Promise<LocalLibraryBookDetail> {
@@ -597,9 +626,15 @@ export const localLibraryApi = {
     return req<LocalLibrarySimpleResponse>('/api/local-library/cache/rebuild-index', { method: 'POST' })
   },
 
-  subscribeProgress(onProgress: (p: LocalLibraryScanProgress) => void): () => void {
+  subscribeProgress(
+    onProgress: (p: LocalLibraryScanProgress) => void,
+    options: { onReconnect?: () => void } = {},
+  ): () => void {
     if (typeof EventSource === 'undefined') return () => {}
-    const es = new EventSource('/api/local-library/tasks/stream', { withCredentials: true })
+    let es: EventSource | null = null
+    let closed = false
+    let retryTimer: ReturnType<typeof setTimeout> | null = null
+    let retryCount = 0
     const handler = (ev: MessageEvent) => {
       try {
         const data = JSON.parse(ev.data) as LocalLibraryScanProgress
@@ -608,10 +643,40 @@ export const localLibraryApi = {
         // ignore malformed event
       }
     }
-    es.addEventListener('progress', handler as EventListener)
+    const schedule = () => {
+      if (closed || retryTimer !== null) return
+      const delay = Math.min(30_000, 1_000 * 2 ** Math.min(retryCount, 5))
+      retryTimer = setTimeout(() => {
+        retryTimer = null
+        open()
+      }, delay)
+    }
+    const open = () => {
+      if (closed) return
+      es?.close()
+      es = new EventSource('/api/local-library/tasks/stream', { withCredentials: true })
+      const current = es
+      current.addEventListener('progress', handler as EventListener)
+      current.onopen = () => {
+        const wasRetry = retryCount > 0
+        retryCount = 0
+        if (wasRetry) options.onReconnect?.()
+      }
+      current.onerror = () => {
+        if (closed || es !== current) return
+        current.close()
+        retryCount++
+        schedule()
+      }
+    }
+    open()
     return () => {
-      es.removeEventListener('progress', handler as EventListener)
-      es.close()
+      closed = true
+      if (retryTimer !== null) clearTimeout(retryTimer)
+      retryTimer = null
+      es?.removeEventListener('progress', handler as EventListener)
+      es?.close()
+      es = null
     }
   },
 }

@@ -364,6 +364,11 @@ internal object DatabaseSchema {
                 create index if not exists idx_library_books_word_count on library_books(word_count desc);
                 create index if not exists idx_library_books_hash on library_books(content_hash);
                 create index if not exists idx_library_books_hidden on library_books(hidden_duplicate);
+                -- 大书库常用过滤与稳定排序的联合索引，保留旧索引以兼容已有查询。
+                create index if not exists idx_library_books_added_id on library_books(added_at desc, id desc);
+                create index if not exists idx_library_books_last_read_added on library_books(last_read_at desc, added_at desc, id desc);
+                create index if not exists idx_library_books_words_size on library_books(word_count, file_size, id);
+                create index if not exists idx_library_books_format_status on library_books(format, parse_status, read_status, id);
                 create table if not exists library_files (
                   id integer primary key autoincrement,
                   book_id text not null,
@@ -384,6 +389,9 @@ internal object DatabaseSchema {
                 create index if not exists idx_library_files_sha256 on library_files(sha256);
                 create index if not exists idx_library_files_status on library_files(status);
                 create index if not exists idx_library_files_folder on library_files(folder_path);
+                create index if not exists idx_library_files_book_status_folder on library_files(book_id, status, folder_path);
+                create index if not exists idx_library_files_status_folder_book on library_files(status, folder_path, book_id);
+                create index if not exists idx_library_files_book_status_primary on library_files(book_id, status, is_primary desc, id asc, relative_path);
                 create table if not exists library_chapters (
                   book_id text not null,
                   chapter_index integer not null,
