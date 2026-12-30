@@ -2395,9 +2395,11 @@ class LocalLibraryService(
     private fun resolvePrimaryFileOrPromote(bookId: String): Pair<LocalLibraryStore.FileRecord, Path>? {
         val candidates = store.listNonMissingFilesForBook(bookId)
         if (candidates.isEmpty()) return null
-        // 外部挂载可能在健康缓存 TTL 内断开或恢复。阅读入口必须以当前目录
-        // 状态为准，避免把短暂断挂误标 missing，也避免恢复后继续复用 EMPTY_MOUNT。
-        if (checkBooksRootMountHealth(forceRefresh = true) != MountHealth.ACCESSIBLE) {
+        // 正常阅读复用短 TTL 健康缓存。若缓存显示不可用则立即刷新，避免恢复后
+        // 继续复用 EMPTY_MOUNT 或 ROOT_UNAVAILABLE。
+        if (checkBooksRootMountHealth() != MountHealth.ACCESSIBLE &&
+            checkBooksRootMountHealth(forceRefresh = true) != MountHealth.ACCESSIBLE
+        ) {
             throw MountUnavailableException("书库挂载目录暂时不可访问，已保留现有索引，恢复挂载后可继续阅读")
         }
         val missingIds = mutableListOf<Long>()
