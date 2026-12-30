@@ -153,6 +153,45 @@ function formatTime(ts: number): string {
   }
 }
 
+type LocalLibraryCoverImageProps = {
+  src?: string | null
+  alt: string
+  fallbackClassName?: string
+  loading?: 'lazy' | 'eager'
+}
+
+/** 封面加载失败时显示和无封面一致的文本占位，避免浏览器破图影响书库浏览。 */
+function LocalLibraryCoverImage({
+  src,
+  alt,
+  fallbackClassName = 'local-lib-cover-placeholder',
+  loading = 'lazy',
+}: LocalLibraryCoverImageProps) {
+  const [failed, setFailed] = useState(false)
+
+  useEffect(() => {
+    setFailed(false)
+  }, [src])
+
+  if (!src || failed) {
+    return (
+      <div className={fallbackClassName} role="img" aria-label={`${alt}封面`}>
+        {alt.slice(0, 6)}
+      </div>
+    )
+  }
+
+  return (
+    <img
+      src={src}
+      alt={alt}
+      loading={loading}
+      decoding="async"
+      onError={() => setFailed(true)}
+    />
+  )
+}
+
 export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPageProps) {
   const initialBrowse = useMemo(() => loadLocalLibraryBrowseState(), [])
   const [subTab, setSubTab] = useState<SubTab>(initialBrowse.subTab)
@@ -178,12 +217,17 @@ export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPa
   const [pageSize, setPageSize] = useState<number>(initialBrowse.pageSize)
   const [hasCustomPageSize, setHasCustomPageSize] = useState<boolean>(initialBrowse.hasCustomPageSize)
   const [jumpInput, setJumpInput] = useState('')
+  const [showAdvancedFilters, setShowAdvancedFilters] = useState(() => {
+    if (typeof window === 'undefined') return true
+    return !window.matchMedia('(max-width: 640px)').matches
+  })
 
   // 数据状态
   const [books, setBooks] = useState<LocalLibraryBookItem[]>([])
   const [total, setTotal] = useState(0)
   const [totalPages, setTotalPages] = useState(1)
   const [loadingBooks, setLoadingBooks] = useState(false)
+  const [booksError, setBooksError] = useState<string | null>(null)
   const booksAbortRef = useRef<AbortController | null>(null)
   const booksRequestIdRef = useRef(0)
   const pendingMutationIdsRef = useRef<Set<string>>(new Set())
@@ -331,7 +375,10 @@ export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPa
     booksAbortRef.current?.abort()
     const controller = new AbortController()
     booksAbortRef.current = controller
-    if (!silent) setLoadingBooks(true)
+    if (!silent) {
+      setBooksError(null)
+      setLoadingBooks(true)
+    }
     try {
       const wordBounds = wordRangeToBounds(wordRange)
       const res = await localLibraryApi.listBooks({
@@ -354,6 +401,7 @@ export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPa
       if (requestId !== booksRequestIdRef.current || controller.signal.aborted) return
       const safeTotalPages = Math.max(1, res.totalPages || 1)
       const clampedPage = clampPage(res.page, safeTotalPages)
+      setBooksError(null)
       setBooks(res.items)
       setTotal(res.total)
       setTotalPages(safeTotalPages)
@@ -366,6 +414,7 @@ export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPa
       }
     } catch (err) {
       if (controller.signal.aborted || requestId !== booksRequestIdRef.current) return
+      if (!silent) setBooksError(err instanceof Error ? err.message : '加载本地书库失败')
       if (!silent) {
         toast.error(err instanceof Error ? err.message : '加载本地书库失败')
       }
@@ -978,7 +1027,10 @@ export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPa
               <select
                 aria-label="搜索字段"
                 value={searchField}
-                onChange={e => setSearchField(e.target.value as 'all' | 'title' | 'author')}
+                onChange={e => {
+                  setSearchField(e.target.value as 'all' | 'title' | 'author')
+                  setPage(1)
+                }}
               >
                 <option value="all">全部字段</option>
                 <option value="title">仅书名</option>
@@ -1004,9 +1056,22 @@ export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPa
                   清空
                 </button>
               )}
+              <button
+                type="button"
+                className="btn-ghost-sm local-lib-filter-toggle"
+                aria-expanded={showAdvancedFilters}
+                aria-controls="local-library-advanced-filters"
+                onClick={() => setShowAdvancedFilters(prev => !prev)}
+              >
+                {showAdvancedFilters ? '收起筛选' : '更多筛选'}
+                {!showAdvancedFilters && filtersActive ? ' · 已启用' : ''}
+              </button>
             </div>
 
-            <div className="local-lib-filters-row">
+            <div
+              id="local-library-advanced-filters"
+              className={`local-lib-filters-row${showAdvancedFilters ? ' expanded' : ' collapsed'}`}
+            >
               <select aria-label="文件夹分类" value={category} onChange={e => { setCategory(e.target.value); setPage(1) }}>
                 <option value="">全部分类</option>
                 <option value="__uncategorized__">未分类</option>
@@ -1189,8 +1254,29 @@ export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPa
               )}
 
               {/* 书籍内容区 */}
-              {loadingBooks ? (
-                <div className="local-lib-empty">正在加载本地书库...</div>
+              <div className={`local-lib-books-results${loadingBooks ? ' is-loading' : ''}`} aria-busy={loadingBooks}>
+                {loadingBooks && books.length > 0 && (
+                  <div className="local-lib-loading-overlay" role="status" aria-live="polite">
+                    正在更新书库列表...
+                  </div>
+                )}
+                {booksError && books.length > 0 && (
+                  <div className="local-lib-error-banner" role="alert">
+                    <span>{booksError}</span>
+                    <button type="button" className="btn-ghost-xs" onClick={() => void loadBooks()}>
+                      重试
+                    </button>
+                  </div>
+                )}
+                {loadingBooks && books.length === 0 ? (
+                  <div className="local-lib-empty" role="status" aria-live="polite">正在加载本地书库...</div>
+                ) : booksError && books.length === 0 ? (
+                  <div className="local-lib-empty local-lib-error-state" role="alert">
+                    <p>{booksError}</p>
+                    <button type="button" className="btn-ghost-sm" onClick={() => void loadBooks()}>
+                      重试
+                    </button>
+                  </div>
               ) : books.length === 0 ? (
                 <div className="local-lib-empty">
                   <p>当前条件下暂无本地小说。</p>
@@ -1204,7 +1290,7 @@ export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPa
                     </p>
                   )}
                 </div>
-              ) : viewMode === 'grid' ? (
+                ) : viewMode === 'grid' ? (
                 <div className="local-lib-grid">
                   {books.map(book => {
                     const readerHref = buildLocalLibraryReaderHash(book.id)
@@ -1216,6 +1302,7 @@ export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPa
                             <input
                               type="checkbox"
                               checked={selectedIds.has(book.id)}
+                              aria-label={`选择 ${book.title}`}
                               onChange={() => toggleSelectId(book.id)}
                             />
                           </label>
@@ -1228,11 +1315,7 @@ export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPa
                           onClick={e => handleBookLinkClick(e, book)}
                         >
                           <div className="local-lib-cover">
-                            {book.coverUrl ? (
-                              <img src={book.coverUrl} alt={book.title} loading="lazy" />
-                            ) : (
-                              <div className="local-lib-cover-placeholder">{book.title.slice(0, 6)}</div>
-                            )}
+                            <LocalLibraryCoverImage src={book.coverUrl} alt={book.title} />
                             <span className={`local-lib-badge fmt-${book.format}`}>{book.format.toUpperCase()}</span>
                             <span className={`local-lib-status status-${book.parseStatus}`}>
                               {PARSE_STATUS_LABELS[book.parseStatus] || book.parseStatus}
@@ -1301,7 +1384,13 @@ export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPa
                             <button type="button" className="btn-ghost-xs" onClick={() => void handleToggleShelf(book)}>
                               {book.inBookshelf ? '移出书架' : '加书架'}
                             </button>
-                            <button type="button" className="btn-ghost-xs" onClick={() => void handleToggleFavorite(book)}>
+                            <button
+                              type="button"
+                              className="btn-ghost-xs"
+                              title={book.isFavorite ? '取消收藏' : '收藏'}
+                              aria-label={`${book.isFavorite ? '取消收藏' : '收藏'} ${book.title}`}
+                              onClick={() => void handleToggleFavorite(book)}
+                            >
                               {book.isFavorite ? '★' : '☆'}
                             </button>
                             <button type="button" className="btn-ghost-xs" onClick={() => void openDetailModal(book)}>
@@ -1337,7 +1426,12 @@ export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPa
                           <tr key={book.id}>
                             {selectMode && (
                               <td>
-                                <input type="checkbox" checked={selectedIds.has(book.id)} onChange={() => toggleSelectId(book.id)} />
+                                <input
+                                  type="checkbox"
+                                  checked={selectedIds.has(book.id)}
+                                  aria-label={`选择 ${book.title}`}
+                                  onChange={() => toggleSelectId(book.id)}
+                                />
                               </td>
                             )}
                             <td>
@@ -1399,6 +1493,15 @@ export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPa
                               <button type="button" className="btn-ghost-xs" onClick={() => void handleToggleShelf(book)}>
                                 {book.inBookshelf ? '移出书架' : '加书架'}
                               </button>
+                              <button
+                                type="button"
+                                className="btn-ghost-xs"
+                                title={book.isFavorite ? '取消收藏' : '收藏'}
+                                aria-label={`${book.isFavorite ? '取消收藏' : '收藏'} ${book.title}`}
+                                onClick={() => void handleToggleFavorite(book)}
+                              >
+                                {book.isFavorite ? '★ 已收藏' : '☆ 收藏'}
+                              </button>
                               <button type="button" className="btn-ghost-xs" onClick={() => void openDetailModal(book)}>
                                 编辑
                               </button>
@@ -1409,7 +1512,8 @@ export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPa
                     </tbody>
                   </table>
                 </div>
-              )}
+                )}
+              </div>
 
               {/* 服务端分页控件（含数字页码条、省略折叠、输入跳页与翻页回顶） */}
               <div className="local-lib-pagination">
@@ -2029,11 +2133,12 @@ export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPa
             <div className="modal-body">
               <div className="modal-top-meta">
                 <div className="modal-cover-col">
-                  {detailModal.book.coverUrl ? (
-                    <img src={detailModal.book.coverUrl} alt={detailModal.book.title} />
-                  ) : (
-                    <div className="local-lib-cover-placeholder">{detailModal.book.title.slice(0, 6)}</div>
-                  )}
+                  <LocalLibraryCoverImage
+                    src={detailModal.book.coverUrl}
+                    alt={detailModal.book.title}
+                    fallbackClassName="modal-cover-placeholder"
+                    loading="eager"
+                  />
                   <input ref={coverInputRef} type="file" accept="image/*" style={{ display: 'none' }} onChange={e => void handleUploadCover(e)} />
                   <button type="button" className="btn-ghost-xs" onClick={() => coverInputRef.current?.click()}>修改封面</button>
                 </div>

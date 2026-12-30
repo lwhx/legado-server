@@ -116,6 +116,20 @@ test('local-library enhancements - source contracts for in-book search, TOC prev
   assert.match(pageSrc, /localLibraryApi\.cleanupMissing\(/)
   assert.match(apiSrc, /\/api\/local-library\/anomalies\/cleanup-missing/)
 
+  // Book-list polish keeps actions consistent and covers resilient
+  assert.match(pageSrc, /LocalLibraryCoverImage/)
+  assert.match(pageSrc, /decoding="async"/)
+  assert.ok(pageSrc.includes('onError={() => setFailed(true)}'))
+  assert.ok(pageSrc.includes("aria-label={`${book.isFavorite ? '取消收藏' : '收藏'} ${book.title}`}"))
+  assert.ok(pageSrc.includes('aria-label={`选择 ${book.title}`}'))
+
+  // Mobile filter collapse and stale-list loading/error recovery
+  assert.match(pageSrc, /local-lib-filter-toggle/)
+  assert.match(pageSrc, /aria-controls="local-library-advanced-filters"/)
+  assert.match(pageSrc, /local-lib-loading-overlay/)
+  assert.match(pageSrc, /local-lib-error-banner/)
+  assert.match(pageSrc, /setSearchField\(e\.target\.value as 'all' \| 'title' \| 'author'\)[\s\S]*?setPage\(1\)/)
+
   // Every <button> tag in LocalLibraryPage.tsx must declare an explicit type attribute
   const buttonTags = pageSrc.match(/<button\b[^>]*>/g) ?? []
   assert.ok(buttonTags.length > 0)

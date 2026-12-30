@@ -56,6 +56,10 @@
   border: 1px solid var(--border, rgba(128, 128, 128, 0.16));
 }
 
+.local-lib-filter-toggle {
+  display: none;
+}
+
 .local-lib-search-group {
   display: flex;
   flex-wrap: wrap;
@@ -709,6 +713,19 @@ a.btn-ghost-xs.disabled {
   border-radius: 8px;
 }
 
+.modal-cover-placeholder {
+  width: 140px;
+  height: 190px;
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+  text-align: center;
+  font-weight: 600;
+  background: rgba(15, 23, 42, 0.18);
+}
+
 .modal-form-col {
   flex: 1;
   min-width: 240px;
@@ -777,6 +794,42 @@ a.btn-ghost-xs.disabled {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.local-lib-books-results {
+  position: relative;
+  min-height: 120px;
+}
+
+.local-lib-loading-overlay {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 2;
+  padding: 6px 10px;
+  border-radius: 999px;
+  background: var(--surface-solid, var(--bg, rgba(17, 24, 39, 0.92)));
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.28));
+  box-shadow: 0 3px 12px rgba(0, 0, 0, 0.14);
+  font-size: 12px;
+}
+
+.local-lib-error-banner,
+.local-lib-error-state {
+  color: rgba(220, 38, 38, 0.98);
+}
+
+.local-lib-error-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(220, 38, 38, 0.1);
+  border: 1px solid rgba(220, 38, 38, 0.28);
+  font-size: 13px;
 }
 
 .local-lib-folder-tree {
@@ -1117,5 +1170,30 @@ a.btn-ghost-xs.disabled {
   }
   .local-lib-view-toggles {
     margin-left: 0;
+  }
+  .local-lib-filter-toggle {
+    display: inline-flex;
+    justify-content: center;
+  }
+  .local-lib-filters-row.collapsed {
+    display: none;
+  }
+  .local-lib-filters-row.expanded {
+    display: flex;
+  }
+  .local-lib-search-group input {
+    min-width: 0;
+    flex-basis: 100%;
+    order: 1;
+  }
+  .local-lib-search-group > .btn-primary-sm,
+  .local-lib-search-group > .btn-ghost-sm:not(.local-lib-filter-toggle) {
+    order: 2;
+  }
+  .local-lib-search-group .local-lib-filter-toggle {
+    order: 3;
+  }
+  .local-lib-error-banner {
+    align-items: flex-start;
   }
 }
