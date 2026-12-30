@@ -2985,10 +2985,19 @@ class LocalLibraryService(
                 }
             }
 
-            val (currentVersion, storedRev) = versionPair ?: store.getBookVersionAndTocRevision(bookId)
-            val ch = (preloadedChapter?.takeIf { it.fileVersion == currentVersion }
+            var (currentVersion, storedRev) = versionPair ?: store.getBookVersionAndTocRevision(bookId)
+            var ch = (preloadedChapter?.takeIf { it.fileVersion == currentVersion }
                 ?: store.getChapter(bookId, chapterIndex)?.takeIf { it.fileVersion == currentVersion })
                 ?: throw IllegalStateException("本地章节不存在或版本不匹配：$chapterIndex (v$currentVersion)")
+            // EPUB 旧索引可能缺少 href。解析动作需要在缓存锁外执行，随后刷新版本与章节索引。
+            if (book.format.equals("epub", ignoreCase = true) && ch.epubHref.isNullOrBlank()) {
+                book = ensureBookParsedForReader(bookId)
+                val refreshed = store.getBookVersionAndTocRevision(bookId)
+                currentVersion = refreshed.first
+                storedRev = refreshed.second
+                ch = store.getChapter(bookId, chapterIndex)?.takeIf { it.fileVersion == currentVersion }
+                    ?: throw IllegalStateException("本地 EPUB 章节不存在或版本不匹配：$chapterIndex (v$currentVersion)")
+            }
             val tocRevision = resolveOrBackfillTocRevision(bookId, currentVersion, storedRev)
             val rawText = if (book.format.equals("epub", ignoreCase = true)) {
                 var enforceQuotaAfterRead = false
@@ -3017,7 +3026,6 @@ class LocalLibraryService(
                         enforceQuotaAfterRead = allowCacheWrite
                         extracted
                     } else {
-                        ensureBookParsedForReader(bookId)
                         if (Files.isRegularFile(cacheFile)) Files.readString(cacheFile, StandardCharsets.UTF_8) else ""
                     }
                 }
