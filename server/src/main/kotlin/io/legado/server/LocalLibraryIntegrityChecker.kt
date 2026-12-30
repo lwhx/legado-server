@@ -269,20 +269,11 @@ object LocalLibraryIntegrityChecker {
                 val cached = epubCacheDir?.resolve("chapters")?.resolve("${ch.chapterIndex}.txt")
                 if (cached != null && Files.isRegularFile(cached)) {
                     SampleReadResult.Ok(Files.readString(cached, StandardCharsets.UTF_8).take(2000))
-                } else if (sourceFile != null && Files.isRegularFile(sourceFile) && !ch.epubHref.isNullOrBlank()) {
-                    // 缓存可能被 LRU 清理，完整性检查必须回退到原 EPUB 的只读按需提取。
-                    val text = LocalLibraryParser.readEpubChapterOnDemand(
-                        bookId = book.id,
-                        file = sourceFile,
-                        chapterIndex = ch.chapterIndex,
-                        epubHref = ch.epubHref,
-                        epubCacheDir = epubCacheDir ?: sourceFile.parent.resolve(".epub-cache-${book.id}"),
-                        expectedVersion = ch.fileVersion,
-                        allowCacheWrite = false,
-                    )
-                    SampleReadResult.Ok(text.take(2000))
                 } else {
-                    SampleReadResult.Unreadable("EPUB 原始文件或章节路径不存在")
+                    // 完整性检测只评估当前已落盘的 EPUB 缓存。缓存被清理后不能
+                    // 重新从原 EPUB 按需提取，否则会把“无法抽检”误报为 healthy，
+                    // 也无法识别只缺少部分章节缓存的 partial 状态。
+                    SampleReadResult.Unreadable("EPUB 章节缓存不存在或已被清理")
                 }
             } else {
                 if (sourceFile == null || !Files.isRegularFile(sourceFile)) {

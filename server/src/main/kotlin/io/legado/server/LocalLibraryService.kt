@@ -2351,10 +2351,10 @@ class LocalLibraryService(
     }
 
     /** 复用扫描阶段的挂载健康检查：根目录不可读或空挂载点（目录完全为空但数据库已有活跃文件）时保护索引。 */
-    private fun checkBooksRootMountHealth(scopePrefix: String = ""): MountHealth {
+    private fun checkBooksRootMountHealth(scopePrefix: String = "", forceRefresh: Boolean = false): MountHealth {
         val now = clock()
         val cached = mountHealthCache[scopePrefix]
-        if (cached != null && now - cached.checkedAt in 0..mountHealthTtlMs.coerceAtLeast(0L)) {
+        if (!forceRefresh && cached != null && now - cached.checkedAt in 0..mountHealthTtlMs.coerceAtLeast(0L)) {
             return cached.health
         }
         val authRoot = booksRootDirectory.toAbsolutePath().normalize()
@@ -2395,7 +2395,9 @@ class LocalLibraryService(
     private fun resolvePrimaryFileOrPromote(bookId: String): Pair<LocalLibraryStore.FileRecord, Path>? {
         val candidates = store.listNonMissingFilesForBook(bookId)
         if (candidates.isEmpty()) return null
-        if (checkBooksRootMountHealth() != MountHealth.ACCESSIBLE) {
+        // 外部挂载可能在健康缓存 TTL 内断开或恢复。阅读入口必须以当前目录
+        // 状态为准，避免把短暂断挂误标 missing，也避免恢复后继续复用 EMPTY_MOUNT。
+        if (checkBooksRootMountHealth(forceRefresh = true) != MountHealth.ACCESSIBLE) {
             throw MountUnavailableException("书库挂载目录暂时不可访问，已保留现有索引，恢复挂载后可继续阅读")
         }
         val missingIds = mutableListOf<Long>()
@@ -2412,7 +2414,7 @@ class LocalLibraryService(
             }
         }
         if (missingIds.isNotEmpty()) {
-            if (checkBooksRootMountHealth() != MountHealth.ACCESSIBLE) {
+            if (checkBooksRootMountHealth(forceRefresh = true) != MountHealth.ACCESSIBLE) {
                 throw MountUnavailableException("书库挂载目录暂时不可访问，已保留现有索引，恢复挂载后可继续阅读")
             }
             store.markFilesMissing(missingIds)
