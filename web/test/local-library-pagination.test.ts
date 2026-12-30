@@ -117,6 +117,25 @@ test('local-library pagination - LocalLibraryPage renders page bar, jump input, 
   assert.match(html, /class="page-num active"/)
 })
 
+test('local-library pagination - keeps viewport on page changes and renders compact top pager', () => {
+  const html = renderToStaticMarkup(React.createElement(LocalLibraryPage, { onReadBook: () => undefined }))
+  const pageSrc = readFileSync(new URL('../src/LocalLibraryPage.tsx', import.meta.url), 'utf8')
+
+  // The compact pager is above the book grid and the full pager remains below it.
+  assert.equal((html.match(/class="local-lib-pagination(?: compact)?"/g) ?? []).length, 2)
+  assert.match(html, /class="local-lib-pagination compact"/)
+  assert.match(pageSrc, /顶部提供紧凑快捷入口/)
+
+  // Pagination must preserve the current viewport instead of scrolling the whole page.
+  assert.doesNotMatch(pageSrc, /scrollBooksToTop/)
+  const goToPageBlock = pageSrc.match(/const goToPage = useCallback\([\s\S]*?\n  \}, \[loadingBooks, page, pendingPage, totalPages\]\)/)?.[0] ?? ''
+  assert.ok(goToPageBlock.includes('setPage(next)'))
+  assert.doesNotMatch(goToPageBlock, /scrollIntoView|window\.scrollTo/)
+  assert.match(pageSrc, /if \(loadingBooks \|\| pendingPage !== null\) return/)
+  assert.match(pageSrc, /if \(silent && booksLoadingRef\.current\) return/)
+  assert.match(pageSrc, /loadingLabel=\{pendingPage \? `正在加载第 \$\{pendingPage\} 页…`/)
+})
+
 test('local-library new-tab deep link - main.tsx resolves #reader-local/<id> into openReader without breaking #reader guard', () => {
   const mainSource = readFileSync(new URL('../src/main.tsx', import.meta.url), 'utf8')
   assert.ok(mainSource.includes('parseLocalLibraryReaderHash(location.hash)'), 'main.tsx must parse #reader-local/<id> hashes')

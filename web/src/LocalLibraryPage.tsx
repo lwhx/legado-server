@@ -192,6 +192,92 @@ function LocalLibraryCoverImage({
   )
 }
 
+type LocalLibraryPaginationProps = {
+  page: number
+  total: number
+  totalPages: number
+  jumpInput: string
+  loading: boolean
+  loadingLabel: string
+  compact?: boolean
+  onPageChange: (targetPage: number) => void
+  onJumpInputChange: (value: string) => void
+  onJumpPage: () => void
+}
+
+function LocalLibraryPagination({
+  page,
+  total,
+  totalPages,
+  jumpInput,
+  loading,
+  loadingLabel,
+  compact = false,
+  onPageChange,
+  onJumpInputChange,
+  onJumpPage,
+}: LocalLibraryPaginationProps) {
+  const boundaryDisabled = loading
+
+  return (
+    <div className={`local-lib-pagination${compact ? ' compact' : ''}`} aria-busy={loading}>
+      <span className="local-lib-pagination-summary" aria-live="polite">
+        {loading ? loadingLabel : `共 ${total} 本 · 第 ${page} / ${totalPages} 页`}
+      </span>
+      <div className="pagination-buttons">
+        {!compact && (
+          <button type="button" aria-label="跳到第一页" disabled={boundaryDisabled || page <= 1} onClick={() => onPageChange(1)}>首页</button>
+        )}
+        <button type="button" aria-label="上一页" disabled={boundaryDisabled || page <= 1} onClick={() => onPageChange(page - 1)}>上一页</button>
+        {compact ? (
+          <span className="local-lib-pagination-current">第 {page} / {totalPages} 页</span>
+        ) : (
+          buildPageNumbers(page, totalPages).map((token, idx) =>
+            token === 'ellipsis' ? (
+              <span key={`e-${idx}`} className="page-ellipsis" aria-hidden="true">…</span>
+            ) : (
+              <button
+                key={token}
+                type="button"
+                className={`page-num${token === page ? ' active' : ''}`}
+                aria-current={token === page ? 'page' : undefined}
+                disabled={loading || token === page}
+                onClick={() => onPageChange(token)}
+              >
+                {token}
+              </button>
+            ),
+          )
+        )}
+        <button type="button" aria-label="下一页" disabled={boundaryDisabled || page >= totalPages} onClick={() => onPageChange(page + 1)}>下一页</button>
+        {!compact && (
+          <button type="button" aria-label="跳到最后一页" disabled={boundaryDisabled || page >= totalPages} onClick={() => onPageChange(totalPages)}>末页</button>
+        )}
+        <div className="pagination-jump">
+          <input
+            type="number"
+            min={1}
+            max={totalPages}
+            inputMode="numeric"
+            aria-label="跳转到指定页码"
+            placeholder="页码"
+            value={jumpInput}
+            disabled={loading}
+            onChange={e => onJumpInputChange(e.target.value)}
+            onKeyDown={e => {
+              if (e.key === 'Enter') {
+                e.preventDefault()
+                onJumpPage()
+              }
+            }}
+          />
+          <button type="button" disabled={loading || totalPages <= 1} onClick={onJumpPage}>跳转</button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPageProps) {
   const initialBrowse = useMemo(() => loadLocalLibraryBrowseState(), [])
   const [subTab, setSubTab] = useState<SubTab>(initialBrowse.subTab)
@@ -217,6 +303,7 @@ export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPa
   const [pageSize, setPageSize] = useState<number>(initialBrowse.pageSize)
   const [hasCustomPageSize, setHasCustomPageSize] = useState<boolean>(initialBrowse.hasCustomPageSize)
   const [jumpInput, setJumpInput] = useState('')
+  const [pendingPage, setPendingPage] = useState<number | null>(null)
   const [showAdvancedFilters, setShowAdvancedFilters] = useState(() => {
     if (typeof window === 'undefined') return true
     return !window.matchMedia('(max-width: 640px)').matches
@@ -230,11 +317,11 @@ export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPa
   const [booksError, setBooksError] = useState<string | null>(null)
   const booksAbortRef = useRef<AbortController | null>(null)
   const booksRequestIdRef = useRef(0)
+  const booksLoadingRef = useRef(false)
   const pendingMutationIdsRef = useRef<Set<string>>(new Set())
   const [categories, setCategories] = useState<LocalLibraryCategoryNode[]>([])
   const [folders, setFolders] = useState<LocalLibraryCategoryNode[]>([])
   const [subdirs, setSubdirs] = useState<LocalLibrarySubdirsResponse | null>(null)
-  const booksTopRef = useRef<HTMLDivElement | null>(null)
   const skipNextFetchForClampedPageRef = useRef<number | null>(null)
   const hasAppliedDefaultPageSizeRef = useRef<boolean>(initialBrowse.hasCustomPageSize)
 
@@ -352,30 +439,25 @@ export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPa
     booksAbortRef.current?.abort()
   }, [])
 
-  const scrollBooksToTop = useCallback(() => {
-    if (typeof window === 'undefined') return
-    if (booksTopRef.current && typeof booksTopRef.current.scrollIntoView === 'function') {
-      booksTopRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' })
-    } else if (typeof window.scrollTo === 'function') {
-      window.scrollTo({ top: 0, behavior: 'smooth' })
-    }
-  }, [])
-
-  const goToPage = useCallback((targetPage: number, opts?: { scroll?: boolean }) => {
+  // 翻页时保留当前滚动位置，避免用户点击底部“下一页”后被强制带回列表顶部。
+  const goToPage = useCallback((targetPage: number) => {
+    if (loadingBooks || pendingPage !== null) return
     const next = clampPage(targetPage, totalPages)
+    if (next === page) return
+    setPendingPage(next)
     setPage(next)
-    if (opts?.scroll !== false) {
-      scrollBooksToTop()
-    }
-  }, [totalPages, scrollBooksToTop])
+  }, [loadingBooks, page, pendingPage, totalPages])
 
   const loadBooks = useCallback(async (opts?: { silent?: boolean }) => {
     const silent = Boolean(opts?.silent)
+    // 后台 SSE 刷新不得中断用户主动翻页请求，否则旧请求的 finally 不会收起 loading 状态。
+    if (silent && booksLoadingRef.current) return
     const requestId = ++booksRequestIdRef.current
     booksAbortRef.current?.abort()
     const controller = new AbortController()
     booksAbortRef.current = controller
     if (!silent) {
+      booksLoadingRef.current = true
       setBooksError(null)
       setLoadingBooks(true)
     }
@@ -419,7 +501,11 @@ export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPa
         toast.error(err instanceof Error ? err.message : '加载本地书库失败')
       }
     } finally {
-      if (requestId === booksRequestIdRef.current && !silent) setLoadingBooks(false)
+      if (requestId === booksRequestIdRef.current && !silent) {
+        booksLoadingRef.current = false
+        setLoadingBooks(false)
+        setPendingPage(null)
+      }
     }
   }, [keyword, searchField, category, selectedFolder, format, parseStatus, readStatus, favoriteFilter, inShelfFilter, wordRange, sort, randomSeed, page, pageSize])
 
@@ -621,6 +707,7 @@ export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPa
   }
 
   const handleJumpPage = () => {
+    if (loadingBooks) return
     const target = parseJumpPage(jumpInput, totalPages)
     if (target === null) {
       toast.info(`请输入 1 到 ${totalPages} 之间的页码`)
@@ -1194,6 +1281,19 @@ export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPa
             </div>
           </form>
 
+          <LocalLibraryPagination
+            compact
+            page={page}
+            total={total}
+            totalPages={totalPages}
+            jumpInput={jumpInput}
+            loading={loadingBooks}
+            loadingLabel={pendingPage ? `正在加载第 ${pendingPage} 页…` : '正在更新书库…'}
+            onPageChange={goToPage}
+            onJumpInputChange={setJumpInput}
+            onJumpPage={handleJumpPage}
+          />
+
           {/* 批量操作条 */}
           {selectMode && (
             <div className="local-lib-batch-bar">
@@ -1236,7 +1336,7 @@ export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPa
               />
             )}
 
-            <div className="local-lib-books-main" ref={booksTopRef}>
+            <div className="local-lib-books-main">
               {selectedFolder && (
                 <div className="local-lib-active-folder-bar">
                   <span>当前目录：<strong>{selectedFolder}</strong></span>
@@ -1515,51 +1615,18 @@ export function LocalLibraryPage({ onReadBook, theme = 'paper' }: LocalLibraryPa
                 )}
               </div>
 
-              {/* 服务端分页控件（含数字页码条、省略折叠、输入跳页与翻页回顶） */}
-              <div className="local-lib-pagination">
-                <span>共 {total} 本 · 第 {page} / {totalPages} 页</span>
-                <div className="pagination-buttons">
-                  <button type="button" disabled={page <= 1} onClick={() => goToPage(1)}>首页</button>
-                  <button type="button" disabled={page <= 1} onClick={() => goToPage(page - 1)}>上一页</button>
-                  {buildPageNumbers(page, totalPages).map((token, idx) =>
-                    token === 'ellipsis' ? (
-                      <span key={`e-${idx}`} className="page-ellipsis" aria-hidden="true">…</span>
-                    ) : (
-                      <button
-                        key={token}
-                        type="button"
-                        className={`page-num${token === page ? ' active' : ''}`}
-                        aria-current={token === page ? 'page' : undefined}
-                        disabled={token === page}
-                        onClick={() => goToPage(token)}
-                      >
-                        {token}
-                      </button>
-                    ),
-                  )}
-                  <button type="button" disabled={page >= totalPages} onClick={() => goToPage(page + 1)}>下一页</button>
-                  <button type="button" disabled={page >= totalPages} onClick={() => goToPage(totalPages)}>末页</button>
-                  <div className="pagination-jump">
-                    <input
-                      type="number"
-                      min={1}
-                      max={totalPages}
-                      inputMode="numeric"
-                      aria-label="跳转到指定页码"
-                      placeholder="页码"
-                      value={jumpInput}
-                      onChange={e => setJumpInput(e.target.value)}
-                      onKeyDown={e => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault()
-                          handleJumpPage()
-                        }
-                      }}
-                    />
-                    <button type="button" disabled={totalPages <= 1} onClick={handleJumpPage}>跳转</button>
-                  </div>
-                </div>
-              </div>
+              {/* 服务端分页控件保留完整数字页码，顶部提供紧凑快捷入口。 */}
+              <LocalLibraryPagination
+                page={page}
+                total={total}
+                totalPages={totalPages}
+                jumpInput={jumpInput}
+                loading={loadingBooks}
+                loadingLabel={pendingPage ? `正在加载第 ${pendingPage} 页…` : '正在更新书库…'}
+                onPageChange={goToPage}
+                onJumpInputChange={setJumpInput}
+                onJumpPage={handleJumpPage}
+              />
             </div>
           </div>
         </div>
