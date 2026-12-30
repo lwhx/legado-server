@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/lwhx/legado-server/compare/v0.3.0...v0.3.1) (2026-12-30)
+
+
+### Bug Fixes
+
+* **local-library:** improve pagination navigation UX ([#6](https://github.com/lwhx/legado-server/issues/6)) ([09ba29d](https://github.com/lwhx/legado-server/commit/09ba29d3ad43e95acf7617af5b631e8b2778a90f))
+
 ## [0.3.0](https://github.com/lwhx/legado-server/compare/v0.2.1...v0.3.0) (2026-12-30)
 
 
